@@ -446,6 +446,11 @@ else()
     # compiles in a minute without it (#221).
     set(CMAKE_C_FLAGS "${{CMAKE_C_FLAGS}} -mhmx -mhvx -Wno-error -mllvm --disable-handle-qfp -mllvm -hexagon-insert=false")
     set(CMAKE_CXX_FLAGS "${{CMAKE_CXX_FLAGS}} -mhmx -mhvx -Wno-error -fno-exceptions -mllvm --disable-handle-qfp -mllvm -hexagon-insert=false")
+    # The SDK puts -Wall -Werror in CMAKE_<LANG>_FLAGS_<CONFIG>, which follows
+    # CMAKE_<LANG>_FLAGS on the command line; target options come last.
+    # Generated code keeps redundant parentheses, e.g. `if ((i == 0))` from a
+    # value-level if_then_else, which -Wparentheses-equality rejects.
+    target_compile_options({iface}_skel PRIVATE -Wno-error)
     copy_binaries({iface}_skel)
 endif()
 """

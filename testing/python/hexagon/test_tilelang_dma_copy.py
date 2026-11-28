@@ -658,6 +658,9 @@ def test_dsp_build_avoids_exception_runtime():
     # Scope-based cleanup (DMA queues, worker HMX scopes) must not import the
     # C++ unwinder, which the DSP does not have.
     assert "-fno-exceptions" in fastrpc.gen_cmake("test", "/templates", agent=True)
+    # The SDK's -Werror sits in the per-config flags, after CMAKE_CXX_FLAGS;
+    # only a target option overrides it for generated code.
+    assert "target_compile_options(test_skel PRIVATE -Wno-error)" in fastrpc.gen_cmake("test", "/templates", agent=True)
 
 
 def make_hmx_probe():
