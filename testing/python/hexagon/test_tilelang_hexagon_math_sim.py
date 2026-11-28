@@ -58,7 +58,8 @@ def _inputs():
     all_half = np.arange(65536, dtype=np.uint16).view(np.float16)
     halves = []
     for lo, hi in [(-9, 10), (-13, 15), (-8, 8)]:
-        selected = all_half[np.isfinite(all_half) & (all_half >= lo) & (all_half <= hi)]
+        # Sigmoid stays bounded over the entire real line, including both infinities.
+        selected = all_half if lo == -8 else all_half[np.isfinite(all_half) & (all_half >= lo) & (all_half <= hi)]
         device = np.linspace(lo, hi, 4096, dtype=np.float64).astype(np.float16)
         values = np.concatenate([selected, device])
         np.random.default_rng(79).shuffle(values)
@@ -163,5 +164,16 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
     ):
         actual = np.frombuffer(data, dtype="<f2", count=values.size, offset=offset)
         offset += actual.nbytes
-        _check_error(f"{arch} {name}", actual, reference(values.astype(np.float64)), kind, bound, 1e-4)
+        real = ~np.isnan(values)
+        with np.errstate(over="ignore"):
+            _check_error(f"{arch} {name}", actual[real], reference(values[real].astype(np.float64)), kind, bound, 1e-4)
+        if name == "sigmoid_fast_hf" and arch == "v79":
+            # The fast v79 implementation saturates NaNs at their signed tail.
+            for negative in (False, True):
+                nan = ~real & (np.signbit(values) == negative)
+                tail = actual[np.isinf(values) & (np.signbit(values) == negative)][0]
+                assert (actual[nan] == tail).all()
+            ordered = actual[real][np.argsort(values[real])]
+            assert (ordered[1:] >= ordered[:-1]).all()
+            assert (actual[values == 0] == 0.5).all()
     assert offset == len(data), "unexpected fixture output layout"
