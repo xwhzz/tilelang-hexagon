@@ -100,16 +100,18 @@ def _as_float(paired, rows=64, cols=128):
     return kernel
 
 
-def _sum(paired, clear=True, reduce_max=False):
+def _sum(paired, clear=True, reduce_max=False, absolute=False, dtype="int8"):
     @T.prim_func
-    def kernel(W: T.Tensor((64, 128), "int8"), Initial: T.Tensor((64,), "int32"), Sums: T.Tensor((64,), "int32")):
+    def kernel(W: T.Tensor((64, 128), dtype), Initial: T.Tensor((64,), "int32"), Sums: T.Tensor((64,), "int32")):
         with T.Kernel(1):
-            w = T.alloc_shared((64, 128), "int8")
+            w = T.alloc_shared((64, 128), dtype)
             s = T.alloc_shared((64,), "int32")
             T.annotate_layout({W: make_hvx_panel_layout(W, paired=paired)})
             T.copy(W, w)
             T.copy(Initial, s)
-            if reduce_max:
+            if absolute:
+                T.reduce_abssum(w, s, dim=1)
+            elif reduce_max:
                 T.reduce_max(w, s, dim=1)
             else:
                 T.reduce_sum(w, s, dim=1, clear=clear)
@@ -210,20 +212,25 @@ def test_plain_byte_buffer_keeps_cast_staging():
 @pytest.mark.parametrize("paired", [False, True])
 def test_panel_sum_source(paired):
     assert f"tl_panel_sum<{str(paired).lower()}>" in _source(_sum(paired, clear=False))
+    assert f"tl_panel_sum<{str(paired).lower()}>" in _source(_sum(paired, absolute=True))
     with pytest.raises(Exception, match="summed along K"):
         _source(_sum(paired, reduce_max=True))
 
 
 @DEVICE
 @pytest.mark.parametrize("paired", [False, True])
-def test_panel_sum_device(paired):
-    kernel = tilelang.compile(_sum(paired, clear=False), target="hexagon", out_idx=[2])
+@pytest.mark.parametrize("absolute,dtype", [(False, "int8"), (True, "int8"), (True, "uint8")])
+def test_panel_sum_device(paired, absolute, dtype):
+    kernel = tilelang.compile(_sum(paired, clear=False, absolute=absolute, dtype=dtype), target="hexagon", out_idx=[2])
     rng = torch.Generator().manual_seed(42)
     weights = torch.randint(-128, 128, (64, 128), dtype=torch.int8, generator=rng)
+    weights[:, 0] = -128
+    weights = weights.to(getattr(torch, dtype))
     initial = torch.arange(64, dtype=torch.int32)
     try:
         got = kernel(pack_panel(weights, 8, paired=paired), initial)
-        assert torch.equal(got, weights.sum(dim=1, dtype=torch.int32) + initial)
+        want = weights.int().abs().sum(1) if absolute else weights.int().sum(1) + initial
+        assert torch.equal(got, want)
     finally:
         kernel.adapter.close()
 

@@ -120,6 +120,11 @@ layouts (index maps) do not express. Quantized activations usually carry a
 zero point anyway. For `A = q + 128`, `A @ B^T = q @ B^T + 128 * colsum(B)`;
 the caller subtracts the column sums, which are constants for weights.
 
+For whole ordinary or paired byte panels in VTCM, `T.reduce_sum(B, sums, dim=1)`
+and `T.reduce_abssum(B, l1, dim=1)` accumulate into one row-major int32 value
+per output channel. The absolute sum reads the same packed weights directly
+and counts signed byte `-128` as magnitude 128.
+
 ## A per-column shift into int16
 
 An overwritten integer accumulator can feed an ordinary parallel map:

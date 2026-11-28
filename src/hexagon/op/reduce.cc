@@ -225,7 +225,8 @@ private:
   }
 
   Stmt PanelSum(const PanelLayoutNode &panel, arith::Analyzer *analyzer) const {
-    ICHECK(ndim_ == 2 && op_.dim == 1 && op_.type->IsSum() && panel.lane == 4 &&
+    ICHECK(ndim_ == 2 && op_.dim == 1 &&
+           (op_.type->IsSum() || op_.type->IsAbsSum()) && panel.lane == 4 &&
            (src_t_ == DataType::Int(8) || src_t_ == DataType::UInt(8)) &&
            dst_t_ == DataType::Int(32) && RowMajor(op_.dst, layout_map_) &&
            analyzer->CanProveEqual(Stride(op_.dst, 0), 1))
@@ -242,11 +243,11 @@ private:
       return Call(DataType::Handle(), builtin::address_of(),
                   {BufferLoad(b, at)});
     };
-    return Evaluate(
-        Call(DataType::Void(), hexagon_panel_sum(),
-             {Bool(panel.paired), address(op_.dst, Output({{0, zero}})),
-              address(op_.src, {zero, zero}), Integer(panel.Rows()),
-              Integer(panel.Cols()), Bool(op_.clear)}));
+    return Evaluate(Call(
+        DataType::Void(), hexagon_panel_sum(),
+        {Bool(panel.paired), address(op_.dst, Output({{0, zero}})),
+         address(op_.src, {zero, zero}), Integer(panel.Rows()),
+         Integer(panel.Cols()), Bool(op_.clear), Bool(op_.type->IsAbsSum())}));
   }
 
   // A whole Crouton matrix reduced along its rows or its columns into a

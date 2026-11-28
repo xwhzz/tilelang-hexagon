@@ -125,7 +125,7 @@ TIR_DEFINE_TL_BUILTIN(hexagon_high_bytes)
                                Integer(CallEffectKind::kPure));
 
 TIR_DEFINE_TL_BUILTIN(hexagon_panel_sum)
-    .set_num_inputs(6)
+    .set_num_inputs(7)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 

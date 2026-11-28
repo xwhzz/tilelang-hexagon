@@ -537,16 +537,20 @@ TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
 // A panel register holds four K bytes per row. vrmpy accumulates them into
 // 32 independent row sums. Paired panels alternate at 32-column boundaries.
 template <typename T>
-TL_DEVICE HVX_Vector tl_panel_sum_accumulate(HVX_Vector sum, HVX_Vector bytes) {
-  if constexpr (std::is_signed_v<T>)
-    return Q6_Vw_vrmpyacc_VwVbVb(sum, bytes, Q6_Vb_vsplat_R(1));
-  else
-    return Q6_Vuw_vrmpyacc_VuwVubRub(sum, bytes, 0x01010101);
+TL_DEVICE HVX_Vector tl_panel_sum_accumulate(HVX_Vector sum, HVX_Vector bytes,
+                                             bool absolute) {
+  if constexpr (std::is_signed_v<T>) {
+    if (!absolute)
+      return Q6_Vw_vrmpyacc_VwVbVb(sum, bytes, Q6_Vb_vsplat_R(1));
+    // The non-saturating magnitude of -128 is the unsigned byte 0x80.
+    bytes = Q6_Vb_vabs_Vb(bytes);
+  }
+  return Q6_Vuw_vrmpyacc_VuwVubRub(sum, bytes, 0x01010101);
 }
 
 template <bool Paired, typename T>
 TL_DEVICE void tl_panel_sum(int32_t *dst, const T *src, int rows, int cols,
-                            bool clear) {
+                            bool clear, bool absolute = false) {
   for (int panel = 0; panel < rows / 32; ++panel) {
     int registers = cols / 4;
     int offset = Paired ? (panel / 2) * (2 * registers) + (panel % 2) * 8
@@ -561,11 +565,11 @@ TL_DEVICE void tl_panel_sum(int32_t *dst, const T *src, int rows, int cols,
 #pragma clang loop unroll(full)
       for (int j = 0; j < 8; ++j)
         acc[j % 4] = tl_panel_sum_accumulate<T>(
-            acc[j % 4], v[(Paired ? 2 * block : block) + j]);
+            acc[j % 4], v[(Paired ? 2 * block : block) + j], absolute);
     }
     if constexpr (!Paired) {
       for (; block < registers; ++block)
-        acc[0] = tl_panel_sum_accumulate<T>(acc[0], v[block]);
+        acc[0] = tl_panel_sum_accumulate<T>(acc[0], v[block], absolute);
     }
     HVX_Vector sum = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(acc[0], acc[1]),
                                      Q6_Vw_vadd_VwVw(acc[2], acc[3]));
