@@ -2,6 +2,8 @@
 
 import json
 import logging
+from pathlib import Path
+import subprocess
 
 import pytest
 import torch
@@ -11,6 +13,7 @@ from tilelang import tvm
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import CroutonLayout, make_hmx_activation_layout, make_hmx_output_layout
 from tilelang.hexagon.intrinsics.panel import PanelLayout, make_hvx_panel_layout, pack_panel, unpack_panel
+from test_tilelang_hexagon_dequant_sim import SIMULATOR, _tool
 from test_tilelang_hexagon_gemm_int import DEVICE, _lower
 
 
@@ -311,8 +314,33 @@ def test_exact_integer_hmx(shape, mode, workers, paired):
     assert torch.equal(actual.long(), reference * (2 if mode == "add" else 1))
 
 
-def _byte_copy(dtype, dma_rows=64):
-    shape = (192, 96)
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_wide_byte_crouton_pack_on_simulator(tmp_path, arch):
+    fixture = Path(__file__).with_name("hvx_byte_crouton_pack_sim.cc")
+    executable = tmp_path / "pack"
+    subprocess.run(
+        [
+            _tool("hexagon-clang++"),
+            f"-m{arch}",
+            "-mhvx",
+            "-mhvx-length=128B",
+            "-O2",
+            "-std=c++17",
+            "-I",
+            fixture.parents[3] / "src",
+            fixture,
+            "-o",
+            executable,
+        ],
+        check=True,
+        timeout=180,
+    )
+    subprocess.run([_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", executable], cwd=tmp_path, check=True, timeout=180)
+
+
+def _byte_copy(dtype, dma_rows=64, cols=96):
+    shape = (192, cols)
 
     @T.prim_func
     def copy(X: T.Tensor(shape, dtype), Packed: T.Tensor(shape, dtype), Y: T.Tensor((64, 32), dtype)):
@@ -333,10 +361,11 @@ def _byte_copy(dtype, dma_rows=64):
 
 
 @pytest.mark.parametrize("dtype", ["uint8", "int8"])
-def test_byte_crouton_copy_and_dma_lowering(dtype):
-    src = _lower(_byte_copy(dtype)).kernel_source
+@pytest.mark.parametrize("cols", [96, 288])
+def test_byte_crouton_copy_and_dma_lowering(dtype, cols):
+    src = _lower(_byte_copy(dtype, cols=cols)).kernel_source
     assert "tl_crouton_copy<true, false>" in src and "tl_crouton_copy<false, false>" in src
-    assert "(uint32_t)18432" in src and "(uint32_t)2048" in src
+    assert f"(uint32_t){192 * cols}" in src and "(uint32_t)2048" in src
 
 
 def test_byte_crouton_dma_requires_64_rows():
@@ -346,14 +375,15 @@ def test_byte_crouton_dma_requires_64_rows():
 
 @DEVICE
 @pytest.mark.parametrize("dtype", ["uint8", "int8"])
-def test_byte_crouton_copy_matches_packed_bytes(dtype):
-    x = torch.randint(0, 256, (192, 96), dtype=torch.uint8).to(getattr(torch, dtype))
-    kernel = tilelang.compile(_byte_copy(dtype), out_idx=[1, 2], target="hexagon")
+@pytest.mark.parametrize("cols", [96, 288])
+def test_byte_crouton_copy_matches_packed_bytes(dtype, cols):
+    x = torch.randint(0, 256, (192, cols), dtype=torch.uint8).to(getattr(torch, dtype))
+    kernel = tilelang.compile(_byte_copy(dtype, cols=cols), out_idx=[1, 2], target="hexagon")
     try:
         packed, y = kernel(x)
     finally:
         kernel.adapter.close()
-    expected = x.reshape(3, 16, 4, 3, 32).permute(0, 3, 1, 4, 2).contiguous()
+    expected = x.reshape(3, 16, 4, cols // 32, 32).permute(0, 3, 1, 4, 2).contiguous()
     assert torch.equal(packed.flatten(), expected.flatten())
     assert torch.equal(y, x[64:128, 32:64])
 

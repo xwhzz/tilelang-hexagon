@@ -349,7 +349,28 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
   for (int i = 0; i < rows;) {
     int r = r0 + i;
     bool four = cs == 1 && !(r & 3) && rows - i >= 4;
-    for (int j = 0; j < cols;) {
+    int j = 0;
+    if constexpr (Pack) {
+      if (four && !(c0 & 31)) {
+        // Four complete input registers fill four adjacent Crouton tiles.
+        for (; cols - j >= 128; j += 128) {
+          Byte *group = tiles + ((r / 64) * col_tiles + (c0 + j) / 32) * 2048 +
+                        ((r & 63) / 4) * 128;
+          Byte *row = m + i * rs + j;
+          HVX_VectorPair a =
+              Q6_W_vshuff_VVR(tl_hvx_loadu(row + rs), tl_hvx_loadu(row), -1);
+          HVX_VectorPair b = Q6_W_vshuff_VVR(tl_hvx_loadu(row + 3 * rs),
+                                             tl_hvx_loadu(row + 2 * rs), -1);
+          HVX_VectorPair lo = Q6_W_vshuff_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -2);
+          HVX_VectorPair hi = Q6_W_vshuff_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -2);
+          *reinterpret_cast<HVX_Vector *>(group) = Q6_V_lo_W(lo);
+          *reinterpret_cast<HVX_Vector *>(group + 2048) = Q6_V_hi_W(lo);
+          *reinterpret_cast<HVX_Vector *>(group + 4096) = Q6_V_lo_W(hi);
+          *reinterpret_cast<HVX_Vector *>(group + 6144) = Q6_V_hi_W(hi);
+        }
+      }
+    }
+    for (; j < cols;) {
       int c = c0 + j;
       int n = 32 - (c & 31);
       if (n > cols - j)
