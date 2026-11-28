@@ -368,6 +368,26 @@ def test_byte_crouton_copy_and_dma_lowering(dtype, cols):
     assert f"(uint32_t){192 * cols}" in src and "(uint32_t)2048" in src
 
 
+def test_integer_gemm_from_address_bound_layouts():
+    @T.prim_func
+    def packed(A: T.Tensor((64, 128), "uint8"), W: T.Tensor((64, 128), "int8"), C: T.Tensor((64, 64), "int32")):
+        with T.Kernel(1):
+            arena = T.alloc_shared((16384,), "uint8", align=2048)
+            a = T.make_tensor_from_addr(T.address_of(arena[0]), (64, 128), "uint8", storage_scope="shared.dyn")
+            w = T.make_tensor_from_addr(
+                T.handle_add_byte_offset(T.address_of(arena[0]), 8192), (64, 128), "int8", storage_scope="shared.dyn"
+            )
+            c = T.alloc_shared((64, 64), "int32")
+            T.annotate_layout({a: make_hmx_activation_layout(a), w: make_hvx_panel_layout(w, paired=True)})
+            T.copy(A, a)
+            for i, j in T.Parallel(64, 128):
+                w[i, j] = W[i, j]
+            T.gemm(a, w, c, transpose_B=True, clear_accum=True)
+            T.copy(c, C)
+
+    assert "tl_hexagon_hmx_gemm_int<" in _lower(packed).kernel_source
+
+
 def test_byte_crouton_dma_requires_64_rows():
     with pytest.raises(Exception, match="multiples of 64"):
         _lower(_byte_copy("uint8", dma_rows=32))
