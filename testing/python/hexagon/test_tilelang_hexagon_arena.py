@@ -156,3 +156,79 @@ def test_generated_source_is_deterministic():
     # must not depend on pointer values.
     sources = {_source(flash.make_flash(64, 256, 64, 64)) for _ in range(8)}
     assert len(sources) == 1
+
+
+def test_exclusive_arena_view_chains():
+    from tilelang.hexagon.transform import MarkExclusiveBuffers
+
+    tir = tvm.tirx
+    arena = tir.decl_buffer((2048,), "uint8", name="arena", scope="shared.dyn")
+    parent = tir.decl_buffer((256,), "int32", name="parent", scope="shared.dyn")
+    alias = tir.decl_buffer((128,), "int32", name="alias", scope="shared.dyn")
+    left, right, other = [tir.decl_buffer((16,), "int32", name=n, scope="shared.dyn") for n in ("left", "right", "other")]
+    offset = tir.handle_add_byte_offset
+    for case, expected in [
+        ("adjacent", {"left", "right", "other"}),
+        ("overlap", {"other"}),
+        ("negative", {"other"}),
+        ("alias", {"left", "right", "other"}),
+        ("parent", {"other"}),
+        ("opaque", set()),
+        ("dynamic", set()),
+        ("dynamic_bytes", set()),
+        ("dynamic_address", set()),
+        ("root", set()),
+    ]:
+        index = tir.Var("index", "int32")
+        at = index if case == "dynamic" else (8 if case == "overlap" else 16)
+        right_ptr = offset(tir.address_of(parent[4 + at]), 32)
+        if case == "dynamic_address":
+            right_ptr = tir.address_of(parent[index])
+        if case == "dynamic_bytes":
+            right_ptr = offset(tir.address_of(parent[0]), index)
+        if case == "negative":
+            right_ptr = offset(right_ptr, -64)
+        statements = [
+            tir.AllocBuffer(arena),
+            tir.Bind(parent.data, offset(arena.data, 128)),
+            tir.DeclBuffer(parent),
+            tir.Bind(alias.data, parent.data if case == "alias" else tir.address_of(parent[4])),
+            tir.Bind(left.data, offset(tir.address_of(alias[0]), 32)),
+            tir.Bind(right.data, right_ptr),
+            tir.Bind(other.data, offset(arena.data, 1536)),
+            *(tir.BufferStore(buf, 0, [0]) for buf in (left, right, other)),
+        ]
+        if case == "parent":
+            statements.append(tir.BufferStore(parent, 0, [0]))
+        elif case == "opaque":
+            statements.append(tir.Evaluate(tir.call_extern("int32", "use", parent.data)))
+        elif case == "root":
+            statements.append(tir.BufferStore(arena, tir.const(0, "uint8"), [0]))
+        func = tir.PrimFunc([index], tir.SeqStmt(statements))
+        body = MarkExclusiveBuffers()(tvm.IRModule({"main": func}))["main"].body
+        marked = {
+            stmt.var.name
+            for stmt in body.seq
+            if isinstance(stmt, tir.Bind) and isinstance(stmt.value, tir.Call) and stmt.value.op.name == "tl.hexagon_exclusive_pointer"
+        }
+        assert marked == expected, case
+
+
+def test_map_between_disjoint_arena_views():
+    @T.prim_func
+    def kernel(A: T.Tensor((256,), "float32"), B: T.Tensor((256,), "float32")):
+        with T.Kernel(1):
+            arena = T.alloc_shared((2048,), "uint8")
+            a = T.make_tensor_from_addr(T.handle_add_byte_offset(T.address_of(arena[0]), 0), (256,), "float32", storage_scope="shared.dyn")
+            b = T.make_tensor_from_addr(
+                T.handle_add_byte_offset(T.address_of(arena[0]), 1024), (256,), "float32", storage_scope="shared.dyn"
+            )
+            T.copy(A, a)
+            for i in T.Parallel(256):
+                b[i] = a[i] + T.float32(1)
+            T.copy(b, B)
+
+    source = _source(kernel)
+    for name, offset in (("a", 0), ("b", 1024)):
+        assert re.search(rf"void\* {name} = tl_exclusive\(.*\[0\].* \+ {offset}\)\)\);", source), source
+    assert any("((float*)b)" in line.partition(" = ")[0] and "((float*)a)" in line.partition(" = ")[2] for line in source.splitlines())
