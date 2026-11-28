@@ -58,11 +58,12 @@ def main():
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no-think", action="store_true", help="LFM3: answer without the <think> section its template asks for")
+    p.add_argument("--w8a8", action="store_true", help="token-batch W8A8 prefill on a Q4 bundle")
     args = p.parse_args()
     assert args.prompt or args.chat, "--prompt or --chat"
     text = Text(args.checkpoint)
     t0 = time.time()
-    decoder = Decoder(args.bundle, args.device_bundle)
+    decoder = Decoder(args.bundle, args.device_bundle, w8a8=args.w8a8)
     print(f"[session ready in {time.time() - t0:.0f} s]", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []
     try:

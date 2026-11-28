@@ -42,6 +42,9 @@ def main():
     p.add_argument("--max-pos", type=int, default=4096, help="the KV cache's positions (Decoder's max_pos)")
     p.add_argument("--depth", type=int, default=0, help="positions of context before each test, prefilled untimed")
     p.add_argument("--processes", default="auto", help="the DSP processes of the fp16 bundle (Decoder's processes)")
+    p.add_argument("--w8a8", action="store_true", help="token-batch W8A8 prefill on a Q4 bundle")
+    p.add_argument("--workers", type=int, default=6, help="W8A8 prefill workers")
+    p.add_argument("--profile-prefill", action="store_true", help="report cycles per W8A8 phase")
     args = p.parse_args()
     pp = [int(v) for v in args.pp.split(",") if int(v or 0)]
     tg = [int(v) for v in args.tg.split(",") if int(v or 0)]
@@ -50,7 +53,15 @@ def main():
     rows = named[args.prefill_rows] if args.prefill_rows in named else int(args.prefill_rows)
     processes = args.processes if args.processes == "auto" else int(args.processes)
     decoder = Decoder(
-        args.bundle, args.device_bundle, max_pos=args.max_pos, max_tokens=args.max_pos, prefill_rows=rows, processes=processes
+        args.bundle,
+        args.device_bundle,
+        max_pos=args.max_pos,
+        max_tokens=args.max_pos,
+        prefill_rows=rows,
+        processes=processes,
+        w8a8=args.w8a8,
+        prefill_workers=args.workers,
+        profile_prefill=args.profile_prefill,
     )
     stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
     print(f"session ready in {time.time() - t0:.0f} s" + (f"; the layers' stages: {stages}" if stages else ""))
@@ -81,6 +92,25 @@ def main():
         for n in pp:
             s = median(lambda n=n: prefill(prompt[depth : depth + n], depth))
             print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
+            if args.profile_prefill:
+                from prefill_int8 import COUNTERS, PHASES
+
+                workers, counters = decoder.prefill_profile(n, details=True)
+                cycles = workers.amax(2)
+                print("Last run, maximum worker cycles per batch and layer")
+                print("batch layer " + " | ".join(PHASES))
+                for b, batch in enumerate(cycles.tolist()):
+                    for l, layer in enumerate(batch):
+                        print(b, l, *layer)
+                print("Per-worker pcycles and gate chunk counts (epilogue and quantize include their own I/O waits)")
+                print("batch layer phase worker phase_cycles " + " | ".join(COUNTERS))
+                for b, batch in enumerate(workers.tolist()):
+                    for l, layer in enumerate(batch):
+                        for phase, name in enumerate(PHASES):
+                            if name == "attention" and l not in decoder.c.attention_layers:
+                                continue
+                            for w, phases in enumerate(layer):
+                                print(b, l, name, w, phases[phase], *counters[b, l, w, phase].tolist())
         for n in tg:
             s = median(lambda n=n: decoder.run([decoder.c.bos], depth, n, 1, args.temperature))
             print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)

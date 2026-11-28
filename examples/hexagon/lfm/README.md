@@ -137,6 +137,29 @@ The prefill's keys and values match the decode's, a token a step, to 4.3e-3
 at most (the last attention layer's keys), and the tokens generated after it
 match the decode's.
 
+### Token-batch W8A8 prefill
+
+On a group-64 Q4 LFM2 bundle, `generate.py --w8a8` and `bench.py --w8a8`
+select the layer-major integer prefill. It converts each weight panel once
+per token batch and uses a separate activation scale per row and
+per FFN down-projection slice. The KV cache and convolution history feed
+the same decode kernel. Longer prompts run several batches in one DSP call.
+
+`bench.py --pp 512,1024 --tg 0 --w8a8` times the default six-worker schedule.
+On v79, alternating with llama.cpp's integer HMX path in the same session,
+it ran pp512 at 10617-10981 t/s (llama.cpp 9409-9428) and pp1024 at
+11216-11251 t/s (llama.cpp 8924-8980). Host WikiText-2 perplexity of its
+numerics on the RTN bundle (16 windows) is 16.3278, against 16.2385 for fp16.
+The default uses 512-row batches for requests shorter than 1,024 tokens. For
+longer requests it uses 1,024 rows when the target VTCM budget permits. Set
+`--prefill-rows` to fix the batch size, or `--workers` to change the worker
+count. `--profile-prefill` prints DSP cycles by batch, layer and phase. It
+also breaks down weight submission, DMA waits, weight conversion, fused GEMM,
+epilogues and activation quantization for every worker. For the host reference, use
+`quantize.py --model CHECKPOINT --eval BUNDLE --text CORPUS --windows 16 --w8a8`.
+It uses the Hexagon SDK simulator from `HEXAGON_TOOLS_ROOT` to evaluate the
+binary16 math for `--arch` (v79 by default).
+
 ### Numerical checks
 
 For the Q4 bundle, `BundleModel` rounds projection inputs to int16 with one
@@ -215,9 +238,10 @@ card](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct) gives NexaML on
 the NPU 4391 t/s prefill and 82 t/s decode for LFM2.5-1.2B (LFM2-1.2B's
 architecture, other weights), with a 1K-token prompt and 100 new tokens,
 without saying how they are timed. On this phone, nexa's demo app decodes at
-65-68 t/s and prefills a 40-token prompt at 1.1-1.5k t/s, and llama.cpp's
-Hexagon backend (Q4_0, `llama-bench -p 1024 -n 128`) runs pp1024 at 3175 t/s
-and tg128 at 35.6 t/s.
+65-68 t/s and prefills a 40-token prompt at 1.1-1.5k t/s. llama.cpp's
+Hexagon backend (Q4_0, `llama-bench -p 512,1024 -n 0 -ngl 99 --device HTP0`)
+runs pp512 at 9409-9428 t/s and pp1024 at 8924-8980 t/s with its integer HMX
+matmuls (`GGML_HEXAGON_MM_SELECT=3`); see the W8A8 prefill below.
 
 ## LFM3
 

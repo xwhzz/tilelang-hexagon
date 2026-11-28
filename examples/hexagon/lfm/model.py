@@ -203,6 +203,8 @@ class Model:
     def linear(self, name: str, x: torch.Tensor) -> torch.Tensor:
         return x @ self.w[name].t()
 
+    normalize = staticmethod(rms_norm)
+
     def logits(self, x: torch.Tensor) -> torch.Tensor:
         return self.linear("lm_head.weight", rms_norm(x, self.w["model.embedding_norm.weight"], self.c.eps))
 
@@ -240,29 +242,37 @@ class Model:
         q = self.linear(p + "q_proj.weight", x).view(T, c.heads, c.head_dim).transpose(0, 1)
         k = self.linear(p + "k_proj.weight", x).view(T, c.kv_heads, c.head_dim).transpose(0, 1)
         v = self.linear(p + "v_proj.weight", x).view(T, c.kv_heads, c.head_dim).transpose(0, 1)
-        q = rms_norm(q, self.w[p + "q_layernorm.weight"], c.eps)
-        k = rms_norm(k, self.w[p + "k_layernorm.weight"], c.eps)
+        q = self.normalize(q, self.w[p + "q_layernorm.weight"], c.eps)
+        k = self.normalize(k, self.w[p + "k_layernorm.weight"], c.eps)
         angles = rope_angles(torch.arange(pos, pos + T), c.head_dim, *c.rope[kind])
         q, k = rope(q, angles), rope(k, angles)
         k_cache, v_cache = torch.cat([k_cache, k], 1), torch.cat([v_cache, v], 1)
         group = c.heads // c.kv_heads
         kk = k_cache.repeat_interleave(group, 0)
         vv = v_cache.repeat_interleave(group, 0)
-        scores = (q @ kk.transpose(1, 2)) / math.sqrt(c.head_dim)
         L = k_cache.shape[1]
         key, query = torch.arange(L)[None, :], torch.arange(T)[:, None] + pos
         mask = key > query
         if kind == SLIDING:
             mask |= key <= query - c.window
-        scores = scores.masked_fill(mask, float("-inf"))
-        out = (scores.softmax(-1) @ vv).transpose(0, 1)  # [T, heads, head_dim]
+        out = self._attention_values(q, kk, vv, mask).transpose(0, 1)  # [T, heads, head_dim]
         if c.head_gate:
             out = out * torch.sigmoid(self.linear(p + "gate_proj.weight", x))[:, :, None]
         return self.linear(p + "out_proj.weight", out.reshape(T, c.heads * c.head_dim)), k_cache, v_cache
 
+    def _attention_values(self, q, k, v, mask):
+        scores = (q @ k.transpose(1, 2)) / math.sqrt(self.c.head_dim)
+        return scores.masked_fill(mask, float("-inf")).softmax(-1) @ v
+
     def _ffn(self, layer: int, x: torch.Tensor) -> torch.Tensor:
         p = f"model.layers.{layer}.feed_forward."
         return self.linear(p + "w2.weight", torch.nn.functional.silu(self.linear(p + "w1.weight", x)) * self.linear(p + "w3.weight", x))
+
+    def _add_ffn(self, layer, h, residual):
+        f = self._ffn(layer, h)
+        if self.c.sandwich_norm:
+            f = self.normalize(f, self.w[f"model.layers.{layer}.post_ffn_norm.weight"], self.c.eps)
+        return residual + f
 
     def run(self, tokens: torch.Tensor, state: State) -> torch.Tensor:
         """Run `tokens` [T] from `state`; returns the hidden states [T, dim]."""
@@ -271,7 +281,7 @@ class Model:
         ai = ci = 0
         for layer in range(c.layers):
             p = f"model.layers.{layer}."
-            h = rms_norm(x, self.w[p + "operator_norm.weight"], c.eps)
+            h = self.normalize(x, self.w[p + "operator_norm.weight"], c.eps)
             if c.is_attention(layer):
                 out, state.k[ai], state.v[ai] = self._attention(layer, h, state.k[ai], state.v[ai], state.pos)
                 ai += 1
@@ -279,12 +289,9 @@ class Model:
                 out, state.conv[ci] = self._conv(layer, h, state.conv[ci])
                 ci += 1
             if c.sandwich_norm:
-                out = rms_norm(out, self.w[p + "post_operator_norm.weight"], c.eps)
+                out = self.normalize(out, self.w[p + "post_operator_norm.weight"], c.eps)
             x = x + out
-            f = self._ffn(layer, rms_norm(x, self.w[p + "ffn_norm.weight"], c.eps))
-            if c.sandwich_norm:
-                f = rms_norm(f, self.w[p + "post_ffn_norm.weight"], c.eps)
-            x = x + f
+            x = self._add_ffn(layer, self.normalize(x, self.w[p + "ffn_norm.weight"], c.eps), x)
         state.pos += tokens.shape[0]
         return x
 

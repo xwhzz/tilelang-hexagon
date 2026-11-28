@@ -2,6 +2,7 @@
 bundles, and the 4-bit decode and prefill kernels, on small random models
 with the real ones' structures (tiny.py)."""
 
+import math
 import os
 import re
 import sys
@@ -47,7 +48,7 @@ def test_interactive_chat_prefix_reuse_is_opt_in(monkeypatch, opt_in):
     import generate
 
     calls = []
-    monkeypatch.setattr(generate, "Decoder", lambda *_: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(generate, "Decoder", lambda *_, **kw: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(generate, "Text", lambda *_: object())
     monkeypatch.setattr(generate, "reply", lambda *_, reuse=False: calls.append(reuse) or "answer")
     monkeypatch.setattr(sys, "stdin", StringIO("one\ntwo\n"))
@@ -1235,3 +1236,438 @@ def test_compact_rope_coefficients_stay_inside_each_row():
                 coeff = decode_fp16.rope_coefficient(values, 0, lane, c.head_dim // 2, span, layout.width, identity)
                 expected = span.start + lane + 2 if lane < len(span) else identity
                 assert analyzer.simplify(coeff).value == expected
+
+
+def test_token_batch_projection_integer_rounding():
+    import numpy as np
+    from quantize import PrefillProjection
+    from w8a8 import quantize_rows
+
+    # Positive and negative half-ties, a zero row and a different scale in part two.
+    a = torch.tensor([[127.0, 0.5, -0.5, -127.0], [0.0] * 4])
+    q, scale = quantize_rows(a.numpy())
+    np.testing.assert_array_equal(q, [[255, 129, 127, 1], [128] * 4])
+    weights = torch.tensor([[[127, 1, 2, -128], [-127, 1, -1, 0]]] * 2, dtype=torch.int8)
+    shifts = torch.tensor([[1, 3], [3, 0]])
+    sw = torch.tensor([[0.5, 0.25], [2.0, 1.0]])
+    proj = PrefillProjection(weights, sw, "ffn.w2", packed_q4=(None, None), shifts=shifts)
+    residual = torch.full((2, 2), 3.0)
+    got = proj.linear(torch.cat((a, 2 * a), -1), residual=residual)
+    dot = (torch.from_numpy(q).long() - 128) @ weights[0].long().T
+    want = torch.zeros_like(residual)
+    for i in range(2):
+        step = 2 ** shifts[i]
+        codes = torch.div(dot + step // 2, step, rounding_mode="floor").short()
+        want = want + codes.float() * torch.from_numpy(scale) * (i + 1) * (sw[i] * step)
+    torch.testing.assert_close(got, residual + want, rtol=0, atol=0)
+
+    # Adding these two half-ulp contributions separately would lose both.
+    ones = torch.ones((2, 1, 1), dtype=torch.int8)
+    split = PrefillProjection(ones, torch.ones(2, 1), "ffn.w2", packed_q4=(None, None), shifts=torch.zeros(2, 1, dtype=torch.int32))
+    large = torch.tensor([[2**24]], dtype=torch.float32)
+    torch.testing.assert_close(split.linear(torch.ones(1, 2), residual=large), large + 2, rtol=0, atol=0)
+
+
+def _run_lfm_map(tmp_path, arch, kernel, main, data):
+    import subprocess
+
+    from test_tilelang_hexagon_dequant_sim import _tool
+
+    if os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1":
+        pytest.skip("set TL_HEXAGON_SIMULATOR_TEST=1 to run the Hexagon SDK simulator")
+    ((_, src, _, _),) = lower_kernels([(kernel, [])], target={"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    # Standalone simulator processes supply their own aligned VTCM arena.
+    header = tmp_path / "tl_templates/hexagon/vtcm.h"
+    header.parent.mkdir(parents=True)
+    header.write_text("#pragma once\n")
+    driver = tmp_path / "quantize.cc"
+    driver.write_text(
+        """
+#include <cstdio>
+#include <tl_templates/hexagon/common.h>
+alignas(2048) static uint8_t arena[4096];
+static uint8_t *tl_vtcm_arena() { return arena; }
+static unsigned tl_vtcm_shared_high_water;
+"""
+        + src
+        + main
+    )
+    exe = tmp_path / "quantize"
+    flags = ["-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", "-mllvm", "--disable-handle-qfp", "-mllvm", "-hexagon-insert=false"]
+    subprocess.run(
+        [_tool("hexagon-clang++"), f"-m{arch}", *flags, "-I", tmp_path, "-I", LFM.parents[2] / "src", driver, "-o", exe],
+        check=True,
+        timeout=180,
+    )
+    inputs, outputs = tmp_path / "inputs", tmp_path / "outputs"
+    inputs.write_bytes(data)
+    subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", inputs, outputs], cwd=tmp_path, check=True, timeout=180
+    )
+    return outputs.read_bytes()
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_token_batch_quant_multipliers_on_simulator(tmp_path, arch):
+    import numpy as np
+    from prefill_int8 import quant_multipliers
+    from w8a8 import quant_multiplier
+
+    @T.prim_func
+    def reciprocal(X: T.Tensor((64,), "float32"), Rows: T.Tensor((64,), "float32"), Weights: T.Tensor((64,), "float32")):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            quant_multipliers(X, Rows, 0)
+            quant_multipliers(X, Weights, 5)
+
+    main = """
+alignas(128) static float x[64], row[64], weight[64];
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out) return 1;
+  while (fread(x, sizeof x, 1, in) == 1) {
+    if (reciprocal_kernel(x, row, weight) || fwrite(row, sizeof row, 1, out) != 1 ||
+        fwrite(weight, sizeof weight, 1, out) != 1) return 2;
+  }
+  return fclose(out);
+}
+"""
+    # All positive finite half maxima, the zero-channel clamp, random positive
+    # binary32 maxima, and the exponent and half-ulp boundaries around 127/64.
+    halves = np.arange(1, 0x7C00, dtype="uint16").view("float16").astype("float32")
+    random = np.random.default_rng(817).integers(1, 0x7F800000, size=8192, dtype="uint32").view("float32")
+    boundaries = np.array([1, 0x007FFFFF, 0x00800000, 0x3FFDFFFF, 0x3FFE0000, 0x3FFE0001, 0x7F7FFFFF], dtype="uint32").view("float32")
+    x = np.concatenate(([np.float32(1e-30)], halves, random, boundaries))
+    x = np.pad(x, (0, -len(x) % 64), mode="edge")
+    raw = _run_lfm_map(tmp_path, arch, reciprocal, main, x.tobytes())
+    actual = np.frombuffer(raw, dtype="float32").reshape(-1, 2, 64)
+    with np.errstate(over="ignore"):
+        for i, numerator in enumerate((127, 4064)):
+            expected = (numerator / x.astype("float64")).astype("float32")
+            got = actual[:, i, :].ravel()
+            np.testing.assert_array_equal(got.view("uint32"), quant_multiplier(x, 5 * i).view("uint32"))
+            np.testing.assert_array_max_ulp(got, expected, maxulp=1)
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_token_batch_hidden_codes_on_simulator(tmp_path, arch):
+    import numpy as np
+    from prefill_int8 import quantize_hidden
+    from w8a8 import quant_multiplier, quantize_rows
+
+    @T.prim_func
+    def codes(X: T.Tensor((1, 8, 256), "float16"), R: T.Tensor((8,), "float32"), Q: T.Tensor((8, 256), "uint8")):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            quantize_hidden(X, 0, R, Q)
+
+    main = """
+alignas(128) static half x[8*256];
+alignas(128) static float r[8];
+alignas(128) static uint8_t q[8*256];
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(x, sizeof x, 1, in) != 1 || fread(r, sizeof r, 1, in) != 1) return 1;
+  if (codes_kernel(x, r, q) || fwrite(q, sizeof q, 1, out) != 1) return 2;
+  return fclose(out);
+}
+"""
+    # Adjacent half peaks on either side of the largest half multiplier,
+    # a subnormal row and an all-zero row in the same eight-row tile.
+    edge = np.float16(127 / 65504)
+    peaks = np.array([0, 2**-20, np.nextafter(edge, np.float16(0)), edge, np.nextafter(edge, np.float16(1)), 1, 127, 65504], np.float32)
+    x = (np.random.default_rng(79).uniform(-1, 1, (8, 256)) * peaks[:, None]).astype(np.float16)
+    x[:, 0], x[:, 1] = peaks, -peaks
+    x[6, 2:6] = [-1.5, -0.5, 0.5, 1.5]
+    rec = quant_multiplier(np.where(peaks > 0, peaks, np.float32(1)), 0)
+    assert (rec > 65504).any() and (rec <= 65504).any()
+    raw = _run_lfm_map(tmp_path, arch, codes, main, x.tobytes() + rec.tobytes())
+    expected, _ = quantize_rows(x, token_batch=True, hidden=True)
+    np.testing.assert_array_equal(np.frombuffer(raw, np.uint8).reshape(x.shape), expected)
+
+
+def test_token_batch_gate_scale_guard_on_simulator(tmp_path):
+    import numpy as np
+    from prefill_int8 import COUNTERS, FALLBACK_CHUNKS, FAST_CHUNKS, gate_epilogue, gate_scales, swiglu
+    from w8a8 import backend_half_tables
+
+    @T.prim_func
+    def gate(
+        G: T.Tensor((64, 64), "int16"),
+        U: T.Tensor((64, 64), "int16"),
+        A: T.Tensor((64,), "float32"),
+        W: T.Tensor((64,), "float32"),
+        V: T.Tensor((64,), "float32"),
+        H: T.Tensor((64, 64), "float16"),
+        Ref: T.Tensor((64, 64), "float16"),
+        Counts: T.Tensor((2,), "int64"),
+        valid: T.int32,
+        use_half: T.int32,
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            hg = T.alloc_shared((64,), "float16")
+            hu = T.alloc_shared((64,), "float16")
+            ok = T.alloc_shared((1,), "int32")
+            gate_scales(W, V, hg, hu, ok)
+            cycles = T.alloc_local((len(COUNTERS),), "int64")
+            cycles[FAST_CHUNKS] = T.int64(0)
+            cycles[FALLBACK_CHUNKS] = T.int64(0)
+            gate_epilogue(G, U, A, 0, W, V, hg, hu, ok, H, 0, valid, cycles)
+            Counts[0] = cycles[FAST_CHUNKS]
+            Counts[1] = cycles[FALLBACK_CHUNKS]
+            if use_half != 0:
+                ha = T.alloc_shared((64,), "float16")
+                T.copy(A, ha)
+                swiglu(G, U, ha, 0, hg, hu, Ref, 0)
+            else:
+                swiglu(G, U, A, 0, W, V, Ref, 0)
+
+    main = """
+alignas(128) static int16_t g[4096], u[4096];
+alignas(128) static float a[64], w[64], v[64];
+alignas(128) static half h[4096], ref[4096];
+alignas(128) static int64_t counts[2];
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(g, sizeof g, 1, in) != 1 || fread(u, sizeof u, 1, in) != 1) return 1;
+  int valid, use_half;
+  while (fread(&valid, sizeof valid, 1, in) == 1) {
+    if (fread(&use_half, sizeof use_half, 1, in) != 1 || fread(a, sizeof a, 1, in) != 1 || fread(w, sizeof w, 1, in) != 1 ||
+        fread(v, sizeof v, 1, in) != 1 || gate_kernel(g, u, a, w, v, h, ref, counts, valid, use_half) ||
+        counts[0] != use_half || counts[1] != 1 - use_half ||
+        fwrite(h, sizeof h, 1, out) != 1 || fwrite(ref, sizeof ref, 1, out) != 1) return 2;
+  }
+  return fclose(out);
+}
+"""
+    rng = np.random.default_rng(79)
+    g, u = rng.integers(-32768, 32768, size=(2, 64, 64), dtype="int16")
+    data = bytearray(g.tobytes() + u.tobytes())
+    cases = []
+
+    # An unsafe column or row switches both projections to FP32. A large
+    # row scale paired with a small weight would overflow a half intermediate.
+    def scaled(dot, row_scale, weight, dtype):
+        return (dot.astype(dtype) * row_scale.astype(dtype)[:, None] * weight.astype(dtype)).astype("float16")
+
+    for valid, row, col in [(64, 0.03, 0.004), (64, 2**-14, 1), (63, 0.03, 0.004), (64, 32, 0.004), (64, 2**-20, 8192), (64, 0.03, 0)]:
+        a = rng.uniform(0.02, 0.04, 64).astype("float32")
+        w = rng.uniform(0.002, 0.004, 64).astype("float32")
+        v = rng.uniform(0.003, 0.005, 64).astype("float32")
+        a[0], w[0] = row, col
+        if col == 8192:
+            # Keep all outputs finite while checking the large column fallback.
+            a.fill(2**-20)
+        dtype = np.float16 if valid == 64 and 2**-14 <= row <= 1 and 2**-14 <= col <= 1 else np.float32
+
+        data.extend(np.array([valid, dtype == np.float16], dtype="int32").tobytes() + a.tobytes() + w.tobytes() + v.tobytes())
+        cases.append((scaled(g, a, w, dtype), scaled(u, a, v, dtype)))
+    raw = _run_lfm_map(tmp_path, "v79", gate, main, data)
+    sigmoid = backend_half_tables("v79")[0].numpy()
+    with np.errstate(over="ignore"):
+        expected = np.stack([(gg * sigmoid[gg.view("uint16")]) * uu for gg, uu in cases])
+    got, forced = np.frombuffer(raw, "float16").reshape(len(cases), 2, 64, 64).transpose(1, 0, 2, 3)
+    np.testing.assert_array_equal(got, forced)
+    # The SDK and NumPy can round subnormal intermediates differently.
+    np.testing.assert_allclose(got.astype("float32"), expected.astype("float32"), rtol=0, atol=np.finfo(np.float16).tiny)
+
+
+@pytest.mark.parametrize(
+    "rows,capacity,max_tokens,error,attempts",
+    [
+        ("auto", 8 << 20, 1024, None, [1024]),
+        ("auto", 6 << 20, 1024, "simultaneous VTCM arenas", [1024, 512]),
+        ("auto", 0, 1024, None, [512]),
+        ("auto", 8 << 20, 1023, None, [512]),
+        ("auto", 8 << 20, 1024, "unrelated failure", [1024]),
+        (1024, 6 << 20, 1024, "simultaneous VTCM arenas", [1024]),
+    ],
+)
+def test_token_batch_schedule_selection(tiny_bundle, monkeypatch, rows, capacity, max_tokens, error, attempts):
+    from types import SimpleNamespace
+
+    import decode
+    import prefill_int8
+    import tilelang.backend.target as targets
+    import tilelang.hexagon.runtime.session as sessions
+    from tvm.error import InternalError
+
+    target = SimpleNamespace(attrs={"vtcm-capacity": capacity})
+    monkeypatch.setattr(targets, "determine_target", lambda *args, **kwargs: target)
+    monkeypatch.setattr(decode, "make_decode", lambda *args: "decode")
+    monkeypatch.setattr(prefill_int8, "make_prefill", lambda c, shapes, tb, *args, **kwargs: tb)
+    observed = []
+
+    class ReachedWeightLoad(Exception):
+        pass
+
+    def session(kernels, **kwargs):
+        tb = kernels[-1][0]
+        observed.append(tb)
+        if tb == 1024 and error:
+            raise InternalError(error)
+
+    def load(*args):
+        raise ReachedWeightLoad
+
+    monkeypatch.setattr(sessions, "Session", session)
+    monkeypatch.setattr(bundle, "load", load)
+    expected = InternalError if error and len(attempts) == 1 else ReachedWeightLoad
+    with pytest.raises(expected):
+        Decoder(tiny_bundle[-1], prefill_rows=rows, max_tokens=max_tokens, w8a8=True)
+    assert observed == attempts
+
+
+@pytest.mark.parametrize("n,count", [(511, 1), (512, 1), (513, 2), (1023, 2), (1024, 1), (1025, 2), (2049, 3)])
+def test_token_batch_adaptive_profile(n, count):
+    from types import SimpleNamespace
+
+    from prefill_int8 import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
+
+    decoder = Decoder.__new__(Decoder)
+    decoder.adaptive_prefill = decoder.profile_prefill = True
+    decoder.prefill_rows = 1024
+    decoder.profile_shape = (profile_batches(n, 1024, True), 2, 3, PROFILE_WORDS)
+    words = torch.arange(math.prod(decoder.profile_shape), dtype=torch.int64).view(decoder.profile_shape)
+    decoder.phase_times = SimpleNamespace(read=lambda size: words.numpy().tobytes()[:size])
+    phases, totals = decoder.prefill_profile(n, details=True)
+    assert decoder.profile_shape[0] >= count and phases.shape == (count, 2, 3, len(PHASES))
+    assert torch.all(phases == 1)
+    torch.testing.assert_close(totals.flatten(-2), words[:count, ..., len(PHASES) + 1 :])
+    assert totals.shape[-1] == len(COUNTERS)
+
+
+@pytest.mark.parametrize("rows,workers,profile", [(128, 6, False), (128, 6, True), (1024, 1, True)])
+def test_token_batch_prefill_lowering(tiny_bundle, rows, workers, profile):
+    from prefill_int8 import make_prefill as token_batch
+
+    c, _, _, path = tiny_bundle
+    header = bundle.read_header(path)
+    shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
+    capacity = max(rows, 256)
+    kernel = token_batch(c, shapes, rows, capacity, capacity, workers=workers, adaptive=rows == 1024, profile=profile)
+    ((_, src, _, _),) = lower_kernels([(kernel, [])], target=FP16_SOURCE_TARGET)
+    # The second weight panel and residual DMA use one independent grid root.
+    assert "tl_exclusive(shared_projection)" in src
+    for buf in ("up_weight", "xcol"):
+        assert re.search(rf"void\* {buf} = [^;]*projection", src)
+    for buf in ("staging", "up", "codes"):
+        assert f"void* {buf} = tl_exclusive(" in src
+    assert src.count("tl_hexagon_hmx_gemm_int_requant<") == 6
+    assert re.search(r"tl_hexagon_hmx_gemm_int_requant<[^;]+;\s+tl_hexagon_hmx_gemm_int_requant<", src)
+    assert "tl_hexagon_hmx_gemm_int<" not in src
+    assert "tl_hvx_sigmoid_fast(" in src
+    assert "tl_hexagon_dma_async_wait(tl_dma_async, 1)" in src
+    # In the FFN, each hidden write collects two 64-row maps.
+    ffn = src.rsplit("tl_hvx_sigmoid_fast(", 1)[1]
+    assert f"(uint32_t){max(c.ff, c.dim) * 2}, (uint32_t)128, (uint32_t)128, (uint32_t)128, 4)" in ffn
+    # Whole-column strided reads and writes at each supported batch span.
+    width = 64 * 4
+    for dst_stride, src_stride, direction in [(width, c.dim * 4, 3), (c.dim * 4, width, 4)]:
+        for extent in (128, 512, 1024) if rows == 1024 else (128,):
+            descriptor = f"(uint32_t){dst_stride}, (uint32_t){src_stride}, (uint32_t){width}, (uint32_t){extent}, {direction})"
+            assert descriptor in src
+            if extent <= 512:
+                assert descriptor in ffn
+    if rows == 1024:
+        # The next panel and scales may stay pending in both schedules. A
+        # second residual input can stay pending when two short columns fit.
+        for pending in (2, 3):
+            assert f"tl_hexagon_dma_async_wait(tl_dma_async, {pending})" in src
+    assert "double" not in src
+    if profile:
+        assert src.count("HAP_perf_get_pcycles()") > 9
+    else:
+        assert "HAP_perf_get_pcycles()" not in src
+
+
+@DEVICE
+@pytest.mark.parametrize("rows", [128, 1024])
+def test_token_batch_prefill_state_and_continuation(tiny_bundle, rows, tmp_path, monkeypatch):
+    import quantize
+    from prefill_int8 import COUNTERS, PHASES
+    from tilelang.hexagon.target import hexagon_arch
+
+    c, weights, codes, path = tiny_bundle
+    capacity = rows + 128
+    if rows == 1024:
+        # Both down row slabs must consume all K slices before the residual write.
+        monkeypatch.setattr(quantize, "SLICE", c.dim)
+        tensors, meta = build_tensors(c, weights, codes)
+        path = str(tmp_path / "sliced.bundle")
+        bundle.write(path, c.to_dict(), tensors, meta)
+    arch = hexagon_arch(determine_target("hexagon", return_object=True))
+    ref = BundleModel(path, token_batch=True, arch=arch)
+    rng = torch.Generator().manual_seed(1)
+    prompt = torch.randint(0, c.vocab, (rows + 1,), generator=rng)
+    # Enter prefill from decode with a non-aligned cache prefix. One row of
+    # batch two must advance the three-tap convolution by exactly one.
+    prefix = [11, 23, 19]
+    state = ref.new_state()
+    for token in prefix:
+        ref.decode(token, state)
+    h0 = ref.run(prompt[:rows], state)
+    h1 = ref.run(prompt[rows:], state)
+    pos = state.pos
+    k = torch.stack(state.k)
+    v = torch.stack(state.v)
+    conv = torch.stack(state.conv)
+    continuation = [333]
+    for _ in range(4):
+        continuation.append(int(ref.decode(continuation[-1], state).argmax()))
+
+    def compare(got, want, tolerance):
+        error = (got - want).abs().amax()
+        assert error <= tolerance * want.abs().amax().clamp_min(1e-8), float(error)
+
+    decoder = Decoder(path, max_pos=capacity, max_tokens=capacity, prefill_rows=rows, w8a8=True, profile_prefill=True)
+    try:
+
+        def hidden(rows):
+            return torch.frombuffer(bytearray(decoder.batch_x.read(rows * c.dim * 4)), dtype=torch.float32).reshape(rows, c.dim)
+
+        for split in (False, True):
+            decoder.reset()
+            decoder.run(prefix, 0, len(prefix), len(prefix))
+            previous = [buf.read() for buf in (decoder.kv_k, decoder.kv_v)]
+            if split:
+                decoder.prefill(prompt[:rows].tolist(), len(prefix))
+                compare(hidden(rows), h0, 0.06)
+                decoder.prefill(prompt[rows:].tolist(), len(prefix) + rows)
+            else:
+                decoder.prefill(prompt.tolist(), len(prefix))
+            phases, counters = decoder.prefill_profile(1 if split else len(prompt), details=True)
+            assert phases.shape[:3] == (1 if split else 2, c.layers, decoder.prefill_workers)
+            assert (phases > 0).all()
+            for phase, counter in (("operator norm", "quantize"), ("gate/up", "GEMM"), ("down + residual", "prepare")):
+                assert (counters[..., PHASES.index(phase), COUNTERS.index(counter)].sum(dim=2) > 0).all()
+            gate = counters[:, :, :, PHASES.index("gate/up")].sum(dim=2)
+            for i, valid in enumerate([1] if split else [rows, 1]):
+                chunks = gate[i, :, COUNTERS.index("FP16 chunks")] + gate[i, :, COUNTERS.index("FP32 chunks")]
+                assert (chunks == ((valid + 127) // 128) * 2 * (c.ff // 64)).all()
+                if valid == 1:
+                    assert (gate[i, :, COUNTERS.index("FP16 chunks")] == 0).all()
+            assert (gate[..., COUNTERS.index("hidden submit")] > 0).all()
+            assert (gate[..., COUNTERS.index("hidden peak")] == 0).all()
+            down = counters[..., PHASES.index("down + residual"), COUNTERS.index("hidden peak")].sum(dim=2)
+            assert (down > 0).all()
+            flash = counters[:, list(c.attention_layers), :, PHASES.index("attention")].sum(dim=2)
+            for name in ("QK GEMM", "softmax", "PV GEMM", "attention wait"):
+                assert (flash[..., COUNTERS.index(name)] > 0).all()
+            compare(hidden(1), h1, 0.06)
+            for buf, expected, before in zip((decoder.kv_k, decoder.kv_v), (k, v), previous):
+                actual = torch.frombuffer(bytearray(buf.read()), dtype=torch.float32).view(
+                    len(c.attention_layers), c.kv_heads, capacity, 64
+                )
+                original = torch.frombuffer(bytearray(before), dtype=torch.float32).view_as(actual)
+                assert torch.equal(actual[:, :, : len(prefix)], original[:, :, : len(prefix)])
+                assert torch.equal(actual[:, :, pos:], original[:, :, pos:])
+                compare(actual[:, :, :pos], expected, 0.035)
+            actual = torch.frombuffer(bytearray(decoder.conv_state.read()), dtype=torch.float32).view_as(conv)
+            for got, want in zip(actual, conv):
+                compare(got, want, 0.04)
+            got, _ = decoder.run(continuation[:1], pos, 4, 1)
+            assert got == continuation
+    finally:
+        decoder.close()
