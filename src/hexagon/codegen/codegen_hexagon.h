@@ -135,7 +135,8 @@ private:
   std::vector<std::pair<const tirx::VarNode *, std::string>>
   BindOuterVars(const ForNode *op);
   /*! \brief the kernel's pointer arguments, when they do not alias */
-  std::unordered_set<const tirx::VarNode *> exclusive_params_;
+  std::unordered_set<tirx::Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      exclusive_params_;
   // Whether a vector of `t` at element `base` provably starts on a multiple of
   // its natural alignment, the smaller of its size and a register.
   bool VectorAligned(DataType t, const PrimExpr &base);

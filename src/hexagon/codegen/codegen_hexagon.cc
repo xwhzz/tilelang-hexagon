@@ -623,6 +623,7 @@ void CodeGenTileLangHexagon::Init(bool output_ssa) {
   preamble_stream_ << "// tilelang Hexagon (cDSP) kernel\n";
   headers_.insert("common.h");
   CodeGenC::Init(output_ssa);
+  restrict_keyword_ = "__restrict__";
 }
 
 void CodeGenTileLangHexagon::EmitPreamble_(std::ostream &os) const {
@@ -790,7 +791,7 @@ void CodeGenTileLangHexagon::AddFunction(const PrimFunc &f) {
     tirx::Var v = f->params[i];
     AllocVarID(v.get());
     if (no_alias && v.dtype().is_handle())
-      exclusive_params_.insert(v.get());
+      exclusive_params_.insert(v);
     if (v.dtype().is_handle()) {
       if (auto *ptr = v->type_annotation.as<PointerTypeNode>()) {
         if (auto *prim = ptr->element_type.as<PrimTypeNode>()) {
@@ -798,6 +799,12 @@ void CodeGenTileLangHexagon::AddFunction(const PrimFunc &f) {
         }
       }
     }
+  }
+
+  if (auto may_alias =
+          f->GetAttr<Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {
+    for (const tirx::Var &v : may_alias.value())
+      exclusive_params_.erase(v);
   }
 
   // The kernel entry returns an int32 status (TL_OK = 0); the skel maps a
@@ -819,7 +826,7 @@ void CodeGenTileLangHexagon::AddFunction(const PrimFunc &f) {
       if (it != alloc_storage_scope_.end())
         PrintStorageScope(it->second, stream);
       CodeGenC::PrintType(GetType(v), stream);
-      if (no_alias)
+      if (exclusive_params_.count(v))
         PrintRestrict(v, stream);
     } else {
       CodeGenC::PrintType(GetType(v), stream);
@@ -933,7 +940,7 @@ CodeGenTileLangHexagon::BindOuterVars(const ForNode *op) {
     std::string id = name_supply_->FreshName(it->second + "_w");
     PrintIndent();
     PrintType(GetType(var), stream);
-    if (exclusive_params_.count(var.get()) || grid_offsets_.count(var.get())) {
+    if (exclusive_params_.count(var) || grid_offsets_.count(var.get())) {
       stream << ' ' << id << " = (";
       PrintType(GetType(var), stream);
       stream << ")tl_exclusive(" << it->second << ");\n";

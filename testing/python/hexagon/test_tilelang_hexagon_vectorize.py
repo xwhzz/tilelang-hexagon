@@ -16,6 +16,26 @@ def _source(func, fast_math=False, target="hexagon"):
         return str(tilelang.lower(func, target=target, enable_host_codegen=False, enable_device_compile=False).kernel_source)
 
 
+@pytest.mark.parametrize("workers", [None, 2])
+@pytest.mark.parametrize("allow_alias", [False, True])
+def test_map_pointer_alias_contract(workers, allow_alias):
+    @T.prim_func
+    def add(A: T.Tensor((2, 64), "float32"), B: T.Tensor((2, 64), "float32"), C: T.Tensor((2, 64), "float32")):
+        with T.Kernel(2, num_workers=workers) as bx:
+            if allow_alias:
+                T.annotate_restrict_buffers(A, C)
+            for j in T.Parallel(64):
+                C[bx, j] = A[bx, j] + B[bx, j]
+
+    src = _source(add)
+    signature = next(line for line in src.splitlines() if line.startswith("int32_t add_kernel("))
+    for name in ("A", "B", "C"):
+        exclusive = name == "B" or not allow_alias
+        assert (f"* __restrict__ {name}" in signature) == exclusive
+        if workers:
+            assert (f"tl_exclusive({name})" in src) == exclusive
+
+
 @pytest.mark.parametrize("dtype,vector", [("float16", "half64"), ("float32", "float32"), ("int8", "int8_t128")])
 def test_maps_use_whole_hvx_registers(dtype, vector):
     @T.prim_func
