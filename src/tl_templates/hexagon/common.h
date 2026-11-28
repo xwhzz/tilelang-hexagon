@@ -188,10 +188,12 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
     } else if constexpr (((std::is_same_v<U, float> &&
                            std::is_same_v<T, int32_t>) ||
                           (std::is_same_v<U, half> &&
-                           std::is_same_v<T, int16_t>)) &&
+                           std::is_same_v<T, int16_t>) ||
+                          (std::is_same_v<U, int16_t> &&
+                           std::is_same_v<T, half>)) &&
                          N * sizeof(T) % 128 == 0) {
-      // The vconv instructions truncate toward zero. Clang's generic
-      // convertvector can synthesize truncation with shifts and masks.
+      // Signed floating-to-integer vconv truncates toward zero. The reverse
+      // halfword conversion rounds to nearest even.
 #pragma clang loop unroll(full)
       for (int i = 0; i < N * sizeof(T) / 128; ++i) {
         HVX_Vector in;
@@ -200,8 +202,10 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
         HVX_Vector out;
         if constexpr (std::is_same_v<U, float>)
           out = Q6_Vw_equals_Vsf(in);
-        else
+        else if constexpr (std::is_same_v<T, int16_t>)
           out = Q6_Vh_equals_Vhf(in);
+        else
+          out = Q6_Vhf_equals_Vh(in);
         __builtin_memcpy(reinterpret_cast<char *>(&v) + 128 * i, &out, 128);
       }
 #endif
