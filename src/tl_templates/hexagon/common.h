@@ -184,12 +184,33 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
       typedef int32_t wide_t __attribute__((ext_vector_type(N)));
       wide_t w = __builtin_convertvector(o.v, wide_t);
       tl_vec_vconv_sf_w<N>(&v, &w);
+#if defined(__HVX__) && __HVX_ARCH__ >= 73 && __HVX_LENGTH__ == 128
+    } else if constexpr (((std::is_same_v<U, float> &&
+                           std::is_same_v<T, int32_t>) ||
+                          (std::is_same_v<U, half> &&
+                           std::is_same_v<T, int16_t>)) &&
+                         N * sizeof(T) % 128 == 0) {
+      // The vconv instructions truncate toward zero. Clang's generic
+      // convertvector can synthesize truncation with shifts and masks.
+#pragma clang loop unroll(full)
+      for (int i = 0; i < N * sizeof(T) / 128; ++i) {
+        HVX_Vector in;
+        __builtin_memcpy(&in, reinterpret_cast<const char *>(&o.v) + 128 * i,
+                         128);
+        HVX_Vector out;
+        if constexpr (std::is_same_v<U, float>)
+          out = Q6_Vw_equals_Vsf(in);
+        else
+          out = Q6_Vh_equals_Vhf(in);
+        __builtin_memcpy(reinterpret_cast<char *>(&v) + 128 * i, &out, 128);
+      }
+#endif
 #if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
     __HVX_LENGTH__ == 128
     } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> &&
                          std::is_same_v<U, half>) {
-      // A C/TIR cast truncates; IEEE half-to-integer instructions round.
-      // Decode the half magnitude in 16-bit lanes, widening only the integer
+      // For other integer types and widths the generic IEEE conversion can
+      // round. Decode the half magnitude in 16-bit lanes and widen the integer
       // result. The defined domain is finite values whose truncation fits T.
       typedef uint16_t words __attribute__((ext_vector_type(N)));
       words bits;
