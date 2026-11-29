@@ -67,6 +67,27 @@ def _inputs():
     return log, halves
 
 
+# The Q15 table of tl_hvx_sigmoid_fast_vhf: sigmoid(-k/4) for k = 0..31.
+SIGMOID_Q15 = [16384, 14341, 12361, 10499, 8797, 7281, 5962, 4836, 3892, 3112, 2476, 1960, 1547, 1217, 956, 749]
+SIGMOID_Q15 += [586, 459, 358, 280, 218, 170, 133, 103, 81, 63, 49, 38, 30, 23, 18, 14]
+
+
+def _sigmoid_q15_model(values):
+    """The v79 fp16 sigmoid bit for bit, in integers: |x| * 4096 truncated,
+    the table interpolated in Q15 with a rounding doubling multiply, the tail
+    floored at two units, mirrored for x >= 0 and divided by 2^15."""
+    bits = values.view(np.uint16).astype(np.int64)
+    clipped = np.minimum(bits & 0x7FFF, 0x47FF)
+    q = np.trunc(((clipped + (12 << 10)).astype(np.uint16)).view(np.float16).astype(np.float64)).astype(np.int64)
+    table = np.array(SIGMOID_Q15 + [0], dtype=np.int64)
+    lo, hi = table[q >> 10], table[(q >> 10) + 1]
+    product = (((q & 1023) << 5) * (hi - lo) * 2 + 0x8000) >> 16
+    neg = np.maximum(lo + np.clip(product, -32768, 32767), 2)
+    code = np.where(bits >= 0x8000, neg, 32767 - neg)
+    scaled = code.astype(np.float16).view(np.uint16).astype(np.int64) - (15 << 10)
+    return np.maximum(scaled, 0).astype(np.uint16).view(np.float16)
+
+
 def _check_error(name, actual, expected, kind, bound, zero_bound):
     # These are the acceptance rules in test_tilelang_hexagon_math_device:
     # relative error away from zero, absolute error near zero, and absolute
@@ -176,4 +197,6 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
             ordered = actual[real][np.argsort(values[real])]
             assert (ordered[1:] >= ordered[:-1]).all()
             assert (actual[values == 0] == 0.5).all()
+            # The instruction choice is free; the arithmetic is fixed.
+            np.testing.assert_array_equal(actual.view(np.uint16), _sigmoid_q15_model(values).view(np.uint16))
     assert offset == len(data), "unexpected fixture output layout"

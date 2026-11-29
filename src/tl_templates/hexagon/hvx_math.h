@@ -611,14 +611,19 @@ TL_DEVICE HVX_Vector tl_hvx_sigmoid_fast_vhf(HVX_Vector x) {
   HVX_Vector clipped = Q6_Vuh_vmin_VuhVuh(mag, Q6_Vh_vsplat_R(0x47ff));
   HVX_Vector q =
       Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(clipped, Q6_Vh_vsplat_R(12 << 10)));
-  HVX_Vector bin = Q6_Vuh_vlsr_VuhR(q, 10);
+  // q is in [0, 32752]. The shift and the scale below run as multiplies,
+  // (q * 32 * 2) >> 16 and (q & 1023) * 32, exact in that range: the two
+  // shift resources of a packet also take every qfloat rounding and the two
+  // lookups, while a map such as SwiGLU leaves multiply resources free. On v79
+  // that took SwiGLU from 14.5 to 12.5 packets for 64 lanes.
+  HVX_Vector bin = Q6_Vh_vmpy_VhRh_s1_sat(q, 0x00200020);
   HVX_Vector indices =
       Q6_Vh_vadd_VhVh(Q6_Vb_vshuffe_VbVb(bin, bin), Q6_Vh_vsplat_R(0x100));
   HVX_Vector lut = *reinterpret_cast<const HVX_Vector *>(table);
   HVX_VectorPair pair = Q6_Wh_vlut16_VbVhR(indices, lut, 0);
   pair = Q6_Wh_vlut16or_WhVbVhR(pair, indices, lut, 1);
   HVX_Vector fraction =
-      Q6_Vh_vasl_VhR(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(1023)), 5);
+      Q6_Vh_vmpyi_VhRb(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(1023)), 0x20202020);
   HVX_Vector neg = Q6_Vh_vadd_VhVh(
       Q6_V_lo_W(pair),
       Q6_Vh_vmpy_VhVh_s1_rnd_sat(
