@@ -1,17 +1,25 @@
-"""Loop-invariant broadcast scalars of vector maps.
+"""Loop-invariant broadcast scalars and load-first batches of vector maps.
 
 The maps here read and write views of one workspace, at a runtime ring slot,
 as the LFM quantizers do: LLVM cannot tell their stores from their loads.
 """
 
+import os
 import re
+import subprocess
+from pathlib import Path
 
+import numpy as np
 import pytest
 
 from tilelang import tvm
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.session import lower_kernels
 
+ROOT = Path(__file__).resolve().parents[3]
+SIMULATOR = pytest.mark.skipif(
+    os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="set TL_HEXAGON_SIMULATOR_TEST=1 to run the Hexagon SDK simulator"
+)
 ROWS, K = 4, 1024
 
 
@@ -55,6 +63,11 @@ def _kernel(mode):
                     ring[slot, i, k] = ring[slot, i, k] * T.int16(3) + T.int16(1)
                 for i, k in T.Parallel(ROWS, K):
                     out[i, k] = ring[slot, i, k]
+            elif mode == "chained":
+                # The second statement reads what the first stored.
+                for i, k in T.Parallel(ROWS, K):
+                    ring[slot, i, k] = ring[slot, i, k] * T.int16(3) + T.int16(1)
+                    out[i, k] = ring[slot, i, k] * T.int16(2)
             else:
                 for i in T.serial(ROWS):
                     for k in T.Parallel(K):
@@ -69,6 +82,35 @@ def _source(mode, arch="v79"):
     return str(source)
 
 
+def _loops(source):
+    """The bodies of the innermost loops of the generated C."""
+    bodies, stack = [], []
+    for line in source.splitlines():
+        if re.match(r"\s*for \(", line):
+            stack.append([])
+        elif stack and line.strip() == "}":
+            body = stack.pop()
+            if not any(re.match(r"\s*for \(", b) for b in body):
+                bodies.append(body)
+            if stack:
+                stack[-1] += body
+        elif stack:
+            stack[-1].append(line)
+    return bodies
+
+
+def _out_batches(source):
+    """Innermost loops that store several vectors of the output view, and
+    whether each loads all of its ring vectors before its first such store."""
+    found = []
+    for body in _loops(source):
+        stores = [n for n, line in enumerate(body) if line.lstrip().startswith("*(int16_t64*)(((int16_t*)out)")]
+        loads = [n for n, line in enumerate(body) if "((int16_t*)ring)" in line.split(" = ", 1)[-1]]
+        if len(stores) >= 2:
+            found.append(bool(loads) and max(loads) < min(stores))
+    return found
+
+
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_row_scale_is_converted_once_per_row(arch):
     source = _source("codes", arch)
@@ -76,6 +118,30 @@ def test_row_scale_is_converted_once_per_row(arch):
     match = re.search(r"half (scalar\w*) = \(\(half\)(?:\(\(float\*\)rec\)|rec)\[\w+\]\);\n\s*for \(", source)
     assert match, source
     assert f"((half64)({match.group(1)}))" in source
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+@pytest.mark.parametrize("mode", ["codes", "scale", "inplace"])
+def test_independent_maps_load_before_they_store(mode, arch):
+    source = _source(mode, arch)
+    if mode == "inplace":
+        # The in-place map loads and stores the same ring elements.
+        found = False
+        for body in _loops(source):
+            stores = [n for n, l in enumerate(body) if l.lstrip().startswith("*(int16_t64*)(((int16_t*)ring)") and "slot" in l]
+            loads = [n for n, l in enumerate(body) if "((int16_t*)ring)" in l.split(" = ", 1)[-1] and "value" in l.split(" = ", 1)[0]]
+            found |= len(stores) >= 2 and bool(loads) and max(loads) < min(stores)
+        assert found, source
+    else:
+        batches = _out_batches(source)
+        assert batches and all(batches), source
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_overlapping_views_keep_their_order(arch):
+    # The output view starts inside the ring: its map keeps one vector an
+    # iteration, in order.
+    assert not _out_batches(_source("overlap", arch))
 
 
 def test_buffer_regions_follow_views():
@@ -103,6 +169,76 @@ def test_buffer_regions_follow_views():
     assert not regions.disjoint(a, c) and regions.disjoint(b, c)
     assert regions.disjoint(other, a)
     assert not regions.disjoint(d, a)
+
+
+def _run(tmp_path, arch, mode, x, s, slot):
+    from test_tilelang_hexagon_dequant_sim import _tool
+
+    ((_, src, _, _),) = lower_kernels([(_kernel(mode), [])], target={"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    header = tmp_path / "tl_templates/hexagon/vtcm.h"
+    header.parent.mkdir(parents=True)
+    header.write_text("#pragma once\n")
+    driver = tmp_path / "map.cc"
+    driver.write_text(
+        """
+#include <cstdio>
+#include <tl_templates/hexagon/common.h>
+alignas(2048) static uint8_t arena[131072];
+static uint8_t *tl_vtcm_arena() { return arena; }
+static unsigned tl_vtcm_arena_bytes() { return sizeof(arena); }
+static unsigned tl_vtcm_shared_high_water;
+"""
+        + src
+        + f"""
+alignas(128) static int16_t x[{2 * ROWS * K}], q[{ROWS * K}];
+alignas(128) static float s[{ROWS}];
+int main(int argc, char **argv) {{
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(x, sizeof x, 1, in) != 1 || fread(s, sizeof s, 1, in) != 1) return 1;
+  if (kernel_kernel(x, s, q, {slot}) || fwrite(q, sizeof q, 1, out) != 1) return 2;
+  return fclose(out);
+}}
+"""
+    )
+    exe = tmp_path / "map"
+    flags = ["-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", "-mllvm", "--disable-handle-qfp", "-mllvm", "-hexagon-insert=false"]
+    subprocess.run(
+        [_tool("hexagon-clang++"), f"-m{arch}", *flags, "-I", tmp_path, "-I", ROOT / "src", driver, "-o", exe], check=True, timeout=180
+    )
+    (tmp_path / "inputs").write_bytes(x.tobytes() + s.tobytes())
+    subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", "inputs", "outputs"], cwd=tmp_path, check=True, timeout=180
+    )
+    return np.frombuffer((tmp_path / "outputs").read_bytes(), np.int16).reshape(ROWS, K)
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+@pytest.mark.parametrize("mode", ["scale", "inplace", "chained", "overlap"])
+@pytest.mark.parametrize("slot", [0, 1])
+def test_batched_maps_compute_the_same_values(tmp_path, arch, mode, slot):
+    rng = np.random.default_rng(5)
+    x = rng.integers(-1000, 1000, (2, ROWS, K), dtype=np.int16)
+    s = np.array([3, -2, 0, 7], np.float32)
+    got = _run(tmp_path, arch, mode, x, s, slot)
+    if mode == "inplace":
+        expected = x[slot] * np.int16(3) + np.int16(1)
+    elif mode == "chained":
+        expected = (x[slot] * np.int16(3) + np.int16(1)) * np.int16(2)
+    else:
+        rows = x[slot]
+        if mode == "overlap":
+            # The output view starts 8192 bytes into the ring: row 1 of slot 0.
+            # Rows are computed in order, each from the ring as it is then.
+            ring = x.copy().reshape(-1)
+            out = ring[4096 : 4096 + ROWS * K]
+            for i in range(ROWS):
+                src = ring[slot * ROWS * K + i * K : slot * ROWS * K + (i + 1) * K].copy()
+                out[i * K : (i + 1) * K] = src * np.int16(s[i]) + np.int16(1)
+            expected = out.reshape(ROWS, K)
+        else:
+            expected = rows * s.astype(np.int16)[:, None] + np.int16(1)
+    np.testing.assert_array_equal(got, expected.astype(np.int16))
 
 
 @pytest.mark.parametrize("dynamic", [False, True])

@@ -3,6 +3,7 @@
 from .. import _ffi_api
 from .late_lane_permutation import LateLanePermutation as LateLanePermutation
 from .hoist_broadcast_scalars import HoistBroadcastScalars as HoistBroadcastScalars
+from .batch_map_loads import BatchMapLoads as BatchMapLoads
 
 
 def LowerKernelLaunch():
