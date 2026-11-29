@@ -255,13 +255,98 @@ TL_DEVICE vec_type<T, N> tl_hvx_unpack4(const vec_type<T, N / 2> &packed) {
   return out;
 }
 
-// Each word of a panel register holds eight nibbles from one row. Look up
-// their signed or unsigned halfword values once for two adjacent windows.
-// The byte parity selects the two lookup registers. The halfword parity
-// selects the first or second group of four columns in each row.
+// 128 halfword lanes held as their even lanes and their odd lanes, one
+// register each: the order in which vlut16 and the byte multiplies produce
+// halfwords, and from which vshuffo takes high bytes back to logical order.
+// Lane-wise arithmetic keeps this order, so a map that widens nibbles,
+// computes in 16 bits and narrows to bytes needs no shuffle between them. Any
+// other use converts to a logical-order vec_type (one vshuff); a logical
+// operand converts the other way (one vdeal, hoisted out of loops when it is
+// invariant, such as a splat or a repeated window).
+struct tl_hvx_dealt_h128 {
+  using vec = vec_type<int16_t, 128>;
+  HVX_Vector even, odd;
+
+  static __attribute__((always_inline)) tl_hvx_dealt_h128 from(const vec &x) {
+    HVX_VectorPair pair;
+    __builtin_memcpy(&pair, &x, sizeof(pair));
+    HVX_VectorPair dealt = Q6_W_vdeal_VVR(Q6_V_hi_W(pair), Q6_V_lo_W(pair), -2);
+    return {Q6_V_lo_W(dealt), Q6_V_hi_W(dealt)};
+  }
+  __attribute__((always_inline)) vec logical() const {
+    HVX_VectorPair pair = Q6_W_vshuff_VVR(odd, even, -2);
+    vec out;
+    __builtin_memcpy(&out, &pair, sizeof(out));
+    return out;
+  }
+  __attribute__((always_inline)) operator vec() const { return logical(); }
+  template <typename U>
+  __attribute__((always_inline)) explicit operator vec_type<U, 128>() const {
+    return vec_type<U, 128>(logical());
+  }
+};
+
+// Each half is a whole register of 64 lanes: the vec_type operators apply.
+#define TL_DEALT_BINOP(op)                                                     \
+  TL_DEVICE tl_hvx_dealt_h128 operator op(const tl_hvx_dealt_h128 &a,          \
+                                          const tl_hvx_dealt_h128 &b) {        \
+    using h = vec_type<int16_t, 64>;                                           \
+    h ae, ao, be, bo;                                                          \
+    __builtin_memcpy(&ae, &a.even, 128);                                       \
+    __builtin_memcpy(&ao, &a.odd, 128);                                        \
+    __builtin_memcpy(&be, &b.even, 128);                                       \
+    __builtin_memcpy(&bo, &b.odd, 128);                                        \
+    h e = ae op be, o = ao op bo;                                              \
+    tl_hvx_dealt_h128 out;                                                     \
+    __builtin_memcpy(&out.even, &e, 128);                                      \
+    __builtin_memcpy(&out.odd, &o, 128);                                       \
+    return out;                                                                \
+  }                                                                            \
+  TL_DEVICE tl_hvx_dealt_h128 operator op(const tl_hvx_dealt_h128 &a,          \
+                                          const vec_type<int16_t, 128> &b) {   \
+    return a op tl_hvx_dealt_h128::from(b);                                    \
+  }                                                                            \
+  TL_DEVICE tl_hvx_dealt_h128 operator op(const vec_type<int16_t, 128> &a,     \
+                                          const tl_hvx_dealt_h128 &b) {        \
+    return tl_hvx_dealt_h128::from(a) op b;                                    \
+  }
+TL_DEALT_BINOP(+)
+TL_DEALT_BINOP(-)
+TL_DEALT_BINOP(*)
+TL_DEALT_BINOP(&)
+TL_DEALT_BINOP(|)
+TL_DEALT_BINOP(^)
+TL_DEALT_BINOP(<<)
+TL_DEALT_BINOP(>>)
+#undef TL_DEALT_BINOP
+
+// Other lane-wise functions take the logical order.
+TL_DEVICE vec_type<int16_t, 128> tl_vec_min(const tl_hvx_dealt_h128 &a,
+                                            const vec_type<int16_t, 128> &b) {
+  return tl_vec_min(a.logical(), b);
+}
+TL_DEVICE vec_type<int16_t, 128> tl_vec_min(const vec_type<int16_t, 128> &a,
+                                            const tl_hvx_dealt_h128 &b) {
+  return tl_vec_min(a, b.logical());
+}
+TL_DEVICE vec_type<int16_t, 128> tl_vec_max(const tl_hvx_dealt_h128 &a,
+                                            const vec_type<int16_t, 128> &b) {
+  return tl_vec_max(a.logical(), b);
+}
+TL_DEVICE vec_type<int16_t, 128> tl_vec_max(const vec_type<int16_t, 128> &a,
+                                            const tl_hvx_dealt_h128 &b) {
+  return tl_vec_max(a, b.logical());
+}
+
+// Each word of a panel register holds eight nibbles from one row: columns
+// 2b and 2b + 1 in byte b. Interleave the low and high nibbles of each byte
+// into the logical byte order of the first (high = 0) or second group of four
+// columns of each row, then look up their signed or unsigned halfword values:
+// vlut16 returns the even and the odd lanes (tl_hvx_dealt_h128). The selector
+// is separate so that adjacent windows share the register and its shuffles.
 template <typename T>
-TL_DEVICE vec_type<int16_t, 128> tl_hvx_load_widened_nibbles(const T *base,
-                                                             int high) {
+TL_DEVICE tl_hvx_dealt_h128 tl_hvx_load_widened_nibbles(const T *base,
+                                                        int high) {
   struct Table {
     int16_t values[64]{};
     constexpr Table() {
@@ -273,21 +358,25 @@ TL_DEVICE vec_type<int16_t, 128> tl_hvx_load_widened_nibbles(const T *base,
   };
   alignas(128) static constexpr Table table{};
   HVX_Vector lut = *reinterpret_cast<const HVX_Vector *>(&table);
-  HVX_Vector x = *reinterpret_cast<const HVX_Vector *>(base);
-  HVX_VectorPair lo = Q6_Wh_vlut16_VbVhR_nomatch(x, lut, 0);
-  HVX_VectorPair hi =
-      Q6_Wh_vlut16_VbVhR_nomatch(Q6_Vuh_vlsr_VuhR(x, 4), lut, 0);
-  HVX_Vector a, b;
-  if (high) {
-    a = Q6_Vh_vshuffo_VhVh(Q6_V_lo_W(hi), Q6_V_lo_W(lo));
-    b = Q6_Vh_vshuffo_VhVh(Q6_V_hi_W(hi), Q6_V_hi_W(lo));
-  } else {
-    a = Q6_Vh_vshuffe_VhVh(Q6_V_lo_W(hi), Q6_V_lo_W(lo));
-    b = Q6_Vh_vshuffe_VhVh(Q6_V_hi_W(hi), Q6_V_hi_W(lo));
-  }
-  HVX_VectorPair ordered = Q6_W_vshuff_VVR(b, a, -4);
-  vec_type<int16_t, 128> out;
-  __builtin_memcpy(&out, &ordered, sizeof(out));
+  // vlut16 reads the low four bits of each index byte.
+  HVX_Vector low = *reinterpret_cast<const HVX_Vector *>(base);
+  HVX_Vector top = Q6_Vuh_vlsr_VuhR(low, 4);
+  // Columns 0, 1, 4, 5 and 2, 3, 6, 7 of each row, then 0-3 or 4-7.
+  HVX_Vector even = Q6_Vb_vshuffe_VbVb(top, low);
+  HVX_Vector odd = Q6_Vb_vshuffo_VbVb(top, low);
+  HVX_Vector index =
+      high ? Q6_Vh_vshuffo_VhVh(odd, even) : Q6_Vh_vshuffe_VhVh(odd, even);
+  HVX_VectorPair lanes = Q6_Wh_vlut16_VbVhR_nomatch(index, lut, 0);
+  return {Q6_V_lo_W(lanes), Q6_V_hi_W(lanes)};
+}
+
+// The high bytes of even and odd lanes, interleaved back into lane order.
+template <typename Byte>
+TL_DEVICE vec_type<Byte, 128> tl_hvx_high_bytes(const tl_hvx_dealt_h128 &x) {
+  static_assert(sizeof(Byte) == 1);
+  HVX_Vector packed = Q6_Vb_vshuffo_VbVb(x.odd, x.even);
+  vec_type<Byte, 128> out;
+  __builtin_memcpy(&out, &packed, sizeof(out));
   return out;
 }
 

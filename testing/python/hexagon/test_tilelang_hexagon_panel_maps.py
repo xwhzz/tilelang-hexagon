@@ -471,3 +471,58 @@ int main(int argc, char **argv) {
     got = np.frombuffer(data, "<i4").reshape(2, 64)
     np.testing.assert_array_equal(got[0], weights.int().sum(1).numpy())
     np.testing.assert_array_equal(got[1], weights.int().abs().sum(1).numpy())
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+@pytest.mark.parametrize("case", ["int4-high-bytes", "uint4-narrow", "int4-narrow-paired", "uint4-float"])
+def test_widened_nibble_maps_on_simulator(arch, case, tmp_path):
+    """Widened nibbles in each consumer: high bytes, a narrowing cast and a float cast."""
+    import tvm
+
+    rows, cols = 64, 128
+    dtype = case.split("-")[0]
+    paired = case.endswith("paired") or case.endswith("float")
+
+    @T.prim_func
+    def kernel(A: T.Tensor((rows, cols), dtype), B: T.Tensor((cols // 8, rows), "int16"), C: T.Tensor((rows, cols), "int8")):
+        with T.Kernel(1):
+            T.annotate_layout({A: make_hvx_panel_layout(A), C: make_hvx_panel_layout(C, paired=paired)})
+            for r, c in T.Parallel(rows, cols):
+                v = T.Cast("int16", A[r, c])
+                if case == "int4-high-bytes":
+                    C[r, c] = T.Cast("int8", (v * B[c // 8, r] - T.int16(77)) >> 8)
+                elif case == "uint4-float":
+                    C[r, c] = T.Cast("int8", T.Cast("float32", A[r, c]) * T.float32(-3) + T.Cast("float32", B[c // 8, r] % T.int16(5)))
+                else:
+                    C[r, c] = T.Cast("int8", (v ^ B[c // 8, r]) + v * T.int16(3))
+
+    target = tvm.target.Target({"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    source = _source(kernel, target=target)
+    assert "tl_hvx_load_widened_nibbles(" in source
+    main = f"""
+alignas(128) static int8_t a[{rows * cols // 2}], c[{rows * cols}];
+alignas(128) static int16_t b[{cols // 8 * rows}];
+int main(int argc, char **argv) {{
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(a, sizeof a, 1, in) != 1 || fread(b, sizeof b, 1, in) != 1) return 2;
+  if (kernel_kernel(({"uint8_t" if dtype == "uint4" else "int8_t"} *)a, b, c)) return 3;
+  if (fwrite(c, sizeof c, 1, out) != 1) return 4;
+  return fclose(out);
+}}
+"""
+    rng = np.random.default_rng(11)
+    lo, hi = (-8, 8) if dtype == "int4" else (0, 16)
+    codes = rng.integers(lo, hi, (rows, cols))
+    factors = rng.integers(-4064, 4065, (cols // 8, rows)).astype(np.int16)
+    data = _run_standalone(tmp_path, arch, [source], main, pack_panel(torch.from_numpy(codes), 4).numpy().tobytes() + factors.tobytes())
+    got = unpack_panel(torch.frombuffer(bytearray(data), dtype=torch.int8), (rows, cols), 8, signed=True, paired=paired).numpy()
+    v = codes.astype(np.int16)
+    f = factors.T.repeat(8, axis=1)
+    if case == "int4-high-bytes":
+        want = ((v * f - np.int16(77)) >> 8).astype(np.int8)
+    elif case == "uint4-float":
+        want = (codes.astype(np.float32) * np.float32(-3) + np.mod(f, 5).astype(np.float32)).astype(np.int8)
+    else:
+        want = ((v ^ f) + v * np.int16(3)).astype(np.int8)
+    np.testing.assert_array_equal(got, want)
