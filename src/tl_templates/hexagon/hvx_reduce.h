@@ -193,7 +193,42 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
     return tl_reduce_combine<K>(
         tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_lo_W(w))),
         tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_hi_W(w))));
-  } else {
+  } else if constexpr (tl_reduce_is_abs<K> && std::is_signed_v<S> &&
+                     std::is_unsigned_v<A>) {
+    // Handle abs reductions from signed source S to unsigned accumulator A:
+    // take absolute value before converting to unsigned so negative values
+    // do not wrap into large unsigned numbers (e.g. int8 -2 -> uint8 254).
+    // For integers, widen to a larger signed type before abs to avoid
+    // minimum-value overflow (e.g. int8 -128), then convert directly to A.
+    tl_hvx_vec<S, E> x;
+    __builtin_memcpy(&x, src, sizeof(x));
+
+    tl_hvx_vec<A, E> y;
+    if constexpr (tl_reduce_is_float<S>) {
+      const int mask = sizeof(S) == 4 ? 0x7fffffff : 0x7fff7fff;
+      tl_hvx_vec<S, E> abs_x = tl_hvx_bitcast<tl_hvx_vec<S, E>>(
+          Q6_V_vand_VV(tl_hvx_bitcast<HVX_Vector>(x), Q6_V_vsplat_R(mask)));
+      y = __builtin_convertvector(abs_x, tl_hvx_vec<A, E>);
+    } else {
+      using WideSigned = std::conditional_t<(sizeof(S) < 4), int32_t, int64_t>;
+      tl_hvx_vec<WideSigned, E> wide_x =
+          __builtin_convertvector(x, tl_hvx_vec<WideSigned, E>);
+      wide_x = __builtin_elementwise_abs(wide_x);
+      y = __builtin_convertvector(wide_x, tl_hvx_vec<A, E>);
+    }
+
+    tl_hvx_reg<A> acc;
+    __builtin_memcpy(&acc, &y, sizeof(acc));
+#pragma clang loop unroll(full)
+    for (int i = 1; i < E / tl_hvx_lanes<A>; ++i) {
+      tl_hvx_reg<A> part;
+      __builtin_memcpy(&part,
+                       reinterpret_cast<const char *>(&y) + sizeof(acc) * i,
+                       sizeof(acc));
+      acc = tl_reduce_combine<K>(acc, part);
+    }
+    return acc;
+  }else {
     // Any other pair: a lane-wise conversion of E lanes.
     tl_hvx_vec<S, E> x;
     __builtin_memcpy(&x, src, sizeof(x));
