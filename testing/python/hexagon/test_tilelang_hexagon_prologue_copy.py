@@ -94,8 +94,14 @@ def test_normal_sync_changes_only_supported_prologue_payloads(arch, mixed, exten
     assert len(candidates) == 2
     assert all(int(c.annotations["no_implicit_async_commit_wait"]) == 1 for c in candidates)
     submit = r"tl_hexagon_dma_(?:async|compact)_submit\("
-    assert len(re.findall(submit, actual)) == len(re.findall(submit, default)) - (1 if mixed else 2)
-    assert _schedule(actual) == _schedule(default)
+    submits = len(re.findall(submit, actual))
+    assert submits == len(re.findall(submit, default)) - (1 if mixed else 2)
+    if submits:
+        assert _schedule(actual) == _schedule(default)
+    else:
+        # A one-trip prologue whose copies all became synchronous submits no
+        # DMA, so PlanDMAQueue drops its empty commit/waits and the queue.
+        assert _schedule(actual) == [] and "tl_dma_async" not in actual
     assert "*(int32_t32*)" in actual
 
 
