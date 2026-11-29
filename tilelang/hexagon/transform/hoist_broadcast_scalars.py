@@ -20,6 +20,8 @@ from tilelang.ir import get_stmt_span, stamp_stmt_spans
 
 from .buffer_regions import BufferRegions
 
+tvm_float = 2  # DLDataTypeCode kDLFloat
+
 
 def call_effect(call):
     """The TIR call effect kind of a call: 1 pure, 2 reads state, more writes."""
@@ -121,6 +123,7 @@ class _Hoister(tirx.PyStmtExprMutator):
                 return
             if not all(self.regions.disjoint(r, w) for r in loads for w in written):
                 return
+            value = _hoisted_part(value)
             if not any(tirx.analysis.expr_deep_equal(value, v) for v in found):
                 found.append(value)
 
@@ -160,7 +163,24 @@ class _Replace(tirx.PyStmtExprMutator):
         for value, var in self.pairs:
             if tirx.analysis.expr_deep_equal(op.value, value):
                 return tirx.Broadcast(var, op.lanes)
+            if _hoisted_part(op.value) is not op.value and tirx.analysis.expr_deep_equal(op.value.value, value):
+                return tirx.Broadcast(tirx.Cast(op.value.dtype, var), op.lanes)
         return op
+
+
+def _hoisted_part(value):
+    """The part of a broadcast scalar to bind before the loop. A widening
+    float cast stays in the loop, next to its use: hexagon-clang 19's widening
+    vector float pass crashes on a splat of an fpext from another block
+    (a (float)half scalar times a half vector widened to float)."""
+    if (
+        isinstance(value, tirx.Cast)
+        and value.dtype.type_code == tvm_float
+        and value.value.dtype.type_code == tvm_float
+        and value.dtype.bits > value.value.dtype.bits
+    ):
+        return value.value
+    return value
 
 
 def HoistBroadcastScalars():
