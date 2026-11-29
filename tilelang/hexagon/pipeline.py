@@ -141,6 +141,8 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.Simplify()(mod)
     mod = tirx.transform.RemoveNoOp()(mod)
     mod = s_tir.transform.HoistIfThenElse()(mod)
+    # After HoistIfThenElse, which would lift these conditions out of the grid loop.
+    mod = tilelang.hexagon.transform.UnswitchInvariantSelects()(mod)
     mod = tilelang.hexagon.transform.SelectGuardedLoads()(mod)
     mod = tilelang.hexagon.transform.MaterializeGrid()(mod)
     mod = tilelang.hexagon.transform.PlanDMAQueue()(mod)

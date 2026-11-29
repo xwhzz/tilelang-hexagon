@@ -173,6 +173,19 @@ def SelectGuardedLoads():
     return _ffi_api.SelectGuardedLoads()  # type: ignore
 
 
+def UnswitchInvariantSelects():
+    """Unswitch an innermost loop on the scalar condition of a vector select.
+
+    ``for i: S(select(c, a, b))`` becomes ``if c: for i: S(a) else: for i:
+    S(b)`` when ``c`` does not change in the loop. The C codegen prints a
+    select as ``c ? a : b``, which LLVM turns into a branch in the loop when an
+    arm loads, and it does not software-pipeline such a loop. Runs after
+    ``HoistIfThenElse``, which would lift the new conditions out of the grid
+    loop, and before ``MaterializeGrid``.
+    """
+    return _ffi_api.UnswitchInvariantSelects()  # type: ignore
+
+
 def MarkExclusiveBuffers():
     """Give the VTCM buffers that share no memory pointers of their own.
 
