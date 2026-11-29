@@ -651,7 +651,15 @@ def _assert_prefill_norm_path(source, direct=False):
     # physical register into a, with no intermediate row-major buffer.
     assert not re.search(r"\bvoid\* rows =", source)
     stores = [line for line in source.splitlines() if re.search(r"\*\(half(?:32|64)\*\)\(a_w \+", line)]
-    assert stores and all("nw" in line and "ss" in line for line in stores), stores
+    # A stored value or row scale may be bound to a register first.
+    defined = dict(re.findall(r"^\s*\w+ (\w+) = (.*);$", source, re.M))
+
+    def expanded(line):
+        for _ in range(3):
+            line = re.sub(r"\b(value\w*|scalar\w*)\b", lambda m: "(" + defined.get(m.group(1), m.group(1)) + ")", line)
+        return line
+
+    assert stores and all("nw" in expanded(line) and "ss" in expanded(line) for line in stores), stores
     assert not re.search(r"a_w\[[^\]]*\] =", source)
 
 
