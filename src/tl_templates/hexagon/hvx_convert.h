@@ -21,9 +21,25 @@
 // Widening is exact; narrowing uses round-to-nearest, ties-to-even. Signed
 // zeros and infinities are preserved. NaN payload and exception flags are not
 // a cast contract; the multiply can quiet signaling NaNs.
+// The multiply returns the positive default NaN for every NaN input, while
+// v79's native conversion and scalar casts keep the sign. That suffices for
+// sums and products, whose NaN results have no defined sign either.
+static inline __attribute__((target("hvx-ieee-fp"))) HVX_VectorPair
+tl_hvx_widen_half_ieee_arith(HVX_Vector h) {
+  return Q6_Wsf_vmpy_VhfVhf(h, Q6_Vh_vsplat_R(0x3c00));
+}
+
+// HVX vmax/vmin order NaNs by sign, so a conversion restores each half's
+// sign bit. It is already correct in every non-NaN result, so an OR suffices;
+// one shuffle moves the even and odd signs to bit 31 of their words, in the
+// multiply's even/odd layout.
 static inline __attribute__((target("hvx-ieee-fp"))) HVX_VectorPair
 tl_hvx_widen_half_ieee(HVX_Vector h) {
-  return Q6_Wsf_vmpy_VhfVhf(h, Q6_Vh_vsplat_R(0x3c00));
+  HVX_VectorPair w = tl_hvx_widen_half_ieee_arith(h);
+  HVX_VectorPair sign = Q6_Wh_vshuffoe_VhVh(
+      Q6_V_vand_VV(h, Q6_V_vsplat_R(0x80008000)), Q6_V_vzero());
+  return Q6_W_vcombine_VV(Q6_V_vor_VV(Q6_V_hi_W(w), Q6_V_hi_W(sign)),
+                          Q6_V_vor_VV(Q6_V_lo_W(w), Q6_V_lo_W(sign)));
 }
 
 static inline __attribute__((target("hvx-ieee-fp"))) HVX_Vector
@@ -165,6 +181,16 @@ TL_DEVICE HVX_VectorPair tl_hvx_convert_hf_to_sf(HVX_Vector h) {
   return Q6_W_vcombine_VV(
       tl_hvx_as_vector(tl_hvx_widen_half_bits(bits >> 16)),
       tl_hvx_as_vector(tl_hvx_widen_half_bits(bits & 0xffffu)));
+#endif
+}
+
+// The same widening for sums and products only: a NaN lane stays a NaN, but
+// on v73/v75 not necessarily with its sign.
+TL_DEVICE HVX_VectorPair tl_hvx_convert_hf_to_sf_arith(HVX_Vector h) {
+#if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
+  return tl_hvx_widen_half_ieee_arith(h);
+#else
+  return tl_hvx_convert_hf_to_sf(h);
 #endif
 }
 

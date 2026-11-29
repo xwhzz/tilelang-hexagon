@@ -196,7 +196,10 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
   if constexpr (std::is_same_v<A, S>) {
     return tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(src[0]));
   } else if constexpr (std::is_same_v<A, float> && std::is_same_v<S, half>) {
-    HVX_VectorPair w = tl_hvx_convert_hf_to_sf(src[0]);
+    // Only max/min see a NaN's sign.
+    HVX_VectorPair w = K == TL_REDUCE_SUM || K == TL_REDUCE_ABSSUM
+                           ? tl_hvx_convert_hf_to_sf_arith(src[0])
+                           : tl_hvx_convert_hf_to_sf(src[0]);
     return tl_reduce_combine<K>(
         tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_lo_W(w))),
         tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_hi_W(w))));
@@ -292,7 +295,7 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_qf32_sum(const S *row, int steps) {
     if constexpr (std::is_same_v<S, float>) {
       return x;
     } else {
-      HVX_VectorPair w = tl_hvx_convert_hf_to_sf(x);
+      HVX_VectorPair w = tl_hvx_convert_hf_to_sf_arith(x);
       return tl_hvx_add_sf_ieee(Q6_V_lo_W(w), Q6_V_hi_W(w));
     }
 #else
@@ -310,7 +313,7 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_qf32_sum(const S *row, int steps) {
     if constexpr (std::is_same_v<S, float>) {
       return tl_hvx_add_sf_ieee(acc, x);
     } else {
-      HVX_VectorPair w = tl_hvx_convert_hf_to_sf(x);
+      HVX_VectorPair w = tl_hvx_convert_hf_to_sf_arith(x);
       return tl_hvx_add_sf_ieee(acc,
                                 tl_hvx_add_sf_ieee(Q6_V_lo_W(w), Q6_V_hi_W(w)));
     }
