@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -272,8 +273,19 @@ def test_bundle_checks_streamed_byte_count(tmp_path, length):
         bundle.write(tmp_path / "invalid.bundle", {}, {"weights": (chunks, "uint8", (5,), "row_major")}, {})
 
 
-@pytest.mark.parametrize("arch", ("v73", "v75", "v79"))
-@pytest.mark.parametrize("cooperative", (False, True))
+# The whole-model lowering tests pair each architecture with one of the
+# cooperative settings rather than taking the full cross: their assertions
+# depend on `cooperative` only, and the arch-specific lowering is checked by
+# the tests of each pass (and test_fp16_kernels_lower_v73_dma_descriptors).
+# The fp16 tests use the other pairing for the other model, so every (arch,
+# cooperative) pair is still lowered for the fp16 kernels.
+ARCH_COOPERATIVE = [("v73", False), ("v75", True), ("v79", True)]
+FP16_ARCH_COOPERATIVE = [("lfm2", arch, cooperative) for arch, cooperative in ARCH_COOPERATIVE] + [
+    ("lfm3", arch, not cooperative) for arch, cooperative in ARCH_COOPERATIVE
+]
+
+
+@pytest.mark.parametrize(("arch", "cooperative"), ARCH_COOPERATIVE)
 def test_decode_is_one_cycle_of_phases(tiny_bundle, arch, cooperative):
     c, _, _, path = tiny_bundle
     header = bundle.read_header(path)
@@ -509,9 +521,7 @@ def fp16_bundle(tmp_path_factory):
     return path
 
 
-@pytest.mark.parametrize("model", ["lfm2", "lfm3"])
-@pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
-@pytest.mark.parametrize("cooperative", [False, True])
+@pytest.mark.parametrize(("model", "arch", "cooperative"), FP16_ARCH_COOPERATIVE)
 def test_fp16_decode_is_one_step_of_phases(model, arch, cooperative, fp16_bundle):
     c = Config.from_dict(bundle.read_header(fp16_bundle(model))["config"])
     target = determine_target({"kind": "hexagon", "mcpu": f"hexagon{arch}"}, return_object=True)
@@ -663,9 +673,7 @@ def _assert_prefill_norm_path(source, direct=False):
     assert not re.search(r"a_w\[[^\]]*\] =", source)
 
 
-@pytest.mark.parametrize("model", ["lfm2", "lfm3"])
-@pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
-@pytest.mark.parametrize("cooperative", [False, True])
+@pytest.mark.parametrize(("model", "arch", "cooperative"), FP16_ARCH_COOPERATIVE)
 def test_fp16_prefill_is_one_loop_over_the_layers(model, arch, cooperative, fp16_bundle):
     c = Config.from_dict(bundle.read_header(fp16_bundle(model))["config"])
     target = {"kind": "hexagon", "mcpu": f"hexagon{arch}"}
@@ -723,44 +731,67 @@ def _kv_errors(decoder, state, n, rel) -> list:
     return errors
 
 
+# The prefill tests' Decoders (512 positions and tokens, 128-row prefill), by
+# (model, processes, row-major embedding): one built per configuration and
+# shared by the tests that use it. The value of the module-scoped parameter
+# groups those tests together, and pytest closes a Decoder before it builds
+# the next, so one is open at a time.
+PREFILL_DECODERS = [
+    pytest.param((*stage.values, row_major), marks=stage.marks, id=f"{row_major}-{stage.values[0]}-{stage.values[1]}")
+    for row_major in (True, False)
+    for stage in (entry if hasattr(entry, "marks") else pytest.param(*entry) for entry in STAGES)
+]
+# The Decoder's own choice for the first three stage plans is the row-major
+# copy (checked by the test that takes the default).
+DEFAULT_PREFILL_DECODERS = [pytest.param(*p.values, marks=p.marks, id=p.id.split("-", 1)[1]) for p in PREFILL_DECODERS[:3]]
+
+
+@pytest.fixture(scope="module")
+def prefill_decoder(request, fp16_bundle):
+    model, processes, row_major = request.param
+    path = fp16_bundle(model)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(decode_fp16, "row_major_embedding", lambda *args: row_major)
+        decoder = Decoder(path, max_pos=512, max_tokens=512, prefill_rows=128, processes=processes)
+    assert decoder.row_major_embedding is row_major
+    try:
+        yield SimpleNamespace(decoder=decoder, model=model, processes=processes, row_major=row_major, path=path)
+    finally:
+        decoder.close()
+
+
 @DEVICE
-@pytest.mark.parametrize(("model", "processes"), STAGES)
-@pytest.mark.parametrize("row_major", [True, False])
-def test_fp16_prefill_matches_the_reference(model, processes, row_major, fp16_bundle, monkeypatch):
+@pytest.mark.parametrize("prefill_decoder", PREFILL_DECODERS, indirect=True)
+def test_fp16_prefill_matches_the_reference(prefill_decoder):
     """The prefill, then the decode, against the reference: the first stage
     embeds from the row-major copy, or from the head's tiles where the copy
     would take a process more (decode_fp16.row_major_embedding)."""
-    monkeypatch.setattr(decode_fp16, "row_major_embedding", lambda *args: row_major)
-    path = fp16_bundle(model)
+    decoder, model, path = prefill_decoder.decoder, prefill_decoder.model, prefill_decoder.path
     c, w = convert.read_weights(path)
     ref = decode_fp16.DeviceModel(c, w)
     torch.manual_seed(1)
     # The tiny LFM2 ends in a convolution. A final chunk of one token keeps
     # one token from its previous state. The LFM3 runs past its sliding window.
-    n, max_pos = (129 if model == "lfm2" else 200), 512
+    n = 129 if model == "lfm2" else 200
     prompt = torch.randint(0, c.vocab, (n,))
-    decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128, processes=processes)
-    assert decoder.row_major_embedding is row_major
-    try:
-        decoder.reset()
-        decoder.prefill(prompt.tolist())
-        state = ref.new_state()
-        with torch.no_grad():
-            ref.run(prompt, state)
+    assert decoder.row_major_embedding is prefill_decoder.row_major
+    decoder.reset()
+    decoder.prefill(prompt.tolist())
+    state = ref.new_state()
+    with torch.no_grad():
+        ref.run(prompt, state)
 
-        def rel(a, b):
-            return ((a - b).abs().max() / b.abs().max()).item()
+    def rel(a, b):
+        return ((a - b).abs().max() / b.abs().max()).item()
 
-        errors = _kv_errors(decoder, state, n, rel)
-        conv = decoder.conv_states()
-        errors += [rel(conv[ci], state.conv[ci]) for ci in range(conv.shape[0])]
-        assert max(errors) < 1e-2, errors
-        # The decode goes on from the prefilled context.
-        with torch.no_grad():
-            want = ref.generate(prompt, 8)
-        assert decoder.generate(prompt.tolist(), 8) == want
-    finally:
-        decoder.close()
+    errors = _kv_errors(decoder, state, n, rel)
+    conv = decoder.conv_states()
+    errors += [rel(conv[ci], state.conv[ci]) for ci in range(conv.shape[0])]
+    assert max(errors) < 1e-2, errors
+    # The decode goes on from the prefilled context.
+    with torch.no_grad():
+        want = ref.generate(prompt, 8)
+    assert decoder.generate(prompt.tolist(), 8) == want
 
 
 @pytest.mark.parametrize("rows", [None, 128])
@@ -941,39 +972,38 @@ def test_fp16_incremental_prefill_at_context_end(fp16_bundle):
 
 
 @DEVICE
-@pytest.mark.parametrize(("model", "processes"), STAGES[:3])
-def test_fp16_prefill_after_decode_steps(model, processes, fp16_bundle):
+@pytest.mark.parametrize("prefill_decoder", DEFAULT_PREFILL_DECODERS, indirect=True)
+def test_fp16_prefill_after_decode_steps(prefill_decoder):
     """A chat's second turn: a prefill, decode steps, then a prefill from where
     they stopped. The second prefill's attention reads by DMA the keys and
     values the decode wrote with scalar stores, which the write-through cache
     wrote back as they were written."""
-    path = fp16_bundle(model)
+    decoder, path = prefill_decoder.decoder, prefill_decoder.path
     c, w = convert.read_weights(path)
+    header = bundle.read_header(path)
+    # The configuration a Decoder chooses itself.
+    ranges = decode_fp16.plan_stages(c, header, decoder.max_pos, prefill_decoder.processes)
+    assert decode_fp16.row_major_embedding(c, header, decoder.max_pos, ranges) is decoder.row_major_embedding
     ref = decode_fp16.DeviceModel(c, w)
     torch.manual_seed(3)
     seq = torch.randint(0, c.vocab, (150,))
     first, steps = 60, 20
-    max_pos = 512
-    decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128, processes=processes)
-    try:
-        decoder.reset()
-        decoder.prefill(seq[:first].tolist())
-        decoder.run(seq[first : first + steps].tolist(), first, steps, steps)
-        decoder.prefill(seq[first + steps :].tolist(), first + steps)
-        state = ref.new_state()
-        with torch.no_grad():
-            ref.run(seq, state)
+    decoder.reset()
+    decoder.prefill(seq[:first].tolist())
+    decoder.run(seq[first : first + steps].tolist(), first, steps, steps)
+    decoder.prefill(seq[first + steps :].tolist(), first + steps)
+    state = ref.new_state()
+    with torch.no_grad():
+        ref.run(seq, state)
 
-        def rel(a, b):
-            return ((a - b).abs().max() / b.abs().max()).item()
+    def rel(a, b):
+        return ((a - b).abs().max() / b.abs().max()).item()
 
-        n = len(seq)
-        errors = _kv_errors(decoder, state, n, rel)
-        conv = decoder.conv_states()
-        errors += [rel(conv[ci], state.conv[ci]) for ci in range(conv.shape[0])]
-        assert max(errors) < 1e-2, errors
-    finally:
-        decoder.close()
+    n = len(seq)
+    errors = _kv_errors(decoder, state, n, rel)
+    conv = decoder.conv_states()
+    errors += [rel(conv[ci], state.conv[ci]) for ci in range(conv.shape[0])]
+    assert max(errors) < 1e-2, errors
 
 
 @DEVICE
@@ -1077,8 +1107,7 @@ def test_fp16_prefill_from_decode_steps_wraps_the_ring(fp16_bundle):
         decoder.close()
 
 
-@pytest.mark.parametrize("arch", ("v73", "v75", "v79"))
-@pytest.mark.parametrize("cooperative", (False, True))
+@pytest.mark.parametrize(("arch", "cooperative"), ARCH_COOPERATIVE)
 def test_prefill_is_one_loop_over_the_layers(tiny_bundle, arch, cooperative):
     c, _, _, path = tiny_bundle
     header = bundle.read_header(path)

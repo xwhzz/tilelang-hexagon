@@ -171,7 +171,22 @@ def test_buffer_regions_follow_views():
     assert not regions.disjoint(d, a)
 
 
-def _run(tmp_path, arch, mode, x, s, slot):
+@pytest.fixture(scope="module")
+def map_binary(tmp_path_factory):
+    """The simulator binary of a (arch, mode), built once for the module. The
+    ring slot is its third argument, so the kernel sees it only at run time
+    and one build serves both slots."""
+    built = {}
+
+    def get(arch, mode):
+        if (arch, mode) not in built:
+            built[arch, mode] = _build(tmp_path_factory.mktemp(f"map_{arch}_{mode}"), arch, mode)
+        return built[arch, mode]
+
+    return get
+
+
+def _build(tmp_path, arch, mode):
     from test_tilelang_hexagon_dequant_sim import _tool
 
     ((_, src, _, _),) = lower_kernels([(_kernel(mode), [])], target={"kind": "hexagon", "mcpu": f"hexagon{arch}"})
@@ -182,6 +197,7 @@ def _run(tmp_path, arch, mode, x, s, slot):
     driver.write_text(
         """
 #include <cstdio>
+#include <cstdlib>
 #include <tl_templates/hexagon/common.h>
 alignas(2048) static uint8_t arena[131072];
 static uint8_t *tl_vtcm_arena() { return arena; }
@@ -194,8 +210,8 @@ alignas(128) static int16_t x[{2 * ROWS * K}], q[{ROWS * K}];
 alignas(128) static float s[{ROWS}];
 int main(int argc, char **argv) {{
   FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
-  if (!in || !out || fread(x, sizeof x, 1, in) != 1 || fread(s, sizeof s, 1, in) != 1) return 1;
-  if (kernel_kernel(x, s, q, {slot}) || fwrite(q, sizeof q, 1, out) != 1) return 2;
+  if (argc != 4 || !in || !out || fread(x, sizeof x, 1, in) != 1 || fread(s, sizeof s, 1, in) != 1) return 1;
+  if (kernel_kernel(x, s, q, atoi(argv[3])) || fwrite(q, sizeof q, 1, out) != 1) return 2;
   return fclose(out);
 }}
 """
@@ -205,9 +221,18 @@ int main(int argc, char **argv) {{
     subprocess.run(
         [_tool("hexagon-clang++"), f"-m{arch}", *flags, "-I", tmp_path, "-I", ROOT / "src", driver, "-o", exe], check=True, timeout=180
     )
+    return exe
+
+
+def _run(tmp_path, exe, arch, x, s, slot):
+    from test_tilelang_hexagon_dequant_sim import _tool
+
     (tmp_path / "inputs").write_bytes(x.tobytes() + s.tobytes())
     subprocess.run(
-        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", "inputs", "outputs"], cwd=tmp_path, check=True, timeout=180
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", "inputs", "outputs", str(slot)],
+        cwd=tmp_path,
+        check=True,
+        timeout=180,
     )
     return np.frombuffer((tmp_path / "outputs").read_bytes(), np.int16).reshape(ROWS, K)
 
@@ -216,11 +241,11 @@ int main(int argc, char **argv) {{
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 @pytest.mark.parametrize("mode", ["scale", "inplace", "chained", "overlap"])
 @pytest.mark.parametrize("slot", [0, 1])
-def test_batched_maps_compute_the_same_values(tmp_path, arch, mode, slot):
+def test_batched_maps_compute_the_same_values(tmp_path, map_binary, arch, mode, slot):
     rng = np.random.default_rng(5)
     x = rng.integers(-1000, 1000, (2, ROWS, K), dtype=np.int16)
     s = np.array([3, -2, 0, 7], np.float32)
-    got = _run(tmp_path, arch, mode, x, s, slot)
+    got = _run(tmp_path, map_binary(arch, mode), arch, x, s, slot)
     if mode == "inplace":
         expected = x[slot] * np.int16(3) + np.int16(1)
     elif mode == "chained":
