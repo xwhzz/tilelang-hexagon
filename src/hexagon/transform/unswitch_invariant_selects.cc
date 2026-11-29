@@ -20,9 +20,11 @@
  *   for i: S(select(c, a, b))   =>   if c: for i: S(a) else: for i: S(b)
  *
  * when the select is of vector lanes and outside any loop nested in this one,
- * the loop has no call with side effects, and c is a scalar that does not use
- * the loop variable, a variable bound inside the loop, or a buffer the loop
- * writes. So the innermost loop around the select is the one copied.
+ * the loop has no call with side effects, and c is a scalar that reads no
+ * memory and uses neither the loop variable nor a variable bound inside the
+ * loop. (A buffer the loop does not store to may still share bytes with one it
+ * does, through a view of the same arena.) So the innermost loop around the
+ * select is the one copied.
  * Each loop is unswitched on at most two conditions, so that a body is copied
  * at most four times.
  *
@@ -75,9 +77,8 @@ bool AsSelect(const PrimExpr &expr, PrimExpr *cond, PrimExpr *a, PrimExpr *b) {
   return true;
 }
 
-// What a loop body writes and binds, and whether it can be copied.
+// What a loop body binds, and whether it can be copied.
 struct BodyInfo {
-  std::unordered_set<const VarNode *> written;
   std::unordered_set<const VarNode *> bound;
   bool copyable = true;
 };
@@ -87,8 +88,6 @@ BodyInfo Inspect(const Stmt &body) {
   PostOrderVisit(body, [&](const ObjectRef &node) {
     if (node.as<WhileNode>()) {
       info.copyable = false;
-    } else if (const auto *store = node.as<BufferStoreNode>()) {
-      info.written.insert(store->buffer->data.get());
     } else if (const auto *bind = node.as<BindNode>()) {
       info.bound.insert(bind->var.get());
     } else if (const auto *let = node.as<LetNode>()) {
@@ -112,11 +111,10 @@ bool IsInvariant(const PrimExpr &cond, const Var &loop_var,
     if (const auto *var = node.as<VarNode>()) {
       if (var == loop_var.get() || info.bound.count(var))
         invariant = false;
-    } else if (const auto *load = node.as<BufferLoadNode>()) {
-      if (info.written.count(load->buffer->data.get()))
-        invariant = false;
+    } else if (node.as<BufferLoadNode>()) {
+      invariant = false;
     } else if (const auto *call = node.as<CallNode>()) {
-      if (SideEffect(GetRef<PrimExpr>(call)) > CallEffectKind::kReadState)
+      if (SideEffect(GetRef<PrimExpr>(call)) > CallEffectKind::kPure)
         invariant = false;
     }
   });

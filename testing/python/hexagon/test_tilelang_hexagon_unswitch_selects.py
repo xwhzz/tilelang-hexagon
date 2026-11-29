@@ -45,9 +45,12 @@ def _accumulate(condition="part"):
                         acc[i, j] = T.if_then_else(last == 1, total * T.float32(0.5), total)
                     elif condition == "row":
                         acc[i, j] = T.if_then_else(i < part, v, acc[i, j] + v)
-                    else:
+                    elif condition == "written":
                         # Reads the buffer the loop writes: not invariant.
                         acc[i, j] = T.if_then_else(acc[0, 0] > T.float32(0), v, acc[i, j] + v)
+                    else:
+                        # Reads memory: a view may share bytes with acc.
+                        acc[i, j] = T.if_then_else(s[0] > T.float32(0), v, acc[i, j] + v)
 
     return kernel
 
@@ -73,7 +76,7 @@ def test_two_conditions_give_four_versions():
     assert not any(" ? " in body for body in loops)
 
 
-@pytest.mark.parametrize("condition", ["row", "written"])
+@pytest.mark.parametrize("condition", ["row", "written", "loaded"])
 def test_varying_conditions_stay_selects(condition):
     loops = _row_loops(_source(_accumulate(condition)))
     assert len(loops) == 1
