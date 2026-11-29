@@ -234,9 +234,22 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_load_step(const S *p) {
 template <int K, typename A, typename S>
 TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
   // In the abs reductions, 0 (whose absolute value is the identity).
-  tl_hvx_reg<S> pad = tl_reduce_identity<K, S>();
-  if constexpr (tl_reduce_is_abs<K>)
+  tl_hvx_reg<S> pad;
+  if constexpr (tl_reduce_is_abs<K>) {
     pad = static_cast<S>(0);
+  } else if constexpr (sizeof(S) > sizeof(A) && K == TL_REDUCE_MIN) {
+    if constexpr (tl_reduce_is_float<A>)
+      pad = static_cast<S>(INFINITY);
+    else
+      pad = static_cast<S>(std::numeric_limits<A>::max());
+  } else if constexpr (sizeof(S) > sizeof(A) && K == TL_REDUCE_MAX) {
+    if constexpr (tl_reduce_is_float<A>)
+      pad = static_cast<S>(-INFINITY);
+    else
+      pad = static_cast<S>(std::numeric_limits<A>::lowest());
+  } else {
+    pad = tl_reduce_identity<K, S>();
+  }
   HVX_Vector x[tl_reduce_step_regs<A, S>];
 #pragma clang loop unroll(full)
   for (int r = 0; r < tl_reduce_step_regs<A, S>; ++r) {
