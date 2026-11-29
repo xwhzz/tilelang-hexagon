@@ -57,6 +57,6 @@ def print_kernel_c_code():
     output_path = Path("/home/zzr/tilelang-hexagon/testing/python/hexagon/reduce_min_kernel.c")
     output_path.write_text(artifact.kernel_source, encoding="utf-8")
 
-#print_kernel_c_code()
-#test_row_min()
+# print_kernel_c_code()
+# test_row_min()
 test_row_max()
