@@ -194,7 +194,7 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
         tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_lo_W(w))),
         tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_hi_W(w))));
   } else if constexpr (tl_reduce_is_abs<K> && std::is_signed_v<S> &&
-                     std::is_unsigned_v<A>) {
+                       std::is_unsigned_v<A>) {
     // Handle abs reductions from signed source S to unsigned accumulator A:
     // take absolute value before converting to unsigned so negative values
     // do not wrap into large unsigned numbers (e.g. int8 -2 -> uint8 254).
@@ -228,7 +228,7 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
       acc = tl_reduce_combine<K>(acc, part);
     }
     return acc;
-  }else {
+  } else {
     // Any other pair: a lane-wise conversion of E lanes.
     tl_hvx_vec<S, E> x;
     __builtin_memcpy(&x, src, sizeof(x));
