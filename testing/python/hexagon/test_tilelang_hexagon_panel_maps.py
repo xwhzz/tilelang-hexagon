@@ -352,3 +352,122 @@ int main(int argc, char **argv) {{
     _check_requant(codes, scales, w, scale, sums, factors)
     logical = np.frombuffer(data, "<f4", offset=N * K + 8 * N + factors.nbytes).reshape(N, K)
     np.testing.assert_array_equal(logical, w)
+
+
+def _sum_and_abssum(paired, *, same_dst=False, dtype="int8"):
+    @T.prim_func
+    def kernel(W: T.Tensor((64, 256), dtype), Sums: T.Tensor((64,), "int32"), L1: T.Tensor((64,), "int32")):
+        with T.Kernel(1):
+            w = T.alloc_shared((64, 256), dtype)
+            s = T.alloc_shared((64,), "int32")
+            a = T.alloc_shared((64,), "int32")
+            T.annotate_layout({W: make_hvx_panel_layout(W, paired=paired)})
+            T.copy(W, w)
+            T.reduce_sum(w, s, dim=1)
+            if same_dst:
+                T.reduce_sum(w, s, dim=1, clear=False)
+            else:
+                T.reduce_abssum(w, a, dim=1)
+            for j in T.Parallel(64):
+                Sums[j] = s[j]
+                L1[j] = a[j]
+
+    return kernel
+
+
+def _panel_sum_calls(src):
+    return [line.strip() for line in src.splitlines() if "tl_panel_sum<" in line]
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_adjacent_panel_sums_share_one_pass(paired):
+    (call,) = _panel_sum_calls(_source(_sum_and_abssum(paired)))
+    # dst, src, rows, cols, clear, absolute, then the second dst, clear, absolute.
+    assert call.count(",") == 8 and "(bool)1, (bool)0," in call and call.endswith("(bool)1, (bool)1);")
+
+
+def test_panel_sums_into_one_buffer_stay_separate():
+    # The second sum accumulates onto the first one's result.
+    assert len(_panel_sum_calls(_source(_sum_and_abssum(True, same_dst=True)))) == 2
+
+
+def _run_standalone(tmp_path, arch, sources, main, data):
+    # Standalone simulator programs supply the VTCM arena and synchronous DMA.
+    header = tmp_path / "tl_templates" / "hexagon" / "dma.h"
+    header.parent.mkdir(parents=True, exist_ok=True)
+    (header.parent / "vtcm.h").write_text("#pragma once\n")
+    header.write_text("""
+#pragma once
+#include <string.h>
+template<int D, int G> struct tl_hexagon_dma_async_context { int status = 0; };
+template<class Q> int tl_hexagon_dma_async_submit(Q &, void *dst, const void *src,
+    unsigned ds, unsigned ss, unsigned bytes, unsigned rows, int) {
+  for (unsigned r = 0; r < rows; ++r)
+    memcpy((char *)dst + r * ds, (const char *)src + r * ss, bytes);
+  return 0;
+}
+template<class Q> int tl_hexagon_dma_async_commit(Q &) { return 0; }
+template<class Q> int tl_hexagon_dma_async_wait(Q &, int) { return 0; }
+""")
+    cpp = tmp_path / "standalone.cc"
+    cpp.write_text(
+        """
+#include <stdio.h>
+#include <tl_templates/hexagon/common.h>
+alignas(2048) static uint8_t arena[1 << 20];
+static uint8_t *tl_vtcm_arena() { return arena; }
+static unsigned tl_vtcm_arena_bytes() { return sizeof(arena); }
+static unsigned tl_vtcm_shared_high_water;
+"""
+        + "".join(sources)
+        + main
+    )
+    exe = tmp_path / "standalone"
+    flags = ["-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", "-mllvm", "--disable-handle-qfp", "-mllvm", "-hexagon-insert=false"]
+    src_dir = str(Path(__file__).resolve().parents[3] / "src")
+    subprocess.run(
+        [_tool("hexagon-clang++"), f"-m{arch}", *flags, "-I", str(tmp_path), "-I", src_dir, str(cpp), "-o", str(exe)],
+        check=True,
+        timeout=180,
+    )
+    inputs, outputs = tmp_path / "inputs", tmp_path / "outputs"
+    inputs.write_bytes(data)
+    subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", str(exe), "--", str(inputs), str(outputs)],
+        cwd=tmp_path,
+        check=True,
+        timeout=300,
+    )
+    return outputs.read_bytes()
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("dtype", ["int8", "uint8"])
+def test_fused_panel_sums_on_simulator(arch, paired, dtype, tmp_path):
+    import tvm
+
+    target = tvm.target.Target({"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    source = _source(_sum_and_abssum(paired, dtype=dtype), target=target)
+    assert len(_panel_sum_calls(source)) == 1
+    main = """
+alignas(128) static int8_t w[64 * 256];
+alignas(128) static int32_t sums[64], l1[64];
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(w, sizeof w, 1, in) != 1) return 2;
+  if (kernel_kernel((decltype(&w[0]))w, sums, l1)) return 3;
+  if (fwrite(sums, sizeof sums, 1, out) != 1 || fwrite(l1, sizeof l1, 1, out) != 1) return 4;
+  return fclose(out);
+}
+""".replace("decltype(&w[0])", "uint8_t *" if dtype == "uint8" else "int8_t *")
+    rng = torch.Generator().manual_seed(7)
+    weights = torch.randint(-128, 128, (64, 256), dtype=torch.int8, generator=rng)
+    weights[:, :4] = torch.tensor([-128, 127, 0, -1], dtype=torch.int8)
+    weights[3] = -128
+    weights = weights.to(getattr(torch, dtype))
+    data = _run_standalone(tmp_path, arch, [source], main, pack_panel(weights, 8, paired=paired).numpy().tobytes())
+    got = np.frombuffer(data, "<i4").reshape(2, 64)
+    np.testing.assert_array_equal(got[0], weights.int().sum(1).numpy())
+    np.testing.assert_array_equal(got[1], weights.int().abs().sum(1).numpy())

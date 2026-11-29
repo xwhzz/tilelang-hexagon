@@ -19,7 +19,7 @@ from tvm.target import Target
 
 import tilelang
 from tilelang.hexagon.transform.hmx_requant import fuse_hmx_requant
-from tilelang.hexagon.transform.panel_reduce import forward_panel_reductions
+from tilelang.hexagon.transform.panel_reduce import forward_panel_reductions, fuse_panel_sums
 from tilelang.backend.pass_pipeline.pipeline_utils import (
     LayoutVisual,
     allow_vectorize,
@@ -111,6 +111,7 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     LayoutVisual(mod)
     mod = fuse_hmx_requant(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
+    mod = fuse_panel_sums(mod)
     mod = tilelang.hexagon.transform.MarkDMACacheDirections()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 

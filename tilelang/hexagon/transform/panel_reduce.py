@@ -81,3 +81,90 @@ def forward_panel_reductions(mod):
         return func.with_body(body)
 
     return tirx.transform.prim_func_pass(transform, opt_level=0, name="tl.hexagon.ForwardPanelReductions")(mod)
+
+
+def fuse_panel_sums(mod):
+    """Merge two panel sums of one matrix in a sequence into a single pass over it.
+
+    ``T.reduce_sum`` and ``T.reduce_abssum`` of the same 8-bit panel each lower
+    to a ``tl_panel_sum`` call that loads every register of the matrix. A
+    later call joins an earlier one when both read the same matrix, they write
+    two different allocated int32 buffers (so neither write can reach the
+    matrix or the other result), and no statement between them mentions the
+    matrix or the later call's result: the later call then commutes with them.
+    The joined call takes the four-argument tail ``dst2, clear2, absolute2``.
+    """
+
+    def transform(func, _mod, _ctx):
+        allocated = set()
+
+        def collect(node):
+            if isinstance(node, tirx.SBlock):
+                allocated.update(b.data for b in node.alloc_buffers)
+            elif isinstance(node, tirx.AllocBuffer):
+                allocated.add(node.buffer.data)
+
+        tirx.stmt_functor.post_order_visit(func.body, collect)
+
+        def panel_sum(stmt):
+            if isinstance(stmt, tirx.Evaluate) and isinstance(stmt.value, tirx.Call):
+                call = stmt.value
+                if getattr(call.op, "name", "") == "tl.hexagon_panel_sum" and len(call.args) == 7:
+                    return call
+            return None
+
+        def target(address):
+            if isinstance(address, tirx.Call) and getattr(address.op, "name", "") == "tirx.address_of":
+                load = address.args[0]
+                if isinstance(load, tirx.BufferLoad):
+                    return load.buffer.data
+            return None
+
+        def mentions(stmt, variables):
+            found = []
+
+            def visit(node):
+                if (
+                    isinstance(node, tirx.Var)
+                    and any(node.same_as(v) for v in variables)
+                    or isinstance(node, (tirx.BufferLoad, tirx.BufferStore))
+                    and any(node.buffer.data.same_as(v) for v in variables)
+                ):
+                    found.append(node)
+
+            tirx.stmt_functor.post_order_visit(stmt, visit)
+            return bool(found)
+
+        def rewrite(seq):
+            result = list(seq.seq)
+            changed = False
+            i = 0
+            while i < len(result):
+                second = panel_sum(result[i])
+                src, dst2 = (target(second.args[2]), target(second.args[1])) if second is not None else (None, None)
+                if src is not None and dst2 is not None and dst2 in allocated:
+                    for j in range(i - 1, -1, -1):
+                        first = panel_sum(result[j])
+                        if first is not None and target(first.args[2]) is not None and target(first.args[2]).same_as(src):
+                            dst1 = target(first.args[1])
+                            if (
+                                dst1 is not None
+                                and dst1 in allocated
+                                and len({src, dst1, dst2}) == 3
+                                and all(ir.structural_equal(first.args[k], second.args[k]) for k in (0, 2, 3, 4))
+                            ):
+                                args = [*first.args, second.args[1], second.args[5], second.args[6]]
+                                result[j] = tirx.Evaluate(tirx.Call(first.dtype, first.op, args, span=first.span))
+                                del result[i]
+                                changed = True
+                                i -= 1
+                            break
+                        if mentions(result[j], [src, dst2]):
+                            break
+                i += 1
+            return tirx.SeqStmt(result) if changed else seq
+
+        body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.SeqStmt"])
+        return func.with_body(body)
+
+    return tirx.transform.prim_func_pass(transform, opt_level=0, name="tl.hexagon.FusePanelSums")(mod)

@@ -571,43 +571,98 @@ TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
 
 // A panel register holds four K bytes per row. vrmpy accumulates them into
 // 32 independent row sums. Paired panels alternate at 32-column boundaries.
+//
+// Every sum multiplies unsigned bytes by the scalar 0x01010101: on v79 the
+// simulator issues vrmpy(Vb,Vb) at half the rate of vrmpy(Vub,Rub). A signed
+// byte x enters as the unsigned byte x ^ 0x80 = x + 128, and the sum drops the
+// 128 * cols extra at the end (tl_panel_sum_bias). The non-saturating
+// magnitude of -128 is the unsigned byte 0x80.
 template <typename T>
 TL_DEVICE HVX_Vector tl_panel_sum_accumulate(HVX_Vector sum, HVX_Vector bytes,
                                              bool absolute) {
-  if constexpr (std::is_signed_v<T>) {
-    if (!absolute)
-      return Q6_Vw_vrmpyacc_VwVbVb(sum, bytes, Q6_Vb_vsplat_R(1));
-    // The non-saturating magnitude of -128 is the unsigned byte 0x80.
-    bytes = Q6_Vb_vabs_Vb(bytes);
-  }
+  if constexpr (std::is_signed_v<T>)
+    bytes = absolute ? Q6_Vb_vabs_Vb(bytes)
+                     : Q6_V_vxor_VV(bytes, Q6_Vb_vsplat_R(0x80));
   return Q6_Vuw_vrmpyacc_VuwVubRub(sum, bytes, 0x01010101);
 }
 
-template <bool Paired, typename T>
-TL_DEVICE void tl_panel_sum(int32_t *dst, const T *src, int rows, int cols,
-                            bool clear, bool absolute = false) {
+template <typename T>
+TL_DEVICE HVX_Vector tl_panel_sum_bias(HVX_Vector sum, int cols,
+                                       bool absolute) {
+  if constexpr (std::is_signed_v<T>)
+    if (!absolute)
+      return Q6_Vw_vsub_VwVw(sum, Q6_V_vsplat_R(128 * cols));
+  return sum;
+}
+
+// Up to two sums of one matrix in a single pass over it (Count = 1 or 2):
+// each register is loaded once for both accumulator chains.
+template <bool Paired, int Count, typename T>
+TL_DEVICE void tl_panel_sums(int32_t *const dst[Count], const T *src, int rows,
+                             int cols, const bool clear[Count],
+                             const bool absolute[Count]) {
   for (int panel = 0; panel < rows / 32; ++panel) {
     int registers = cols / 4;
     int offset = Paired ? (panel / 2) * (2 * registers) + (panel % 2) * 8
                         : panel * registers;
     const auto *v = reinterpret_cast<const HVX_Vector *>(src) + offset;
-    HVX_Vector acc[4] = {clear ? Q6_V_vzero() : tl_hvx_loadu(dst + panel * 32),
-                         Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero()};
-    // Eight consecutive registers form one 32-column tile. Separate the
-    // accumulator chains and skip the other panel's tile in paired storage.
+    // Separate accumulator chains: four for one sum, two each for two.
+    constexpr int C = 4 / Count;
+    HVX_Vector acc[Count][C];
+#pragma clang loop unroll(full)
+    for (int s = 0; s < Count; ++s) {
+#pragma clang loop unroll(full)
+      for (int c = 0; c < C; ++c)
+        acc[s][c] = Q6_V_vzero();
+      if (!clear[s])
+        acc[s][0] = tl_hvx_loadu(dst[s] + panel * 32);
+    }
+    // Eight consecutive registers form one 32-column tile. Skip the other
+    // panel's tile in paired storage.
     int block = 0;
     for (; block + 8 <= registers; block += 8) {
 #pragma clang loop unroll(full)
-      for (int j = 0; j < 8; ++j)
-        acc[j % 4] = tl_panel_sum_accumulate<T>(
-            acc[j % 4], v[(Paired ? 2 * block : block) + j], absolute);
+      for (int j = 0; j < 8; ++j) {
+        HVX_Vector x = v[(Paired ? 2 * block : block) + j];
+#pragma clang loop unroll(full)
+        for (int s = 0; s < Count; ++s)
+          acc[s][j % C] =
+              tl_panel_sum_accumulate<T>(acc[s][j % C], x, absolute[s]);
+      }
     }
     if constexpr (!Paired) {
       for (; block < registers; ++block)
-        acc[0] = tl_panel_sum_accumulate<T>(acc[0], v[block], absolute);
+#pragma clang loop unroll(full)
+        for (int s = 0; s < Count; ++s)
+          acc[s][0] =
+              tl_panel_sum_accumulate<T>(acc[s][0], v[block], absolute[s]);
     }
-    HVX_Vector sum = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(acc[0], acc[1]),
-                                     Q6_Vw_vadd_VwVw(acc[2], acc[3]));
-    tl_hvx_storeu(dst + panel * 32, sum);
+#pragma clang loop unroll(full)
+    for (int s = 0; s < Count; ++s) {
+      HVX_Vector sum = acc[s][0];
+#pragma clang loop unroll(full)
+      for (int c = 1; c < C; ++c)
+        sum = Q6_Vw_vadd_VwVw(sum, acc[s][c]);
+      tl_hvx_storeu(dst[s] + panel * 32,
+                    tl_panel_sum_bias<T>(sum, cols, absolute[s]));
+    }
   }
+}
+
+template <bool Paired, typename T>
+TL_DEVICE void tl_panel_sum(int32_t *dst, const T *src, int rows, int cols,
+                            bool clear, bool absolute = false) {
+  int32_t *const d[1] = {dst};
+  const bool c[1] = {clear}, a[1] = {absolute};
+  tl_panel_sums<Paired, 1>(d, src, rows, cols, c, a);
+}
+
+// Two reductions of the same matrix (FusePanelSums): dst then dst2.
+template <bool Paired, typename T>
+TL_DEVICE void tl_panel_sum(int32_t *dst, const T *src, int rows, int cols,
+                            bool clear, bool absolute, int32_t *dst2,
+                            bool clear2, bool absolute2) {
+  int32_t *const d[2] = {dst, dst2};
+  const bool c[2] = {clear, clear2}, a[2] = {absolute, absolute2};
+  tl_panel_sums<Paired, 2>(d, src, rows, cols, c, a);
 }
