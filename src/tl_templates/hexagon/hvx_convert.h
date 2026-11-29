@@ -30,6 +30,15 @@ static inline __attribute__((target("hvx-ieee-fp"))) HVX_Vector
 tl_hvx_narrow_float_ieee(HVX_Vector even, HVX_Vector odd) {
   return Q6_Vhf_vcvt_VsfVsf(even, odd);
 }
+
+// An fp32 sum rounded to nearest even. Qfloat is not one here: converting a
+// qf32 sum to IEEE sets the low significand bit of most results (100 + 0.25
+// reads 100.250008), and a qf32 sum of two qf32 zeros reads as the smallest
+// denormal.
+static inline __attribute__((target("hvx-ieee-fp"))) HVX_Vector
+tl_hvx_add_sf_ieee(HVX_Vector a, HVX_Vector b) {
+  return Q6_Vsf_vadd_VsfVsf(a, b);
+}
 #endif
 
 #if __HVX_ARCH__ < 79
