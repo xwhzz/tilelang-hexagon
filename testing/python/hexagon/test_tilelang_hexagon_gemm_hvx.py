@@ -323,18 +323,29 @@ def _check(func, M, N, K, ab="float16", c_dtype="float32", trans_a=False, trans_
     torch.testing.assert_close(out, ref, atol=rounding * float(ref.abs().max()) + 1e-5, rtol=0)
 
 
+# Every shape (each has its own static tails) in both C dtypes, and every
+# (c_dtype, transpose) pair in at least two shapes.
 @DEVICE
-@pytest.mark.parametrize("trans_a, trans_b", [(False, False), (True, False), (False, True)])
-@pytest.mark.parametrize("c_dtype", ["float32", "float16"])
 @pytest.mark.parametrize(
-    "M, N, K",
+    "M, N, K, c_dtype, trans_a, trans_b",
     [
-        (1, 1024, 256),  # a GEMV
-        (3, 100, 33),  # tails everywhere
-        (17, 48, 200),
-        (2, 300, 7),
-        (5, 1, 64),
-        (40, 72, 96),
+        # a GEMV
+        (1, 1024, 256, "float32", False, False),
+        (1, 1024, 256, "float16", True, False),
+        (1, 1024, 256, "float32", False, True),
+        # tails everywhere
+        (3, 100, 33, "float16", False, False),
+        (3, 100, 33, "float32", True, False),
+        (3, 100, 33, "float16", False, True),
+        (17, 48, 200, "float32", False, False),
+        (17, 48, 200, "float16", True, False),
+        (17, 48, 200, "float16", False, True),
+        (2, 300, 7, "float16", False, False),
+        (2, 300, 7, "float32", False, True),
+        (5, 1, 64, "float32", True, False),
+        (5, 1, 64, "float16", False, True),
+        (40, 72, 96, "float16", False, False),
+        (40, 72, 96, "float32", True, False),
     ],
 )
 def test_gemms_match_torch(M, N, K, c_dtype, trans_a, trans_b):
@@ -454,10 +465,21 @@ def test_sub_matrices_match_torch():
     torch.testing.assert_close(_run(_sub_matrices(), a, b), ref, atol=1e-4, rtol=0)
 
 
+# The zero encodings come from qf32 accumulation, which clear and c_dtype
+# select; a transpose changes only the operand loads, so each transpose runs
+# once.
 @DEVICE
-@pytest.mark.parametrize("trans_a, trans_b", [(False, False), (True, False), (False, True)])
-@pytest.mark.parametrize("c_dtype", ["float32", "float16"])
-@pytest.mark.parametrize("clear", ["fill", "first"])
+@pytest.mark.parametrize(
+    "clear, c_dtype, trans_a, trans_b",
+    [
+        ("fill", "float32", False, False),
+        ("fill", "float16", False, False),
+        ("first", "float32", False, False),
+        ("first", "float16", False, False),
+        ("first", "float16", True, False),
+        ("fill", "float32", False, True),
+    ],
+)
 def test_exact_zeros_stay_zero(clear, c_dtype, trans_a, trans_b):
     # qf32 holds zero in many encodings, and adds of two zeros step their
     # exponent up (hvx_gemm.h): rows and columns of zeros, and a block of K

@@ -178,9 +178,11 @@ def test_crouton_to_crouton_copies_go_element_by_element():
     assert source.count("tl_crouton_copy<") == 2
 
 
+# The same region copy in a loop over the stack: the region round trips
+# cover every kind and dtype, and a codegen test the loop. Two cases: a plain
+# row-tile kind in fp16 and a transposed column-tile kind in fp32.
 @DEVICE
-@pytest.mark.parametrize("dtype", ["float16", "float32"])
-@pytest.mark.parametrize("kind", sorted(KINDS))
+@pytest.mark.parametrize("kind,dtype", [("activation", "float16"), ("weight_t", "float32")])
 def test_stacked_round_trips_match_torch(kind, dtype):
     import torch
 
@@ -233,8 +235,10 @@ def _gemm(transpose_a, transpose_b, a_dtype):
     return kernel
 
 
+# An fp32 A takes the converting Crouton copy; the fp16 operands in every
+# transpose are covered by test_tilelang_hexagon_gemm.py.
 @DEVICE
-@pytest.mark.parametrize("a_dtype", ["float16", "float32"])
+@pytest.mark.parametrize("a_dtype", ["float32"])
 @pytest.mark.parametrize("transpose_b", [False, True])
 @pytest.mark.parametrize("transpose_a", [False, True])
 def test_hmx_gemm_operands_match_torch(transpose_a, transpose_b, a_dtype):
@@ -540,11 +544,21 @@ def test_crouton_sum_preserves_zero_and_v79_exact_sums(dim):
         kernel.adapter.close()
 
 
+REDUCE_OPS = [("max", "float16"), ("sum", "float32"), ("absmax", "float16"), ("min", "float32")]
+
+
+# tl_crouton_reduce<K, A, Rows, ColumnTiles> has four (Rows, ColumnTiles)
+# paths: activation and weight along both dims reach all four with every op
+# (K, A). A transposed kind only flips Rows (checked by
+# test_reductions_of_crouton_tiles_are_one_call). 64x64 has an even number of
+# column tiles where 64x96 has an odd one; its tile counts are run-time
+# arguments, so one kind covers it.
 @DEVICE
-@pytest.mark.parametrize("shape", [(R, C), (64, 64)])
-@pytest.mark.parametrize("dim", [0, 1])
-@pytest.mark.parametrize("op,dtype", [("max", "float16"), ("sum", "float32"), ("absmax", "float16"), ("min", "float32")])
-@pytest.mark.parametrize("kind", sorted(KINDS))
+@pytest.mark.parametrize(
+    "kind,op,dtype,dim,shape",
+    [(kind, op, dtype, dim, (R, C)) for kind in ("activation", "weight") for op, dtype in REDUCE_OPS for dim in (0, 1)]
+    + [("activation", op, dtype, dim, (64, 64)) for op, dtype in REDUCE_OPS for dim in (0, 1)],
+)
 def test_reductions_of_crouton_tiles_match_torch(kind, op, dtype, dim, shape):
     import torch
 

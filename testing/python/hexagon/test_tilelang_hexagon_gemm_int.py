@@ -462,23 +462,30 @@ def test_blockscaled_gemm_splits_k_by_its_start():
     assert "(&(SA[0])), 1, (&(((half*)sb)[512])), 64, (bool)0);" in source
 
 
+BLOCKSCALED_SHAPES = [
+    (1, 128, 2048, 64, None, 1),
+    # Four-panel blocks with one or three panels left in the tail.
+    (1, 160, 2048, 64, None, 1),
+    (2, 224, 1024, 128, 64, 2),
+    (2, 96, 512, 128, None, 1),
+    (1, 64, 8192, 64, None, 1),
+    # A's factors per group, finer than B's and coarser, over two calls.
+    (2, 64, 1024, 256, 64, 1),
+    (1, 64, 1024, 64, 256, 2),
+    # A's one factor per row across both calls; one panel of B.
+    (2, 32, 1024, 128, None, 2),
+]
+
+
+# int4 on every shape; uint4 and int8 (their own B decodes) on three shapes
+# each that between them take both tails, both A factor groupings, one panel
+# and split calls.
 @DEVICE
-@pytest.mark.parametrize("b_dtype", ["int4", "uint4", "int8"])
 @pytest.mark.parametrize(
-    "M,N,K,G,GA,split",
-    [
-        (1, 128, 2048, 64, None, 1),
-        # Four-panel blocks with one or three panels left in the tail.
-        (1, 160, 2048, 64, None, 1),
-        (2, 224, 1024, 128, 64, 2),
-        (2, 96, 512, 128, None, 1),
-        (1, 64, 8192, 64, None, 1),
-        # A's factors per group, finer than B's and coarser, over two calls.
-        (2, 64, 1024, 256, 64, 1),
-        (1, 64, 1024, 64, 256, 2),
-        # A's one factor per row across both calls; one panel of B.
-        (2, 32, 1024, 128, None, 2),
-    ],
+    "b_dtype,M,N,K,G,GA,split",
+    [("int4", *shape) for shape in BLOCKSCALED_SHAPES]
+    + [("uint4", *BLOCKSCALED_SHAPES[i]) for i in (0, 2, 6)]
+    + [("int8", *BLOCKSCALED_SHAPES[i]) for i in (1, 5, 7)],
 )
 def test_blockscaled_gemms_match_torch(b_dtype, M, N, K, G, GA, split):
     torch.manual_seed(N + K + G)

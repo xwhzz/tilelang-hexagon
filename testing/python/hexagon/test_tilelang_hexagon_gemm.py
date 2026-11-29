@@ -318,11 +318,24 @@ def _run(func, *inputs):
         kernel.adapter.close()
 
 
+# A pairwise covering array of c_dtype x scope x clear x transposes: every
+# transpose takes both values of each other factor, and every pair of
+# c_dtype, scope and clear occurs. Transposes also run in
+# test_off_tile_shapes_match_torch and test_partial_k_*.
 @DEVICE
-@pytest.mark.parametrize("trans_a, trans_b", [(False, False), (True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("clear", ["fill", "first"])
-@pytest.mark.parametrize("scope", ["fragment", "shared"])
-@pytest.mark.parametrize("c_dtype", ["float32", "float16"])
+@pytest.mark.parametrize(
+    "c_dtype, scope, clear, trans_a, trans_b",
+    [
+        ("float32", "fragment", "fill", False, False),
+        ("float16", "shared", "first", False, False),
+        ("float32", "shared", "first", True, False),
+        ("float16", "fragment", "fill", True, False),
+        ("float16", "fragment", "first", False, True),
+        ("float32", "shared", "fill", False, True),
+        ("float16", "shared", "fill", True, True),
+        ("float32", "fragment", "first", True, True),
+    ],
+)
 def test_k_loops_match_torch(c_dtype, scope, clear, trans_a, trans_b):
     import torch
 
