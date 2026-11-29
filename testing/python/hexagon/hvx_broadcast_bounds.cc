@@ -58,6 +58,24 @@ HVX_Vector Q6_Vh_vshuffo_VhVh(HVX_Vector, HVX_Vector);
 HVX_Vector Q6_Vb_vpacko_VhVh(HVX_Vector, HVX_Vector);
 HVX_Vector Q6_Vh_vpacke_VwVw(HVX_Vector, HVX_Vector);
 HVX_VectorPair Q6_W_vcombine_VV(HVX_Vector, HVX_Vector);
+HVX_VectorPair Q6_W_vdeal_VVR(HVX_Vector, HVX_Vector, int);
+HVX_Vector Q6_Vb_vshuffe_VbVb(HVX_Vector, HVX_Vector);
+HVX_Vector Q6_Vb_vshuffo_VbVb(HVX_Vector, HVX_Vector);
+// common.h's lane-wise operators and functions, for helpers that use them.
+#define TL_HOST_LANEWISE(name)                                                 \
+  template <typename T, int N>                                                 \
+  vec_type<T, N> name(const vec_type<T, N> &, const vec_type<T, N> &);
+TL_HOST_LANEWISE(operator+)
+TL_HOST_LANEWISE(operator-)
+TL_HOST_LANEWISE(operator*)
+TL_HOST_LANEWISE(operator&)
+TL_HOST_LANEWISE(operator|)
+TL_HOST_LANEWISE(operator^)
+TL_HOST_LANEWISE(operator<<)
+TL_HOST_LANEWISE(operator>>)
+TL_HOST_LANEWISE(tl_vec_min)
+TL_HOST_LANEWISE(tl_vec_max)
+#undef TL_HOST_LANEWISE
 #endif
 
 #include <tl_templates/hexagon/hvx_lanes.h>
