@@ -63,6 +63,7 @@ class _Body:
         self.allocs, self.compute, self.stores = [], [], []
         self.locals = set()
         read_by_stores = set()
+        stored = set()
         for stmt in _flatten(body, []):
             if isinstance(stmt, tirx.AllocBuffer):
                 if not _is_local(stmt.buffer) or stmt.annotations:
@@ -70,6 +71,10 @@ class _Body:
                 self.allocs.append(stmt)
                 self.locals.add(stmt.buffer.data)
                 continue
+            # Every load moves above every store: none may read memory that an
+            # earlier statement of the iteration stores.
+            if any(data in stored for data in _memory_reads([stmt], set(), data_only=True)):
+                return
             written = self._written(stmt)
             if written is None:
                 return
@@ -89,6 +94,7 @@ class _Body:
             post_order_visit(stmt.value, lambda n, loads=loads: loads.append(n.buffer.data) if isinstance(n, tirx.BufferLoad) else None)
             read_by_stores.update(d for d in loads if d in self.locals)
             self.stores.append(stmt)
+            stored.add(stmt.buffer.data)
         self.ok = bool(self.stores)
 
     def _written(self, stmt):
@@ -120,9 +126,10 @@ def _has_load_or_call(expr):
     return bool(found)
 
 
-def _memory_reads(stmts, locals_):
+def _memory_reads(stmts, locals_, data_only=False):
     """(buffer, indices or None) of every memory read of the statements; None
-    for a buffer whose address a call takes."""
+    for a buffer whose address a call takes. With data_only, the buffers'
+    data variables."""
     reads = []
 
     def visit(n):
@@ -135,6 +142,8 @@ def _memory_reads(stmts, locals_):
 
     for stmt in stmts:
         post_order_visit(stmt, visit)
+    if data_only:
+        return [buffer.data for buffer, _ in reads]
     return reads
 
 
