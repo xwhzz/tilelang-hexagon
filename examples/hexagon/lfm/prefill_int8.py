@@ -554,12 +554,14 @@ def convolve(bf, row, dot, which, bx, taps, col):
             for j in T.Parallel(B):
                 bx[row + i + 2, j] = dot(i, j)
     elif which == 1:
-        for i, j in T.Parallel(R, B):
-            bx[row + i + 2, j] = bx[row + i + 2, j] * dot(i, j)
+        for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
+            for j in T.Parallel(B):
+                bx[row + i + 2, j] = bx[row + i + 2, j] * dot(i, j)
     else:
         wait(bf, 1)
         start_row = row // R % 2 * R
-        for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
+        # Twelve fp32 products a row: four rows in flight spill qfloat registers.
+        for i in T.serial(R, annotations={"hexagon.unroll_count": 2}):
             for j in T.Parallel(B):
                 s = bx[row + i, j] * taps[0, j] + bx[row + i + 1, j] * taps[1, j] + bx[row + i + 2, j] * taps[2, j]
                 bf.out_ring[start_row + i, j] = T.Cast("float16", s * dot(i, j))
