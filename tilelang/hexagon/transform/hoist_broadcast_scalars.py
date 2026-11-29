@@ -95,12 +95,14 @@ class _Hoister(tirx.PyStmtExprMutator):
         if any(call_effect(c) > 2 for c in calls):
             return []
         inner = defined_vars(loop.body) | {loop.loop_var}
-        # Conditional code stays conditional: an unexecuted branch may index
-        # out of bounds.
+        # Conditional code stays conditional: an unexecuted branch, or a
+        # nested loop that may run no iteration, may index out of bounds.
         guarded = []
 
         def mark(n):
-            if isinstance(n, tirx.IfThenElse) or (isinstance(n, tirx.Call) and getattr(n.op, "name", "") == "tirx.if_then_else"):
+            conditional = isinstance(n, tirx.IfThenElse) or (isinstance(n, tirx.Call) and getattr(n.op, "name", "") == "tirx.if_then_else")
+            maybe_empty = isinstance(n, tirx.For) and not (isinstance(n.extent, tirx.IntImm) and n.extent.value > 0)
+            if conditional or maybe_empty:
                 post_order_visit(n, lambda m: guarded.append(m) if isinstance(m, tirx.Broadcast) else None)
 
         post_order_visit(loop.body, mark)

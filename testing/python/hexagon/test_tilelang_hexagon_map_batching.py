@@ -103,3 +103,26 @@ def test_buffer_regions_follow_views():
     assert not regions.disjoint(a, c) and regions.disjoint(b, c)
     assert regions.disjoint(other, a)
     assert not regions.disjoint(d, a)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_scalar_in_a_maybe_empty_loop_stays_there(dynamic):
+    from tvm import tirx
+
+    from tilelang.hexagon.transform import HoistBroadcastScalars
+
+    n = tirx.Var("n", "int32")
+    rec = tirx.decl_buffer((4,), "float32", "rec", scope="shared.dyn")
+    out = tirx.decl_buffer((4096,), "float32", "out", scope="shared.dyn")
+    i, k = tirx.Var("i", "int32"), tirx.Var("k", "int32")
+    value = tirx.Broadcast(rec[0] * tirx.const(2, "float32"), 32)
+    store = tirx.BufferStore(out, value, [tirx.Ramp(i * 1024 + k * 32, 1, 32)])
+    inner = tirx.For(k, 0, n if dynamic else 8, tirx.ForKind.SERIAL, store)
+    outer = tirx.For(i, 0, 4, tirx.ForKind.SERIAL, inner)
+    body = tirx.SeqStmt([tirx.AllocBuffer(rec), tirx.AllocBuffer(out), outer])
+    func = tirx.PrimFunc([n], body).with_attr("target", tvm.target.Target({"kind": "hexagon", "mcpu": "hexagonv79"}))
+    result = HoistBroadcastScalars()(tvm.IRModule({"main": func}))["main"]
+    binds = []
+    tirx.stmt_functor.post_order_visit(result.body, lambda x: binds.append(x) if isinstance(x, tirx.Bind) else None)
+    # A loop of n iterations may run none: rec[0] is not read before it.
+    assert len(binds) == (0 if dynamic else 1), result
