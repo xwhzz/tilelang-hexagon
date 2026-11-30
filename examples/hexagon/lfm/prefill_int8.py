@@ -261,16 +261,30 @@ def activation_code(value, dtype, integer):
 
 @T.macro
 def quantize_hidden(ring, slot, rec, qrows, off=0, scale_stride=1, scale_col=0):
+    # The row loop reads its multipliers as scalars. Read them from local
+    # copies: a scalar load of VTCM waits for the vector stores that wrote it.
+    # The half multipliers convert in one register: a scalar conversion is a
+    # library call, which also spills the vectors of the row loop.
+    n = int(rec.shape[0])
+    assert 64 % n == 0 or n % 64 == 0
+    lanes = -(-n // 64) * 64
+    mult = T.alloc_local((n,), "float32")
+    hmult = T.alloc_local((lanes,), "float16")
+    for i in T.vectorized(n):
+        mult[i] = rec[i]
+    for i in T.vectorized(lanes):
+        # Finite for every row. Only the rows of multipliers <= 65504 read it.
+        hmult[i] = T.Cast("float16", T.min(rec[i % n], T.float32(65504)))
     for i in T.serial(int(qrows.shape[0])):
         # The peak is taken from the same half row. Its largest
         # scaled magnitude is at most 127 plus half rounding error.
-        if rec[i * scale_stride + scale_col] <= T.float32(65504):
+        if mult[i * scale_stride + scale_col] <= T.float32(65504):
             for k in T.Parallel(int(qrows.shape[1])):
-                v = ring[slot, i, off + k] * T.Cast("float16", rec[i * scale_stride + scale_col])
+                v = ring[slot, i, off + k] * hmult[i * scale_stride + scale_col]
                 qrows[i, k] = activation_code(v, "float16", "int16")
         else:
             for k in T.Parallel(int(qrows.shape[1])):
-                v = T.Cast("float32", ring[slot, i, off + k]) * rec[i * scale_stride + scale_col]
+                v = T.Cast("float32", ring[slot, i, off + k]) * mult[i * scale_stride + scale_col]
                 qrows[i, k] = activation_code(v, "float32", "int32")
 
 
@@ -394,7 +408,7 @@ def gate_scales(sg, su, hg, hu, panel_ok):
 @T.macro
 def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, valid, cycles=None):
     flags = T.alloc_shared((R,), "int32")
-    row_ok = T.alloc_shared((1,), "int32")
+    row_ok = T.alloc_local((1,), "int32")
     ha = T.alloc_shared((R,), "float16")
     for i in T.Parallel(R):
         flags[i] = T.Select(half_scale_ok(sa[row + i]), 1, -1)
@@ -510,12 +524,16 @@ def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int):
         for i in T.Parallel(lanes):
             peak = stats[i % (rows * parts)]
             den[i] = T.Select(peak > 0, peak, T.float32(1))
+        # The scale stores read the peaks as scalars, from a local copy.
+        peaks = T.alloc_local((lanes,), "float32")
+        for i in T.vectorized(lanes):
+            peaks[i] = stats[i % (rows * parts)]
         quant_multipliers(den, rec, 0)
         for part in T.serial(parts):
             off = part * K
             dst = part * slab + local
-            for i in T.Parallel(rows):
-                bf.sa[dst + i] = stats[i * parts + part] * T.float32(1 / 127)
+            for i in T.serial(rows):
+                bf.sa[dst + i] = peaks[i * parts + part] * T.float32(1 / 127)
             quantize_hidden(ring, slot, rec, codes, off, parts, part)
             T.copy(codes, bf.aq[dst : dst + rows, :K])
     finish(bf, 0, QUANTIZE)
