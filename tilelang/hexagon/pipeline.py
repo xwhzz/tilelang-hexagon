@@ -169,6 +169,7 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.hexagon.transform.VerifyVTCMArena()(mod)
     mod = tilelang.hexagon.transform.MarkExclusiveBuffers()(mod)
     mod = tilelang.hexagon.transform.NarrowLaneCompares()(mod)
+    mod = tilelang.hexagon.transform.MergeBroadcastStrips()(mod)
     mod = tilelang.hexagon.transform.HoistBroadcastScalars()(mod)
     mod = tilelang.hexagon.transform.InterleaveMaps()(mod)
     mod = tilelang.hexagon.transform.BatchMapLoads()(mod)

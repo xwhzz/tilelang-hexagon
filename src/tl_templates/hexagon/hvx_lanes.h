@@ -143,7 +143,8 @@ template <int B> TL_DEVICE HVX_Vector tl_hvx_replicate_control() {
 
 // Lane group i of `x` (at most one register), the G lanes from lane i * G,
 // repeated over an N-lane vector: a rotate brings the group to lane 0, and the
-// delta network copies it over the register. G = 1 broadcasts lane i.
+// delta network copies it over the register. G = 1 broadcasts lane i. The
+// rotate is modulo the register: i past its last group wraps around.
 template <int N, int G, typename T, int M>
 TL_DEVICE vec_type<T, N> tl_hvx_broadcast_lane(const vec_type<T, M> &x, int i) {
   static_assert(M * sizeof(T) <= 128, "one register at most");
