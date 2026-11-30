@@ -61,6 +61,9 @@ HVX_VectorPair Q6_W_vcombine_VV(HVX_Vector, HVX_Vector);
 HVX_VectorPair Q6_W_vdeal_VVR(HVX_Vector, HVX_Vector, int);
 HVX_Vector Q6_Vb_vshuffe_VbVb(HVX_Vector, HVX_Vector);
 HVX_Vector Q6_Vb_vshuffo_VbVb(HVX_Vector, HVX_Vector);
+HVX_Vector Q6_Vh_vasl_VhR(HVX_Vector, int);
+HVX_Vector Q6_Vh_vmpy_VhVh_s1_rnd_sat(HVX_Vector, HVX_Vector);
+HVX_Vector Q6_Vb_vpacke_VhVh(HVX_Vector, HVX_Vector);
 // common.h's lane-wise operators and functions, for helpers that use them.
 #define TL_HOST_LANEWISE(name)                                                 \
   template <typename T, int N>                                                 \
