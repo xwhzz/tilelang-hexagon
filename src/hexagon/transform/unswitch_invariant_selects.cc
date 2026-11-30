@@ -175,6 +175,21 @@ private:
   bool value_;
 };
 
+// Gives every buffer a copy of a loop body declares a Buffer object of its own.
+// ConvertSSA renames the variables the copies bind, but keeps the Buffer of a
+// DeclBuffer whose data and shape it does not rename: a view of a buffer
+// allocated outside the loop would then be declared once in each copy, which is
+// not SSA ("buffer ... has already been defined").
+class BufferRenewer : public StmtExprMutator {
+private:
+  Buffer VisitBufferDef(const Buffer &buffer, bool alloc_data) final {
+    Buffer fresh = StmtExprMutator::VisitBufferDef(buffer, alloc_data);
+    fresh = Buffer(make_object<BufferNode>(*fresh.get()));
+    buffer_remap_.Set(buffer, fresh);
+    return fresh;
+  }
+};
+
 class Unswitcher : public StmtExprMutator {
 private:
   Stmt VisitStmt_(const ForNode *op) final {
@@ -197,7 +212,8 @@ private:
       return loop;
     auto version = [&](bool value) {
       For copy = loop;
-      copy.CopyOnWrite()->body = ArmTaker(cond.value(), value)(loop->body);
+      Stmt body = ArmTaker(cond.value(), value)(loop->body);
+      copy.CopyOnWrite()->body = value ? body : BufferRenewer()(body);
       return Unswitch(copy, budget - 1);
     };
     return IfThenElse(cond.value(), version(true), version(false));

@@ -138,3 +138,23 @@ int main(int argc, char **argv) {
     v = q.astype(np.float32) * s[:, None] * w[None, :]
     expected = (v + v + v) * np.float32(0.5)
     np.testing.assert_allclose(np.frombuffer(output.read_bytes(), np.float32).reshape(R, B), expected, rtol=1e-5, atol=1e-6)
+
+
+def test_view_declared_in_the_loop_is_declared_once_per_version():
+    # The view of `raw` is used only in the row loop, so its declaration lands
+    # in the loop body: each version of the loop declares a Buffer of its own,
+    # or the function is not SSA ("buffer acc has already been defined").
+    @T.prim_func
+    def kernel(q: T.Tensor((R, B), "float16"), out: T.Tensor((R, B), "float16"), part: T.int32):
+        with T.Kernel(1):
+            raw = T.alloc_shared((R * B * 2,), "uint8")
+            acc = T.Tensor((R, B), "float16", data=raw.data, scope="shared.dyn")
+            for i in T.serial(R):
+                for j in T.Parallel(B):
+                    acc[i, j] = T.if_then_else(part == 0, q[i, j], acc[i, j] + q[i, j])
+                    out[i, j] = acc[i, j]
+
+    source = _source(kernel)
+    assert re.search(r"if \(\(?part == 0\)?\)", source)
+    assert source.count("for (int32_t i") == 2
+    assert " ? " not in source
