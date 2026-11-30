@@ -13,6 +13,7 @@
 #include <tvm/tirx/transform.h>
 #include <tvm/tirx/var.h>
 
+#include <algorithm>
 #include <unordered_map>
 
 #include "../op/utils.h"
@@ -110,6 +111,7 @@ public:
   void VisitStmt_(const SBlockNode *op) final {
     for (const auto &buf : op->alloc_buffers) {
       managed_allocations.insert(buf->data.get());
+      allocated_buffers.emplace(buf->data.get(), buf);
     }
     for (const auto &buf : op->match_buffers) {
       managed_allocations.insert(buf->buffer->data.get());
@@ -120,7 +122,48 @@ public:
   /*! \brief Buffers that are allocated outside of the SBlockNode, and should
    * not be moved by BufferAllocationLocator. */
   std::unordered_set<const VarNode *> managed_allocations;
+  /*! \brief The buffer a block allocates for each data var. */
+  std::unordered_map<const VarNode *, Buffer> allocated_buffers;
 };
+
+/*! \brief The bytes a buffer spans from its data pointer, if constant. */
+static Optional<int64_t> ConstantBufferBytes(const Buffer &buffer) {
+  auto as_int = [](const PrimExpr &e) -> Optional<int64_t> {
+    if (const auto *imm = e.as<IntImmNode>()) {
+      return imm->value;
+    }
+    return std::nullopt;
+  };
+  Optional<int64_t> offset = as_int(buffer->elem_offset);
+  if (!offset.has_value()) {
+    return std::nullopt;
+  }
+  int64_t elems = 1;
+  if (buffer->strides.empty()) {
+    for (const PrimExpr &dim : buffer->shape) {
+      Optional<int64_t> extent = as_int(dim);
+      if (!extent.has_value()) {
+        return std::nullopt;
+      }
+      elems *= extent.value();
+    }
+  } else {
+    // One past the last element: sum over axes of (extent - 1) * stride.
+    for (size_t i = 0; i < buffer->shape.size(); ++i) {
+      Optional<int64_t> extent = as_int(buffer->shape[i]);
+      Optional<int64_t> stride = as_int(buffer->strides[i]);
+      if (!extent.has_value() || !stride.has_value()) {
+        return std::nullopt;
+      }
+      if (extent.value() == 0) {
+        return int64_t(0);
+      }
+      elems += (extent.value() - 1) * stride.value();
+    }
+  }
+  return (offset.value() + elems) * buffer->dtype.bytes() *
+         buffer->dtype.lanes();
+}
 
 /*! \brief Collect the allocate buffer order. */
 class BufferAllocateOrderCollector : public StmtExprVisitor {
@@ -271,6 +314,7 @@ public:
       PushBinding(buffer->data, buffer);
     }
     // create buffers to be allocated at each stmts
+    std::unordered_set<const VarNode *> planned_vars;
     for (const auto &buffer : buffer_alloc_recorder) {
       // Shared barriers must stay in their original block so the accompanying
       // barrier_init annotation remains attached to the block that owns the
@@ -299,8 +343,21 @@ public:
         }
         // Only allocate managed allocations (a.k.a ignore the ones that are not
         // allocated outside of the block)
-        if (managed_allocations_.count(buffer->data.get())) {
-          alloc_buffers_[stmt].push_back(buffer);
+        //
+        // Several Buffers can share one data var: a block allocates one and
+        // others alias it (T.Tensor(..., data=buf.data)). The var is
+        // allocated once, as the Buffer its block allocates. A second
+        // allocation of the same var would shadow the first one with the
+        // alias's extent, and the passes that lay out memory would size the
+        // var by it.
+        if (managed_allocations_.count(buffer->data.get()) &&
+            planned_vars.insert(buffer->data.get()).second) {
+          auto owner = collector.allocated_buffers.find(buffer->data.get());
+          Buffer alloc = owner != collector.allocated_buffers.end()
+                             ? owner->second
+                             : buffer;
+          alloc_buffers_[stmt].push_back(
+              CoverAliases(alloc, buffer_alloc_recorder));
         }
         // Do not push binding here. Bindings should reflect scope accurately,
         // and will be pushed/popped when visiting the owning stmt.
@@ -309,6 +366,37 @@ public:
   }
 
 private:
+  /*! \brief The allocation for `alloc`'s data var, at least as many bytes as
+   * every Buffer that aliases the var. A larger alias widens the allocation
+   * to a flat buffer of `alloc`'s dtype; `alloc` keeps its uses through the
+   * same data var.
+   */
+  static Buffer CoverAliases(const Buffer &alloc,
+                             const Array<Buffer> &buffers) {
+    Optional<int64_t> alloc_bytes = ConstantBufferBytes(alloc);
+    if (!alloc_bytes.has_value()) {
+      return alloc;
+    }
+    int64_t bytes = alloc_bytes.value();
+    for (const Buffer &buffer : buffers) {
+      if (buffer->data.same_as(alloc->data)) {
+        Optional<int64_t> alias_bytes = ConstantBufferBytes(buffer);
+        if (alias_bytes.has_value()) {
+          bytes = std::max(bytes, alias_bytes.value());
+        }
+      }
+    }
+    if (bytes == alloc_bytes.value()) {
+      return alloc;
+    }
+    int64_t elem_bytes = alloc->dtype.bytes() * alloc->dtype.lanes();
+    int64_t elems = (bytes + elem_bytes - 1) / elem_bytes;
+    return Buffer(alloc->data, alloc->dtype, {IntImm(DataType::Int(32), elems)},
+                  {}, IntImm(DataType::Int(32), 0), alloc->name,
+                  alloc->data_alignment, alloc->offset_factor,
+                  alloc->buffer_type, {}, alloc->span);
+  }
+
   static const StmtNode *RemapAnalysisStmt(
       const StmtNode *stmt,
       const std::unordered_map<const StmtNode *, const StmtNode *> &remap) {
