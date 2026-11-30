@@ -546,6 +546,203 @@ TL_DEVICE tl_hvx_reg<A> tl_crouton_columns(const half *crouton, int row_tiles,
   return v;
 }
 
+#if defined(__HVX__) && __HVX_ARCH__ == 79 && __HVX_LENGTH__ == 128
+// The fp32 row sums of a Crouton row tile on v79, as tl_crouton_row_tree's
+// sums, value for value: each row pair's even and odd rows chain the column
+// tiles in order, and the same transpose tree merges the row pairs. Its
+// spelled-out combines (tl_reduce_combine and _pair) are one asm block each,
+// so no two of them share a packet and none is software pipelined: about six
+// packets a register. Here a block of asm runs three stages of a pipeline over
+// the row tile's column steps, four row pairs a step: it adds the previous
+// step's widened registers into the chains, widens this step's and loads the
+// next step's. Only IEEE values (fp16 loads, fp32 sums) cross between blocks.
+//
+// A chain starts at its first widened register rather than at 0 + it. The two
+// differ only for -0 (0 + -0 is +0), so a row of -0 alone would end in -0:
+// the row's final 0 + v makes it +0 again and leaves every other value as it
+// is. (Exhaustive over the widened halves and sampled over every fp32
+// exponent in the simulator: 0 + x and -0 + x are x for every non-zero x.)
+
+// acc += w (the previous step), w = widen(x), x = the next step's registers.
+// A v79 packet holds a vmpy and two conversions, two adds or two conversions;
+// a load joins the last two. An HVX result read by the next packet stalls it
+// for a packet's time (2 cycles on one thread): every result here is read two
+// packets on or later, also across consecutive steps.
+#define TL_CROUTON_SUM_STEP_ASM                                                \
+  "{ %[e0].qf32 = vadd(%[e0].sf, %[we0].sf);"                                  \
+  "  %[o0].qf32 = vadd(%[o0].sf, %[wo0].sf) }\n\t"                             \
+  "{ %[e1].qf32 = vadd(%[e1].sf, %[we1].sf);"                                  \
+  "  %[o1].qf32 = vadd(%[o1].sf, %[wo1].sf) }\n\t"                             \
+  "{ v31:30.qf32 = vmpy(%[x0].hf, %[one].hf);"                                 \
+  "  %[e0].sf = %[e0].qf32; %[o0].sf = %[o0].qf32 }\n\t"                       \
+  "{ v29:28.qf32 = vmpy(%[x1].hf, %[one].hf);"                                 \
+  "  %[e1].sf = %[e1].qf32; %[o1].sf = %[o1].qf32 }\n\t"                       \
+  "{ %[e2].qf32 = vadd(%[e2].sf, %[we2].sf);"                                  \
+  "  %[o2].qf32 = vadd(%[o2].sf, %[wo2].sf); %[x0] = vmem(%[p]+#0) }\n\t"      \
+  "{ %[e3].qf32 = vadd(%[e3].sf, %[we3].sf);"                                  \
+  "  %[o3].qf32 = vadd(%[o3].sf, %[wo3].sf); %[x1] = vmem(%[p]+#1) }\n\t"      \
+  "{ v27:26.qf32 = vmpy(%[x2].hf, %[one].hf);"                                 \
+  "  %[e2].sf = %[e2].qf32; %[o2].sf = %[o2].qf32 }\n\t"                       \
+  "{ v25:24.qf32 = vmpy(%[x3].hf, %[one].hf);"                                 \
+  "  %[e3].sf = %[e3].qf32; %[o3].sf = %[o3].qf32 }\n\t"                       \
+  "{ %[we0].sf = v30.qf32; %[wo0].sf = v31.qf32; %[x2] = vmem(%[p]+#2) }\n\t"  \
+  "{ %[we1].sf = v28.qf32; %[wo1].sf = v29.qf32; %[x3] = vmem(%[p]+#3) }\n\t"  \
+  "{ %[we2].sf = v26.qf32; %[wo2].sf = v27.qf32 }\n\t"                         \
+  "{ %[we3].sf = v24.qf32; %[wo3].sf = v25.qf32 }"
+
+// w = widen(x), x = the next step's registers; the chains are untouched.
+#define TL_CROUTON_WIDEN_STEP_ASM                                              \
+  "{ v31:30.qf32 = vmpy(%[x0].hf, %[one].hf); %[x0] = vmem(%[p]+#0) }\n\t"     \
+  "{ v29:28.qf32 = vmpy(%[x1].hf, %[one].hf); %[x1] = vmem(%[p]+#1) }\n\t"     \
+  "{ v27:26.qf32 = vmpy(%[x2].hf, %[one].hf);"                                 \
+  "  %[we0].sf = v30.qf32; %[wo0].sf = v31.qf32 }\n\t"                         \
+  "{ v25:24.qf32 = vmpy(%[x3].hf, %[one].hf);"                                 \
+  "  %[we1].sf = v28.qf32; %[wo1].sf = v29.qf32 }\n\t"                         \
+  "{ %[we2].sf = v26.qf32; %[wo2].sf = v27.qf32; %[x2] = vmem(%[p]+#2) }\n\t"  \
+  "{ %[we3].sf = v24.qf32; %[wo3].sf = v25.qf32; %[x3] = vmem(%[p]+#3) }"
+
+// Four row pairs' even and odd chains (e, o), their widened step (we, wo) and
+// the loaded step after it (x).
+struct tl_crouton_sum4 {
+  HVX_Vector x[4], we[4], wo[4], e[4], o[4];
+};
+
+template <bool Add>
+TL_DEVICE void tl_crouton_sum_step(tl_crouton_sum4 &s, const half *next) {
+  const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
+  if constexpr (Add)
+    asm(TL_CROUTON_SUM_STEP_ASM
+        : [x0] "+v"(s.x[0]), [x1] "+v"(s.x[1]), [x2] "+v"(s.x[2]),
+          [x3] "+v"(s.x[3]), [we0] "+v"(s.we[0]), [we1] "+v"(s.we[1]),
+          [we2] "+v"(s.we[2]), [we3] "+v"(s.we[3]), [wo0] "+v"(s.wo[0]),
+          [wo1] "+v"(s.wo[1]), [wo2] "+v"(s.wo[2]), [wo3] "+v"(s.wo[3]),
+          [e0] "+v"(s.e[0]), [e1] "+v"(s.e[1]), [e2] "+v"(s.e[2]),
+          [e3] "+v"(s.e[3]), [o0] "+v"(s.o[0]), [o1] "+v"(s.o[1]),
+          [o2] "+v"(s.o[2]), [o3] "+v"(s.o[3])
+        : [one] "v"(one), [p] "r"(next)
+        : "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory");
+  else
+    asm(TL_CROUTON_WIDEN_STEP_ASM
+        : [x0] "+v"(s.x[0]), [x1] "+v"(s.x[1]), [x2] "+v"(s.x[2]),
+          [x3] "+v"(s.x[3]), [we0] "+v"(s.we[0]), [we1] "+v"(s.we[1]),
+          [we2] "+v"(s.we[2]), [we3] "+v"(s.we[3]), [wo0] "+v"(s.wo[0]),
+          [wo1] "+v"(s.wo[1]), [wo2] "+v"(s.wo[2]), [wo3] "+v"(s.wo[3])
+        : [one] "v"(one), [p] "r"(next)
+        : "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory");
+}
+
+// tl_reduce_merge(lo[i], hi[i]) of four independent pairs, in one block.
+TL_DEVICE void tl_crouton_merge4(HVX_Vector *out, const HVX_Vector *lo,
+                                 const HVX_Vector *hi) {
+  HVX_Vector r0, r1, r2, r3;
+  // A vdeal of two registers takes a packet alone.
+  asm("{ v31:30 = vdeal(%[h0], %[l0], %[m]) }\n\t"
+      "{ v29:28 = vdeal(%[h1], %[l1], %[m]) }\n\t"
+      "{ v27:26 = vdeal(%[h2], %[l2], %[m]) }\n\t"
+      "{ v25:24 = vdeal(%[h3], %[l3], %[m]) }\n\t"
+      "{ %[r0].qf32 = vadd(v30.sf, v31.sf); %[r1].qf32 = vadd(v28.sf, v29.sf) "
+      "}\n\t"
+      "{ %[r2].qf32 = vadd(v26.sf, v27.sf); %[r3].qf32 = vadd(v24.sf, v25.sf) "
+      "}\n\t"
+      "{ %[r0].sf = %[r0].qf32; %[r1].sf = %[r1].qf32 }\n\t"
+      "{ %[r2].sf = %[r2].qf32; %[r3].sf = %[r3].qf32 }"
+      : [r0] "=&v"(r0), [r1] "=&v"(r1), [r2] "=&v"(r2), [r3] "=&v"(r3)
+      : [l0] "v"(lo[0]), [h0] "v"(hi[0]), [l1] "v"(lo[1]), [h1] "v"(hi[1]),
+        [l2] "v"(lo[2]), [h2] "v"(hi[2]), [l3] "v"(lo[3]), [h3] "v"(hi[3]),
+        [m] "r"(-4)
+      : "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+  out[0] = r0;
+  out[1] = r1;
+  out[2] = r2;
+  out[3] = r3;
+}
+
+// tl_reduce_merge(l0, h0) and tl_reduce_merge(l1, h1), in one block.
+TL_DEVICE void tl_crouton_merge2(HVX_Vector *out, HVX_Vector l0, HVX_Vector h0,
+                                 HVX_Vector l1, HVX_Vector h1) {
+  HVX_Vector r0, r1;
+  asm("{ v31:30 = vdeal(%[h0], %[l0], %[m]) }\n\t"
+      "{ v29:28 = vdeal(%[h1], %[l1], %[m]) }\n\t"
+      "{ %[r0].qf32 = vadd(v30.sf, v31.sf); %[r1].qf32 = vadd(v28.sf, v29.sf) "
+      "}\n\t"
+      "{ %[r0].sf = %[r0].qf32; %[r1].sf = %[r1].qf32 }"
+      : [r0] "=&v"(r0), [r1] "=&v"(r1)
+      : [l0] "v"(l0), [h0] "v"(h0), [l1] "v"(l1), [h1] "v"(h1), [m] "r"(-4)
+      : "v28", "v29", "v30", "v31");
+  out[0] = r0;
+  out[1] = r1;
+}
+
+// Rows [8 g, 8 g + 8) of the chains' four row pairs, in the transpose tree's
+// form: tl_crouton_row_tree<..., 4>.
+TL_DEVICE HVX_Vector tl_crouton_sum4_tree(const tl_crouton_sum4 &s) {
+  HVX_Vector pairs[4], two[2];
+  tl_crouton_merge4(pairs, s.e, s.o);
+  tl_crouton_merge2(two, pairs[0], pairs[1], pairs[2], pairs[3]);
+  return tl_hvx_bitcast<HVX_Vector>(tl_reduce_merge<TL_REDUCE_SUM, float>(
+      tl_hvx_bitcast<tl_hvx_reg<float>>(two[0]),
+      tl_hvx_bitcast<tl_hvx_reg<float>>(two[1])));
+}
+
+// tl_crouton_row_tree<TL_REDUCE_SUM, float, ColumnTiles, 16> of row tile r,
+// for col_tiles >= 2.
+template <bool ColumnTiles>
+TL_DEVICE HVX_Vector tl_crouton_row_sum(const half *crouton, int row_tiles,
+                                        int col_tiles, int r) {
+  // Step (g, c): row pairs [4 g, 4 g + 4) of column tile c. Past the last
+  // step, the loads read step (0, 0) again and go unused.
+  auto at = [&](int g, int c) TL_HEXAGON_VECTOR_INLINE {
+    if (g == 4)
+      g = c = 0;
+    int tile = ColumnTiles ? c * row_tiles + r : r * col_tiles + c;
+    return crouton + tile * 1024 + g * 256;
+  };
+  // The step after (g, c).
+  auto next = [&](int g, int c) TL_HEXAGON_VECTOR_INLINE {
+    return c + 1 < col_tiles ? at(g, c + 1) : at(g + 1, 0);
+  };
+  tl_crouton_sum4 s;
+  const HVX_Vector *first = reinterpret_cast<const HVX_Vector *>(at(0, 0));
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 4; ++i)
+    s.x[i] = first[i];
+  HVX_Vector quarter[4];
+#pragma clang loop unroll(full)
+  for (int g = 0; g < 4; ++g) {
+    // Widen column 0, load column 1; and complete the previous row pairs'
+    // chains with their last column.
+    if (g == 0) {
+      tl_crouton_sum_step<false>(s, next(g, 0));
+    } else {
+      tl_crouton_sum_step<true>(s, next(g, 0));
+      quarter[g - 1] = tl_crouton_sum4_tree(s);
+    }
+    // The chains start at column 0's registers.
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      s.e[i] = s.we[i];
+      s.o[i] = s.wo[i];
+    }
+    tl_crouton_sum_step<false>(s, next(g, 1));
+    for (int c = 2; c < col_tiles; ++c)
+      tl_crouton_sum_step<true>(s, next(g, c));
+  }
+  // Add the last column (loads of step (0, 0) again, unused).
+  tl_crouton_sum_step<true>(s, at(0, 0));
+  quarter[3] = tl_crouton_sum4_tree(s);
+  HVX_Vector half_[2];
+  tl_crouton_merge2(half_, quarter[0], quarter[1], quarter[2], quarter[3]);
+  HVX_Vector v =
+      tl_hvx_bitcast<HVX_Vector>(tl_reduce_merge<TL_REDUCE_SUM, float>(
+          tl_hvx_bitcast<tl_hvx_reg<float>>(half_[0]),
+          tl_hvx_bitcast<tl_hvx_reg<float>>(half_[1])));
+  // A row of -0 alone: +0, as 0 + its first register makes it.
+  return tl_hvx_bitcast<HVX_Vector>(tl_reduce_combine<TL_REDUCE_SUM>(
+      tl_hvx_bitcast<tl_hvx_reg<float>>(Q6_V_vzero()),
+      tl_hvx_bitcast<tl_hvx_reg<float>>(v)));
+}
+#endif
+
 // Reduces a Crouton matrix with row_tiles x col_tiles tiles along its rows
 // (Rows: one result per row, the columns combined) or its columns, into
 // dst[i * dst_stride], accumulating in A. Combines with dst unless `clear`.
@@ -553,6 +750,19 @@ template <int K, typename A, bool Rows, bool ColumnTiles, typename D>
 TL_DEVICE void tl_crouton_reduce(D *dst, const half *crouton, int row_tiles,
                                  int col_tiles, int dst_stride, bool clear) {
   if constexpr (Rows) {
+#if defined(__HVX__) && __HVX_ARCH__ == 79 && __HVX_LENGTH__ == 128
+    if constexpr (K == TL_REDUCE_SUM && std::is_same_v<A, float>) {
+      if (col_tiles >= 2) {
+        for (int r = 0; r < row_tiles; ++r)
+          tl_reduce_store<K, A>(
+              dst + r * 32 * dst_stride, dst_stride,
+              tl_hvx_bitcast<tl_hvx_reg<A>>(tl_crouton_row_sum<ColumnTiles>(
+                  crouton, row_tiles, col_tiles, r)),
+              32, clear);
+        return;
+      }
+    }
+#endif
     for (int r = 0; r < row_tiles; ++r) {
       tl_hvx_reg<A> v = tl_crouton_row_tree<K, A, ColumnTiles, 16>(
           crouton, row_tiles, col_tiles, r, 0);
