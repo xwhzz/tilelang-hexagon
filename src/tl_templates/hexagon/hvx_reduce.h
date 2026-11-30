@@ -238,15 +238,10 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
   if constexpr (tl_reduce_is_abs<K>) {
     pad = static_cast<S>(0);
   } else if constexpr (sizeof(S) > sizeof(A) && K == TL_REDUCE_MIN) {
-    if constexpr (tl_reduce_is_float<A>)
-      pad = static_cast<S>(INFINITY);
-    else
-      pad = static_cast<S>(std::numeric_limits<A>::max());
+    // Tail lanes must remain neutral after conversion from S to A.
+    pad = static_cast<S>(std::numeric_limits<A>::max());
   } else if constexpr (sizeof(S) > sizeof(A) && K == TL_REDUCE_MAX) {
-    if constexpr (tl_reduce_is_float<A>)
-      pad = static_cast<S>(-INFINITY);
-    else
-      pad = static_cast<S>(std::numeric_limits<A>::lowest());
+    pad = static_cast<S>(std::numeric_limits<A>::lowest());
   } else {
     pad = tl_reduce_identity<K, S>();
   }

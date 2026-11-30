@@ -491,6 +491,8 @@ def test_narrow_integer_row_extrema_ignore_widened_source_tail(op, cols, sign):
     import torch
 
     values = sign * (7 + torch.arange(4)[:, None] + torch.arange(cols)[None, :] % 19)
+    # Put each row's unique extremum in its final valid lane.
+    values[:, -1] = sign * (1 + torch.arange(4))
     values = values.to(torch.int16)
     initial = torch.zeros((4,), dtype=torch.int8)
     kernel = tilelang.compile(_make(op, (4, cols), 1, "int16", "int8"), out_idx=[2], target="hexagon")
