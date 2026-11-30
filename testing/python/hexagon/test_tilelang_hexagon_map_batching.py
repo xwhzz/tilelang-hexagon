@@ -126,3 +126,22 @@ def test_scalar_in_a_maybe_empty_loop_stays_there(dynamic):
     tirx.stmt_functor.post_order_visit(result.body, lambda x: binds.append(x) if isinstance(x, tirx.Bind) else None)
     # A loop of n iterations may run none: rec[0] is not read before it.
     assert len(binds) == (0 if dynamic else 1), result
+
+
+def test_each_broadcast_scalar_gets_its_own_variable():
+    from tvm import tirx
+
+    from tilelang.hexagon.transform import HoistBroadcastScalars
+
+    rec = tirx.decl_buffer((4,), "float32", "rec", scope="shared.dyn")
+    out = tirx.decl_buffer((4096,), "float32", "out", scope="shared.dyn")
+    k = tirx.Var("k", "int32")
+    # Neither scalar is a widening cast; the second does not match the first.
+    scaled = tirx.Broadcast(rec[0] * tirx.const(2, "float32"), 32) * tirx.Broadcast(rec[1], 32)
+    store = tirx.BufferStore(out, scaled, [tirx.Ramp(k * 32, 1, 32)])
+    body = tirx.SeqStmt([tirx.AllocBuffer(rec), tirx.AllocBuffer(out), tirx.For(k, 0, 8, tirx.ForKind.SERIAL, store)])
+    func = tirx.PrimFunc([], body).with_attr("target", tvm.target.Target({"kind": "hexagon", "mcpu": "hexagonv79"}))
+    result = HoistBroadcastScalars()(tvm.IRModule({"main": func}))["main"]
+    binds = []
+    tirx.stmt_functor.post_order_visit(result.body, lambda x: binds.append(x) if isinstance(x, tirx.Bind) else None)
+    assert len(binds) == 2, result

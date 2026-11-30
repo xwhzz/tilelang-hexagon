@@ -160,11 +160,13 @@ class _Replace(tirx.PyStmtExprMutator):
         self.pairs = list(zip(values, variables))
 
     def visit_broadcast_(self, op):
+        scalar = op.value
+        part = _hoisted_part(scalar)
         for value, var in self.pairs:
-            if tirx.analysis.expr_deep_equal(op.value, value):
+            if tirx.analysis.expr_deep_equal(scalar, value):
                 return tirx.Broadcast(var, op.lanes)
-            if _hoisted_part(op.value) is not op.value and tirx.analysis.expr_deep_equal(op.value.value, value):
-                return tirx.Broadcast(tirx.Cast(op.value.dtype, var), op.lanes)
+            if not part.same_as(scalar) and tirx.analysis.expr_deep_equal(part, value):
+                return tirx.Broadcast(tirx.Cast(scalar.dtype, var), op.lanes)
         return op
 
 
