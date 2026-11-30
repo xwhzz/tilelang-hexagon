@@ -193,12 +193,29 @@ TL_DEVICE vec_type<T, N> tl_hvx_load_replicate(const T *p) {
   return out;
 }
 
+// 128 halfword lanes, each element repeated an even number of times: the
+// even and the odd lanes hold the same 64 values, `dealt`, the register before
+// the last shuffle. The dealt-order operations (tl_hvx_dealt_h128) use it for
+// both halves; everything else sees the logical vec_type.
+struct tl_hvx_repeat_h128 : vec_type<int16_t, 128> {
+  HVX_Vector dealt;
+};
+
+template <int K, int N, typename T> struct tl_hvx_repeat_type {
+  using type = vec_type<T, N>;
+};
+template <int K> struct tl_hvx_repeat_type<K, 128, int16_t> {
+  using type = std::conditional_t<K % 2 == 0, tl_hvx_repeat_h128,
+                                  vec_type<int16_t, 128>>;
+};
+
 // An N-lane vector of the N / K elements at p, each
 // repeated K times: lane l is p[l / K]. Shuffling a register with itself
 // repeats each of its chunks twice, so log2(K) shuffles repeat each element
 // K times.
 template <int K, int N, bool Aligned, typename T>
-TL_DEVICE vec_type<T, N> tl_hvx_load_repeat(const T *p) {
+TL_DEVICE typename tl_hvx_repeat_type<K, N, T>::type
+tl_hvx_load_repeat(const T *p) {
   constexpr int B = static_cast<int>(sizeof(T));
   static_assert(K >= 2 && (K & (K - 1)) == 0 && N % K == 0 &&
                     (N * B <= 256 || (N * B == 512 && K == 4)),
@@ -214,13 +231,17 @@ TL_DEVICE vec_type<T, N> tl_hvx_load_repeat(const T *p) {
     return out;
   } else {
     HVX_VectorPair w;
+    HVX_Vector last = v;
 #pragma clang loop unroll(full)
     for (int chunk = B; chunk < K * B; chunk *= 2) {
+      last = v;
       w = Q6_W_vshuff_VVR(v, v, -chunk);
       v = Q6_V_lo_W(w);
     }
-    vec_type<T, N> out;
+    typename tl_hvx_repeat_type<K, N, T>::type out;
     __builtin_memcpy(&out, &w, N * B);
+    if constexpr (std::is_same_v<decltype(out), tl_hvx_repeat_h128>)
+      out.dealt = last;
     return out;
   }
 }
@@ -273,6 +294,10 @@ struct tl_hvx_dealt_h128 {
     HVX_VectorPair dealt = Q6_W_vdeal_VVR(Q6_V_hi_W(pair), Q6_V_lo_W(pair), -2);
     return {Q6_V_lo_W(dealt), Q6_V_hi_W(dealt)};
   }
+  static __attribute__((always_inline)) tl_hvx_dealt_h128
+  from(const tl_hvx_repeat_h128 &x) {
+    return {x.dealt, x.dealt};
+  }
   __attribute__((always_inline)) vec logical() const {
     HVX_VectorPair pair = Q6_W_vshuff_VVR(odd, even, -2);
     vec out;
@@ -285,6 +310,12 @@ struct tl_hvx_dealt_h128 {
     return vec_type<U, 128>(logical());
   }
 };
+
+// A logical-order operand: vec_type<int16_t, 128>, or a type derived from it
+// that knows its dealt registers (tl_hvx_repeat_h128).
+template <typename V>
+using tl_if_h128 =
+    std::enable_if_t<std::is_base_of_v<vec_type<int16_t, 128>, V>, int>;
 
 // Each half is a whole register of 64 lanes: the vec_type operators apply.
 #define TL_DEALT_BINOP(op)                                                     \
@@ -302,11 +333,13 @@ struct tl_hvx_dealt_h128 {
     __builtin_memcpy(&out.odd, &o, 128);                                       \
     return out;                                                                \
   }                                                                            \
+  template <typename V, tl_if_h128<V> = 0>                                     \
   TL_DEVICE tl_hvx_dealt_h128 operator op(const tl_hvx_dealt_h128 &a,          \
-                                          const vec_type<int16_t, 128> &b) {   \
+                                          const V &b) {                        \
     return a op tl_hvx_dealt_h128::from(b);                                    \
   }                                                                            \
-  TL_DEVICE tl_hvx_dealt_h128 operator op(const vec_type<int16_t, 128> &a,     \
+  template <typename V, tl_if_h128<V> = 0>                                     \
+  TL_DEVICE tl_hvx_dealt_h128 operator op(const V &a,                          \
                                           const tl_hvx_dealt_h128 &b) {        \
     return tl_hvx_dealt_h128::from(a) op b;                                    \
   }
