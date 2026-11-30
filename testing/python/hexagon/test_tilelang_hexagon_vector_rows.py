@@ -2,6 +2,8 @@
 
 import os
 import re
+import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,6 +15,7 @@ from tvm import tirx
 
 DEVICE = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
 ROW_POINTER = re.compile(r"float\* (\w+) = \(\(float\*\)(\w+)\) \+ ([^;]+);")
+BASE_POINTER = re.compile(r"\w+\* (\w+_base\w*) = \(\(\w+\*\)(\w+)\) \+ ([^;]+);")
 
 
 def _target(arch):
@@ -74,13 +77,17 @@ def test_dynamic_slot_rows_are_bound_inside_each_outer_iteration(arch, workers):
         )
     (outer,) = list(re.finditer(r"for \(int32_t (batch\w*) = 0;", source))
     body, _ = _body(source, outer.start())
-    pointers = list(ROW_POINTER.finditer(body))
-    assert len(pointers) == 3, source
+    found = list(ROW_POINTER.finditer(body))
+    # A nest (v79 splits the rows for the lane broadcast) first binds the
+    # slot's base before the nest, then forms its rows from that base.
+    bases = {p.group(1): p.group(3) for p in found if p.group(1).endswith("_base")}
+    pointers = [p for p in found if not p.group(1).endswith("_base")]
+    assert len(pointers) == 3 and len(bases) in (0, 3), source
     inner = body.index("for (", pointers[-1].end())
     inner_body, _ = _body(body, inner)
     for pointer in pointers:
-        name, _, offset = pointer.groups()
-        assert outer.group(1) in offset
+        name, origin, offset = pointer.groups()
+        assert outer.group(1) in bases.get(origin, offset)
         assert re.search(rf"\b{re.escape(name)}\b", inner_body), source
     assert not re.search(rf"\b{outer.group(1)}\b", inner_body), source
     assert "tl_exclusive(" not in body, "Derived row pointers must not acquire a new allocation identity"
@@ -176,6 +183,182 @@ def test_row_bindings_do_not_leak_between_loops_or_functions(arch):
         assert all(not re.search(rf"\b{p.group(1)}\b", function[previous_end:]) for p in pointers)
         assert "slot * 256" in function[previous_end:]
     assert "tl_exclusive(" not in source and "__restrict" not in source
+
+
+R, B, CHUNKS = 16, 64, 3
+SIMULATOR = pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator")
+
+
+def _chunked():
+    # Rows chunk*R + i of a sliding 3-row window, one int16 operand scaled per
+    # row and a two-slot output ring, like the LFM conv epilogue: the row
+    # scale's lane broadcast and the two-register rows make the row loop a
+    # nest of vector-chunk loops.
+    @T.prim_func
+    def kernel(
+        X: T.Tensor((CHUNKS * R + 2, B), "float32"),
+        Q: T.Tensor((CHUNKS * R, B), "int16"),
+        S: T.Tensor((CHUNKS * R,), "float32"),
+        Y: T.Tensor((2 * R, B), "float32"),
+        Z: T.Tensor((CHUNKS * R, B), "float32"),
+    ):
+        with T.Kernel(1):
+            x = T.alloc_shared((CHUNKS * R + 2, B), "float32")
+            q = T.alloc_shared((CHUNKS * R, B), "int16")
+            y = T.alloc_shared((2 * R, B), "float32")
+            z = T.alloc_shared((CHUNKS * R, B), "float32")
+            T.copy(X, x)
+            T.copy(Q, q)
+            s = T.alloc_shared((CHUNKS * R,), "float32")
+            T.copy(S, s)
+            for chunk in T.serial(CHUNKS):
+                for i in T.serial(R, annotations={"hexagon.unroll_count": 2}):
+                    for j in T.Parallel(B):
+                        v = x[chunk * R + i, j] + x[chunk * R + i + 1, j] * T.float32(2) + x[chunk * R + i + 2, j]
+                        y[chunk % 2 * R + i, j] = v + T.Cast("float32", q[chunk * R + i, j]) * s[chunk * R + i]
+                        z[chunk * R + i, j] = y[chunk % 2 * R + i, j] * x[chunk * R + i, j]
+            T.copy(y, Y)
+            T.copy(z, Z)
+
+    return kernel
+
+
+def _chunked_source(arch):
+    target = _target(arch)
+    with target, tvm.transform.PassContext(opt_level=3):
+        return str(tilelang.lower(_chunked(), target=target, enable_host_codegen=False, enable_device_compile=False).kernel_source)
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_nest_bases_hold_the_invariant_part_of_its_addresses(arch):
+    source = _chunked_source(arch)
+    (outer,) = list(re.finditer(r"for \(int32_t (chunk\w*) = 0;", source))
+    body, _ = _body(source, outer.start())
+    rows = body.index("#pragma clang loop unroll_count(2)")
+    nest, _ = _body(body, body.index("for (", rows))
+    bases = {m.group(1): m.group(3) for m in BASE_POINTER.finditer(body[:rows])}
+    # Only the three-row window gets a base, holding the chunk's part; the
+    # single rows of the ring and the output keep their addressing.
+    assert {re.sub(r"_base.*", "", name) for name in bases} == {"x"}, body
+    assert all(outer.group(1) in offset for offset in bases.values()), body
+    # The nest forms every window row from the base and its own indices.
+    assert "((float*)x)" not in nest and not re.search(rf"\b{outer.group(1)}\b", nest), nest
+    assert all(re.search(rf"\b{name}\b", nest) for name in bases), nest
+    assert "tl_exclusive(" not in body
+
+
+def _nest(mode):
+    data = tirx.decl_buffer((4096,), "float32", name="data")
+    slot = tirx.Var("slot", "int32")
+    indices = tirx.decl_buffer((1,), "int32", name="indices")
+    row, column = tirx.Var("row", "int32"), tirx.Var("column", "int32")
+    origin = slot * 1024
+    if mode == "load_offset":
+        origin = indices[0] * 1024
+    index = origin + row * 64 + column * 32
+    if mode == "nonlinear":
+        index = origin + tirx.truncmod(row, 2) * 64 + column * 32
+    ramp = tirx.Ramp(index, 1, 32)
+    # Two rows of a window: the row and the next one.
+    other = ramp if mode == "single_row" else tirx.Ramp(index + 64, 1, 32)
+    body = tirx.BufferStore(data, tirx.BufferLoad(data, [other]) + tirx.Broadcast(tirx.FloatImm("float32", 1), 32), [ramp])
+    if mode == "conditional_stmt":
+        body = tirx.IfThenElse(row >= 1, body, None)
+    inner = tirx.For(column, 0, 2, tirx.ForKind.SERIAL, body)
+    if mode == "sibling_offsets":
+        second = tirx.Var("second", "int32")
+        other = tirx.Ramp(slot * 512 + row * 64 + second * 32 + 128, 1, 32)
+        inner = tirx.SeqStmt(
+            [
+                inner,
+                tirx.For(
+                    second, 0, 2, tirx.ForKind.SERIAL, tirx.BufferStore(data, tirx.Broadcast(tirx.FloatImm("float32", 0), 32), [other])
+                ),
+            ]
+        )
+    loop = tirx.For(row, 0, 3, tirx.ForKind.SERIAL, inner)
+    return tirx.PrimFunc([data.data, slot, indices.data], loop).with_attr("global_symbol", "nest")
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_window_nest_binds_one_base(arch):
+    source = _emit({"main": _nest("plain")}, arch)
+    (base,) = list(BASE_POINTER.finditer(source))
+    assert base.group(2) == "data" and base.group(3) == "(slot * 1024)", source
+    loop = source.index("for (int32_t row", base.end())
+    nest, _ = _body(source, loop)
+    assert "slot" not in nest and base.group(1) in nest, source
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+@pytest.mark.parametrize("mode", ["single_row", "conditional_stmt", "load_offset", "nonlinear", "sibling_offsets"])
+def test_unsafe_or_unsupported_nests_keep_the_original_addressing(arch, mode):
+    source = _emit({"main": _nest(mode)}, arch)
+    assert not BASE_POINTER.search(source), source
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_chunked_nest_matches_numpy_on_simulator(arch, tmp_path):
+    from test_tilelang_hexagon_convert_sim import _tool
+
+    source = _chunked_source(arch).replace("#include <tl_templates/hexagon/vtcm.h>", "")
+    assert BASE_POINTER.search(source), source
+    prelude = """
+#include <stdio.h>
+#include <hexagon_standalone.h>
+alignas(2048) static uint8_t arena[65536];
+static uint8_t *tl_vtcm_arena() { return arena; }
+static unsigned tl_vtcm_shared_high_water;
+"""
+    main = f"""
+alignas(128) static float X[{(CHUNKS * R + 2) * B}], S[{CHUNKS * R}], Y[{2 * R * B}], Z[{CHUNKS * R * B}];
+alignas(128) static int16_t Q[{CHUNKS * R * B}];
+int main(int argc, char **argv) {{
+  SIM_ACQUIRE_HVX; SIM_SET_HVX_DOUBLE_MODE;
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out) return 2;
+  if (fread(X, sizeof(X), 1, in) != 1 || fread(Q, sizeof(Q), 1, in) != 1 || fread(S, sizeof(S), 1, in) != 1) return 3;
+  if (kernel_kernel(X, Q, S, Y, Z)) return 4;
+  if (fwrite(Y, sizeof(Y), 1, out) != 1 || fwrite(Z, sizeof(Z), 1, out) != 1) return 5;
+  fclose(in); return fclose(out);
+}}
+"""
+    program, executable, inputs, output = (tmp_path / n for n in ("nest.cc", "nest", "input.bin", "output.bin"))
+    program.write_text(prelude + source + main)
+    rng = np.random.default_rng(14)
+    # Small integers: every sum and product is exact in fp32 and in qf32.
+    x = rng.integers(-64, 64, (CHUNKS * R + 2, B)).astype(np.float32)
+    q = rng.integers(-1000, 1000, (CHUNKS * R, B), dtype=np.int16)
+    # Powers of two: the row scale stays exact.
+    s = np.ldexp(np.ones(CHUNKS * R, np.float32), rng.integers(-3, 3, CHUNKS * R))
+    inputs.write_bytes(x.tobytes() + q.tobytes() + s.tobytes())
+    root = Path(__file__).resolve().parents[3]
+    flags = ["-mllvm", "--disable-handle-qfp", "-mllvm", "-hexagon-insert=false"]
+    compiled = subprocess.run(
+        [_tool("hexagon-clang++"), f"-m{arch}", "-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", *flags]
+        + ["-I", str(root / "src"), str(program), "-o", str(executable)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    simulated = subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", str(executable), "--", str(inputs), str(output)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert simulated.returncode == 0, simulated.stdout + simulated.stderr
+    window = x[:-2] + x[1:-1] * 2 + x[2:]
+    y = window + q.astype(np.float32) * s[:, None]
+    z = y * x[:-2]
+    result = np.frombuffer(output.read_bytes(), np.float32)
+    # Ring slot c % 2 holds the last chunk c written to it.
+    ring = np.concatenate([y[c * R : (c + 1) * R] for c in sorted(range(CHUNKS - 2, CHUNKS), key=lambda c: c % 2)])
+    np.testing.assert_array_equal(result[: 2 * R * B].reshape(2 * R, B), ring)
+    np.testing.assert_array_equal(result[2 * R * B :].reshape(CHUNKS * R, B), z)
 
 
 @DEVICE

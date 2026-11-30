@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -1393,11 +1394,9 @@ std::string CodeGenTileLangHexagon::GetVecLoad(DataType t,
                                                const BufferNode *buffer,
                                                PrimExpr base) {
   if (VectorAligned(t, base)) {
-    auto row = vector_rows_.find(GetRef<tirx::Buffer>(buffer));
-    if (row != vector_rows_.end())
+    if (const VectorRow *row = FindVectorRow(buffer))
       return CodeGenTileLangCBase::GetVecLoad(
-          t, row->second.buffer.get(),
-          analyzer_.Simplify(base - row->second.offset));
+          t, row->buffer.get(), analyzer_.Simplify(base - row->offset));
     return CodeGenTileLangCBase::GetVecLoad(t, buffer, base);
   }
   std::ostringstream os;
@@ -1417,11 +1416,9 @@ void CodeGenTileLangHexagon::PrintVecStore(const BufferNode *buffer, DataType t,
                                            PrimExpr base,
                                            const std::string &value) {
   if (VectorAligned(t, base)) {
-    auto row = vector_rows_.find(GetRef<tirx::Buffer>(buffer));
-    if (row != vector_rows_.end()) {
+    if (const VectorRow *row = FindVectorRow(buffer)) {
       CodeGenTileLangCBase::PrintVecStore(
-          row->second.buffer.get(), t,
-          analyzer_.Simplify(base - row->second.offset), value);
+          row->buffer.get(), t, analyzer_.Simplify(base - row->offset), value);
     } else {
       CodeGenTileLangCBase::PrintVecStore(buffer, t, base, value);
     }
@@ -1618,16 +1615,204 @@ void CodeGenTileLangHexagon::BindVectorRows(const tirx::For &loop) {
     Var data(candidate.buffer->data->name_hint + "_row", DataType::Handle());
     std::string name = AllocVarID(data.get());
     RegisterHandleType(data.get(), candidate.buffer->dtype);
-    std::string offset = PrintExpr(candidate.offset);
-    PrintIndent();
-    PrintType(candidate.buffer->dtype, stream);
-    stream << "* " << name << " = ((";
-    PrintType(candidate.buffer->dtype, stream);
-    stream << "*)" << GetVarID(candidate.buffer->data.get()) << ") + " << offset
-           << ";\n";
+    PrintRowPointer(candidate.buffer, name, candidate.offset);
     tirx::Buffer row = candidate.buffer;
     row.CopyOnWrite()->data = data;
     vector_rows_.emplace(candidate.buffer, VectorRow{row, candidate.offset});
+  }
+}
+
+const CodeGenTileLangHexagon::VectorRow *
+CodeGenTileLangHexagon::FindVectorRow(const BufferNode *buffer) const {
+  tirx::Buffer key = GetRef<tirx::Buffer>(buffer);
+  if (auto row = vector_rows_.find(key); row != vector_rows_.end())
+    return &row->second;
+  if (auto base = loop_bases_.find(key); base != loop_bases_.end())
+    return &base->second;
+  return nullptr;
+}
+
+// `T* name = ((T*)origin) + offset;`, where the origin is the base an
+// enclosing loop bound for the buffer, if any, else the buffer itself.
+void CodeGenTileLangHexagon::PrintRowPointer(const tirx::Buffer &buffer,
+                                             const std::string &name,
+                                             const PrimExpr &offset) {
+  const VarNode *origin = buffer->data.get();
+  PrimExpr relative = offset;
+  if (auto base = loop_bases_.find(buffer); base != loop_bases_.end()) {
+    origin = base->second.buffer->data.get();
+    relative = analyzer_.Simplify(offset - base->second.offset);
+  }
+  std::string printed = PrintExpr(relative);
+  PrintIndent();
+  PrintType(buffer->dtype, stream);
+  stream << "* " << name << " = ((";
+  PrintType(buffer->dtype, stream);
+  stream << "*)" << GetVarID(origin) << ") + " << printed << ";\n";
+}
+
+// A loop nest forms each address from the part that is invariant in the nest
+// and the row and column indices of its loops. LLVM rewrites these sums of
+// disjoint bits as ORs. For a window, a buffer that the nest reaches at
+// several rows (row, row + 1, ...), it then no longer sees that row r + 1 of
+// one unrolled iteration is row r of the next, so it neither shares those
+// loads nor strength-reduces their addresses: the LFM conv epilogue's 2-row
+// unrolled 3-tap map spent 36 packets per 2 rows on 15 loads and OR/addasl
+// chains, one packet over the software pipeliner's II limit (27).
+// BindVectorRows covers a straight-line loop; this binds, before a loop that
+// contains other loops, the invariant part of each window's aligned vector
+// accesses, once. The constant row offsets stay in the index. A buffer the
+// nest reaches at a single row is left alone: LLVM already strength-reduces
+// it, and a base there only perturbs scheduling.
+void CodeGenTileLangHexagon::BindLoopBases(const tirx::For &loop) {
+  const auto *extent = loop->extent.as<IntImmNode>();
+  if (loop->kind != ForKind::kSerial || !is_zero(loop->min) || !extent ||
+      extent->value <= 0 ||
+      (loop->step.defined() && !is_one(loop->step.value())))
+    return;
+
+  // Every access of the nest runs whenever the loop runs: the base is never
+  // formed for an address that the program would not form.
+  bool eligible = true, nested = false;
+  ffi::Array<Var> vars{loop->loop_var};
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> defined;
+  PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+    if (const auto *inner = node.as<ForNode>()) {
+      const auto *count = inner->extent.as<IntImmNode>();
+      if (!is_zero(inner->min) || !count || count->value <= 0 ||
+          (inner->step.defined() && !is_one(inner->step.value())))
+        eligible = false;
+      nested = true;
+      vars.push_back(inner->loop_var);
+      defined.insert(inner->loop_var);
+    } else if (const auto *attr = node.as<AttrStmtNode>()) {
+      // Only the scope of the nest's local (register) buffers.
+      if (attr->attr_key != tl::attr::kLexicalAllocScope)
+        eligible = false;
+    } else if (node.as<StmtNode>() && !node.as<SeqStmtNode>() &&
+               !node.as<BindNode>() && !node.as<BufferStoreNode>() &&
+               !node.as<AllocBufferNode>() && !node.as<DeclBufferNode>()) {
+      eligible = false;
+    }
+    if (const auto *bind = node.as<BindNode>()) {
+      vars.push_back(bind->var);
+      defined.insert(bind->var);
+    }
+    if (const auto *let = node.as<LetNode>()) {
+      vars.push_back(let->var);
+      defined.insert(let->var);
+    }
+    if (const auto *alloc = node.as<AllocBufferNode>())
+      defined.insert(alloc->buffer->data);
+    if (node.as<SelectNode>() || node.as<AndNode>() || node.as<OrNode>())
+      eligible = false;
+    if (const auto *call = node.as<CallNode>();
+        call &&
+        (call->op.same_as(builtin::if_then_else()) ||
+         SideEffect(GetRef<PrimExpr>(call)) > CallEffectKind::kReadState))
+      eligible = false;
+  });
+  if (!eligible || !nested)
+    return;
+
+  struct Candidate {
+    tirx::Buffer buffer;
+    PrimExpr offset;
+    std::optional<int64_t> first;
+    bool valid = true, several = false;
+  };
+  std::vector<Candidate> candidates;
+  auto access = [&](const tirx::Buffer &buffer, DataType type,
+                    const Array<PrimExpr> &indices, bool predicated) {
+    auto it = std::find_if(
+        candidates.begin(), candidates.end(),
+        [&](const Candidate &c) { return c.buffer.same_as(buffer); });
+    if (it == candidates.end()) {
+      candidates.push_back({buffer, PrimExpr(), std::nullopt, true, false});
+      it = candidates.end() - 1;
+    }
+    if (!it->valid)
+      return;
+    arith::PVar<PrimExpr> base;
+    if (predicated || buffer->shape.size() != 1 || !buffer->strides.empty() ||
+        !is_zero(buffer->elem_offset) || buffer->dtype.lanes() != 1 ||
+        buffer->dtype.bits() < 8 || type.lanes() <= 1 ||
+        type.element_of() != buffer->dtype || IsVolatile(buffer->data.get()) ||
+        vector_row_exclusions_.count(buffer->data) ||
+        defined.count(buffer->data) || vector_rows_.count(buffer) ||
+        indices.size() != 1 ||
+        !arith::ramp(base, 1, type.lanes()).Match(indices[0]) ||
+        !base.Eval().dtype().is_int() || !VectorAligned(type, base.Eval())) {
+      it->valid = false;
+      return;
+    }
+    Array<PrimExpr> linear = arith::DetectLinearEquation(base.Eval(), vars);
+    if (linear.size() != vars.size() + 1) {
+      it->valid = false;
+      return;
+    }
+    // The invariant part without its constant term.
+    PrimExpr offset = analyzer_.Simplify(linear.back());
+    int64_t constant = 0;
+    if (const auto *add = offset.as<AddNode>();
+        add && add->b.as<IntImmNode>()) {
+      constant = add->b.as<IntImmNode>()->value;
+      offset = add->a;
+    } else if (const auto *imm = offset.as<IntImmNode>()) {
+      constant = imm->value;
+      offset = make_zero(offset.dtype());
+    }
+    bool invariant = SideEffect(offset) <= CallEffectKind::kPure &&
+                     !UsesVar(offset, [&](const VarNode *var) {
+                       return defined.count(GetRef<Var>(var)) ||
+                              GetRef<Var>(var).same_as(loop->loop_var);
+                     });
+    PostOrderVisit(offset, [&](const ObjectRef &node) {
+      if (node.as<BufferLoadNode>())
+        invariant = false;
+    });
+    const IntImmNode *delta =
+        it->offset.defined()
+            ? analyzer_.Simplify(offset - it->offset).as<IntImmNode>()
+            : nullptr;
+    if (!invariant || (it->offset.defined() && !delta)) {
+      it->valid = false;
+      return;
+    }
+    if (!it->offset.defined()) {
+      it->offset = offset;
+      it->first = constant;
+    } else if (delta->value + constant != *it->first) {
+      it->several = true;
+    }
+  };
+  PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+    if (const auto *load = node.as<BufferLoadNode>())
+      access(load->buffer, load->dtype, load->indices,
+             load->predicate.defined());
+    if (const auto *store = node.as<BufferStoreNode>())
+      access(store->buffer, store->value.dtype(), store->indices,
+             store->predicate.defined());
+  });
+
+  for (const Candidate &candidate : candidates) {
+    // Only rows of a window: a single row LLVM already strength-reduces.
+    if (!candidate.valid || !candidate.several || is_zero(candidate.offset))
+      continue;
+    // Nothing new when an enclosing loop's base differs only by a constant.
+    if (auto outer = loop_bases_.find(candidate.buffer);
+        outer != loop_bases_.end() &&
+        analyzer_.Simplify(candidate.offset - outer->second.offset)
+            .as<IntImmNode>())
+      continue;
+    Var data(candidate.buffer->data->name_hint + "_base", DataType::Handle());
+    std::string name = AllocVarID(data.get());
+    RegisterHandleType(data.get(), candidate.buffer->dtype);
+    PrintRowPointer(candidate.buffer, name, candidate.offset);
+    tirx::Buffer row = candidate.buffer;
+    row.CopyOnWrite()->data = data;
+    loop_bases_[candidate.buffer] = VectorRow{row, candidate.offset};
+    loop_base_handles_.push_back(data);
   }
 }
 
@@ -1638,8 +1823,11 @@ void CodeGenTileLangHexagon::VisitStmt_(const ForNode *op) {
   }
   auto outer_rows = std::move(vector_rows_);
   vector_rows_.clear();
+  auto outer_bases = loop_bases_;
+  size_t outer_handles = loop_base_handles_.size();
   // Declarations must precede the pragmas, which still apply to this loop.
   BindVectorRows(GetRef<tirx::For>(op));
+  BindLoopBases(GetRef<tirx::For>(op));
   if (auto count = op->annotations.Get(tl::attr::kHexagonUnrollCount)) {
     PrintIndent();
     stream << "#pragma clang loop unroll_count("
@@ -1657,6 +1845,12 @@ void CodeGenTileLangHexagon::VisitStmt_(const ForNode *op) {
     handle_data_type_.erase(row.buffer->data.get());
   }
   vector_rows_ = std::move(outer_rows);
+  for (size_t i = outer_handles; i < loop_base_handles_.size(); ++i) {
+    var_idmap_.erase(loop_base_handles_[i].get());
+    handle_data_type_.erase(loop_base_handles_[i].get());
+  }
+  loop_base_handles_.resize(outer_handles);
+  loop_bases_ = std::move(outer_bases);
 }
 
 } // namespace codegen

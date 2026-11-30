@@ -162,6 +162,18 @@ private:
   std::unordered_set<tirx::Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       vector_row_exclusions_;
   void BindVectorRows(const tirx::For &loop);
+  // Pointers to the part of a loop nest's vector addresses that is invariant
+  // in the nest (BindLoopBases). Unlike vector_rows_, they stay in scope in
+  // the nested loops, whose rows and bases are formed from them.
+  std::unordered_map<tirx::Buffer, VectorRow, ffi::ObjectPtrHash,
+                     ffi::ObjectPtrEqual>
+      loop_bases_;
+  std::vector<tirx::Var> loop_base_handles_;
+  void BindLoopBases(const tirx::For &loop);
+  // The row of this loop, else the innermost enclosing loop's base, or null.
+  const VectorRow *FindVectorRow(const BufferNode *buffer) const;
+  void PrintRowPointer(const tirx::Buffer &buffer, const std::string &name,
+                       const PrimExpr &offset);
   /*! \brief modular arithmetic of vector access offsets */
   arith::Analyzer analyzer_;
 
