@@ -436,7 +436,16 @@ def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col
 
 
 @T.macro
-def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int):
+def fetch_first_panel(bf, layer, W, S, col, tile):
+    # Workers past the last output column have no panel to fetch.
+    if col < int(W.shape[2]):
+        fetch_panel(bf, W, S, layer, 0, col, tile, 0)
+
+
+@T.macro
+def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=None):
+    """`then` is the next phase's first panel (W, S, column, tile), fetched
+    into the free raw slot once this worker's last panels are converted."""
     tile = bf.weights[D]
     su = T.alloc_shared((B,), "float32")
     bias = T.alloc_shared((B,), "int32")
@@ -454,6 +463,8 @@ def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int):
     prepare(bf, tile, 1, bf.up_weight, su, bias, shift, D)
     if after < F:
         fetch_panel(bf, W, S, layer, 0, after + F, tile, 1)
+    elif then is not None:
+        fetch_first_panel(bf, layer, *then)
     panel_ok = T.alloc_shared((1,), "int32")
     hg = T.alloc_shared((B,), "float16")
     hu = T.alloc_shared((B,), "float16")
@@ -511,20 +522,30 @@ def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int):
 
 
 @T.macro
-def down(bf, W, S, layer, base, valid, col, slab: int, parts: int, K: int):
+def down(bf, W, S, layer, base, valid, col, step, has_next, next_col, slab: int, parts: int, K: int, fetch_first=True):
     tile = bf.weights[K]
     acc, xcol = bf.acc, bf.down_col
-    # Read one residual column per slab, including the final DMA padding.
-    fetch_panel(bf, W, S, layer, 0, col, tile, 0)
-    transfer_residual(bf, xcol, base, col, 0, valid, slab, False)
+    # Only the last K slice adds the residual. Its read is issued halfway
+    # through the slices, behind the previous column's pending writeback.
+    read_at = (parts - 1) // 2
+    if step == 0 and fetch_first:
+        fetch_panel(bf, W, S, layer, 0, col, tile, 0)
     for part in T.serial(parts):
-        if part == 0:
+        # Slots alternate across columns too, so the last slice of one column
+        # prefetches the first panel of the next.
+        slot = (step * parts + part) % 2
+        if part == 0 and step > 0:
+            # The previous column's writeback stays in flight.
             wait(bf, 1, WEIGHT_WAIT)
         else:
             wait(bf, 0, WEIGHT_WAIT)
+        if part == read_at:
+            transfer_residual(bf, xcol, base, col, 0, valid, slab, False)
         if part + 1 < parts:
-            fetch_panel(bf, W, S, layer, part + 1, col, tile, (part + 1) % 2)
-        prepare(bf, tile, part % 2, tile.w, bf.sw, bf.bias, bf.shift, K)
+            fetch_panel(bf, W, S, layer, part + 1, col, tile, 1 - slot)
+        elif has_next:
+            fetch_panel(bf, W, S, layer, 0, next_col, tile, 1 - slot)
+        prepare(bf, tile, slot, tile.w, bf.sw, bf.bias, bf.shift, K)
         for chunk in T.serial(T.ceildiv(valid, ATT) * (ATT // R)):
             row = chunk * R
             src_row = part * slab + row
@@ -533,7 +554,11 @@ def down(bf, W, S, layer, base, valid, col, slab: int, parts: int, K: int):
             finish(bf, 0, GEMM)
             start(bf, 0)
             if parts == 1 and chunk == 0:
-                wait(bf)
+                # With one slice the residual read precedes the next panel.
+                if has_next:
+                    wait(bf, 2)
+                else:
+                    wait(bf)
             for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
                 for j in T.Parallel(B):
                     v = T.Cast("float32", bf.narrow[i, j]) * bf.sa[src_row + i] * bf.sw[j]
@@ -543,8 +568,8 @@ def down(bf, W, S, layer, base, valid, col, slab: int, parts: int, K: int):
                     else:
                         acc[row + i, j] = total
             finish(bf, 0, EPILOGUE)
+    # The caller drains the last writeback before its barrier.
     transfer_residual(bf, xcol, base, col, 0, valid, slab, True)
-    wait(bf)
 
 
 @T.macro
@@ -871,6 +896,10 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, *, workers=6, profile=False
                 shift=T.alloc_shared((B,), "int32"),
             )
             batch_rows = T.Select(n < 1024, 512, 1024) if adaptive else tb
+            # Gate/up's last conversion frees its raw slots. Down's first raw slot
+            # lies outside the converted gate panel when fq >= D, so a worker can
+            # fetch its first down panel while its last gate/up tiles run.
+            down_panel = (w2_w, w2_s, w * B, weights[fq]) if fq >= D and F >= D else None
             for batch in T.serial(T.ceildiv(n, batch_rows)):
                 base = pos0 + batch * batch_rows
                 valid = T.min(n - batch * batch_rows, batch_rows)
@@ -969,9 +998,11 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, *, workers=6, profile=False
                     for wave in T.serial(T.ceildiv(F // B, workers)):
                         col = (wave * workers + w) * B
                         if col < F:
-                            gate_up(bf, w13_w, w13_s, layer, col, wave, valid, D, F, workers)
+                            gate_up(bf, w13_w, w13_s, layer, col, wave, valid, D, F, workers, down_panel)
                     boundary(bf, times, batch, layer, w, 7)
                     for stripe in T.serial(T.ceildiv(valid, slab)):
+                        # The first stripe's first panel was fetched during gate/up.
+                        fetch_first = True if down_panel is None else stripe > 0
                         first = T.min(stripe * slab, tb - slab)
                         count = T.min(valid - first, slab)
                         quantize_down(bf, first, count, slab, parts, fq, workers)
@@ -980,7 +1011,23 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, *, workers=6, profile=False
                         for wave in T.serial(T.ceildiv(D // B, workers)):
                             col = (wave * workers + w) * B
                             if col < D:
-                                down(bf, w2_w, w2_s, layer, first, count, col, slab, parts, fq)
+                                down(
+                                    bf,
+                                    w2_w,
+                                    w2_s,
+                                    layer,
+                                    first,
+                                    count,
+                                    col,
+                                    wave,
+                                    col + workers * B < D,
+                                    col + workers * B,
+                                    slab,
+                                    parts,
+                                    fq,
+                                    fetch_first,
+                                )
+                        wait(bf)
                         T.sync_grid()
                     record(bf, times, batch, layer, w, 8)
 

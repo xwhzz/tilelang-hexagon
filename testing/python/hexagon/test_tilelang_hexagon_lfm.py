@@ -1612,6 +1612,15 @@ def test_token_batch_prefill_lowering(tiny_bundle, rows, workers, profile):
         # second residual input can stay pending when two short columns fit.
         for pending in (2, 3):
             assert f"tl_hexagon_dma_async_wait(tl_dma_async, {pending})" in src
+    # A worker fetches its first down panel while its last gate/up tiles run.
+    assert "(int8_t*)w2_w_w + " in src.rsplit("tl_hvx_sigmoid_fast(", 1)[0]
+    # Down leaves each residual writeback in flight behind the next column;
+    # only the barrier after the last column drains it.
+    store = f"(uint32_t){c.dim * 4}, (uint32_t){width}, (uint32_t){width}, "
+    after = ffn.rsplit(store, 1)[1]
+    after = after[: after.index("tl_cooperative_checkpoint(")]
+    assert after.count("tl_hexagon_dma_async_wait(") == 1
+    assert "}" not in after.split("tl_hexagon_dma_async_wait(tl_dma_async, 0)")[1]
     assert "double" not in src
     if profile:
         assert src.count("HAP_perf_get_pcycles()") > 9
