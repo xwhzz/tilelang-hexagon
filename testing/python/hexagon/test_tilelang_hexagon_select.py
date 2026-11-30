@@ -108,7 +108,8 @@ def test_masked_maps_select_lane_by_lane(kind, dtype):
 
 def test_causal_masks_compare_a_lane_ramp():
     source = _source(_map("causal", "float16"))
-    assert "tl_vec_ramp<int32_t, 64>(" in source
+    # In 16-bit lanes, one register (NarrowLaneCompares).
+    assert "tl_vec_ramp<int16_t, 64>(" in source
 
 
 def test_loads_that_may_be_out_of_bounds_read_a_safe_address():
