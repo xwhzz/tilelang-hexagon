@@ -860,27 +860,36 @@ def test_half_to_integer_truncates_across_vector_widths(arch, tmp_path):
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_native_signed_vector_truncation(arch, tmp_path):
     @T.prim_func
-    def casts(X: T.Tensor((128,), "float32"), H: T.Tensor((128,), "float16"), W: T.Tensor((128,), "int32"), S: T.Tensor((128,), "int16")):
+    def casts(
+        X: T.Tensor((128,), "float32"),
+        H: T.Tensor((128,), "float16"),
+        Y: T.Tensor((128,), "float32"),
+        W: T.Tensor((128,), "int32"),
+        S: T.Tensor((128,), "int16"),
+        D: T.Tensor((128,), "int16"),
+    ):
         with T.Kernel(1):
             for j in T.Parallel(128):
                 W[j] = T.cast(X[j], "int32")
                 S[j] = T.cast(H[j], "int16")
+                # fp32 to int16 through the word conversion and its low halves.
+                D[j] = T.cast(Y[j], "int16")
 
     driver = tmp_path / "casts.cc"
     driver.write_text(
         _source(casts, arch)
         + """
 #include <cstdio>
-alignas(128) static float x[128];
+alignas(128) static float x[128], y[128];
 alignas(128) static half h[128];
 alignas(128) static int32_t w[128];
-alignas(128) static int16_t s[128];
+alignas(128) static int16_t s[128], d[128];
 int main(int argc, char **argv) {
   FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
   if (!in || !out) return 1;
   while (fread(x, sizeof x, 1, in) == 1) {
-    if (fread(h, sizeof h, 1, in) != 1 || casts_kernel(x, h, w, s) ||
-        fwrite(w, sizeof w, 1, out) != 1 || fwrite(s, sizeof s, 1, out) != 1) return 2;
+    if (fread(h, sizeof h, 1, in) != 1 || fread(y, sizeof y, 1, in) != 1 || casts_kernel(x, h, y, w, s, d) ||
+        fwrite(w, sizeof w, 1, out) != 1 || fwrite(s, sizeof s, 1, out) != 1 || fwrite(d, sizeof d, 1, out) != 1) return 2;
   }
   return fclose(out);
 }
@@ -896,13 +905,18 @@ int main(int argc, char **argv) {
     rng = np.random.default_rng(73)
     x = (rng.standard_normal(h.shape) * rng.choice([0.5, 127, 1e5], size=h.shape)).astype("float32")
     x[:, :7] = [-2147483648, 2147483520, -1.5, -0.5, -0.0, 0.5, 1.5]
+    # Values whose truncation fits int16, with the ends of the range.
+    y = rng.uniform(-32768.99, 32767.99, h.shape).astype("float32")
+    y[:, :8] = [-32768.5, 32767.75, -2.5, -0.75, -0.0, 0.75, 2.5, 4064.5]
     data = tmp_path / "inputs"
-    data.write_bytes(b"".join(a.tobytes() + b.tobytes() for a, b in zip(x, h)))
+    data.write_bytes(b"".join(a.tobytes() + b.tobytes() + c.tobytes() for a, b, c in zip(x, h, y)))
     out = tmp_path / "outputs"
     subprocess.run(
         [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", data, out], cwd=tmp_path, check=True, timeout=180
     )
-    assert out.read_bytes() == b"".join(a.astype("int32").tobytes() + b.astype("int16").tobytes() for a, b in zip(x, h))
+    assert out.read_bytes() == b"".join(
+        a.astype("int32").tobytes() + b.astype("int16").tobytes() + c.astype("int16").tobytes() for a, b, c in zip(x, h, y)
+    )
 
 
 @SIMULATOR

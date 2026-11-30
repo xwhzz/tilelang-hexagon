@@ -208,6 +208,19 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
           out = Q6_Vhf_equals_Vh(in);
         __builtin_memcpy(reinterpret_cast<char *>(&v) + 128 * i, &out, 128);
       }
+    } else if constexpr (std::is_same_v<U, float> &&
+                         std::is_same_v<T, int16_t> && N % 64 == 0) {
+      // Truncate two registers of fp32 to int32 words and keep their low
+      // halfwords: the value of every fp32 whose truncation fits int16.
+#pragma clang loop unroll(full)
+      for (int i = 0; i < N / 64; ++i) {
+        HVX_Vector in[2];
+        __builtin_memcpy(in, reinterpret_cast<const char *>(&o.v) + 256 * i,
+                         256);
+        HVX_Vector out =
+            Q6_Vh_vpacke_VwVw(Q6_Vw_equals_Vsf(in[1]), Q6_Vw_equals_Vsf(in[0]));
+        __builtin_memcpy(reinterpret_cast<char *>(&v) + 128 * i, &out, 128);
+      }
 #endif
 #if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
     __HVX_LENGTH__ == 128
