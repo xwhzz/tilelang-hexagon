@@ -339,6 +339,25 @@ TL_DEVICE void tl_crouton_copy(half *crouton, int row_tiles, int col_tiles,
                                               c0, 0, rows, cols, m, rs, cs);
 }
 
+// Four complete byte rows of 128 columns, row stride rs, fill the registers of
+// four adjacent Crouton tiles from `group` on.
+template <bool Aligned, typename Byte>
+TL_DEVICE void tl_crouton_pack_four_rows(Byte *group, const Byte *row, int rs,
+                                         int count) {
+  for (int g = 0; g < count; ++g, group += 4 * 2048, row += 128) {
+    HVX_VectorPair a = Q6_W_vshuff_VVR(tl_hvx_load<Aligned>(row + rs),
+                                       tl_hvx_load<Aligned>(row), -1);
+    HVX_VectorPair b = Q6_W_vshuff_VVR(tl_hvx_load<Aligned>(row + 3 * rs),
+                                       tl_hvx_load<Aligned>(row + 2 * rs), -1);
+    HVX_VectorPair lo = Q6_W_vshuff_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -2);
+    HVX_VectorPair hi = Q6_W_vshuff_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -2);
+    *reinterpret_cast<HVX_Vector *>(group) = Q6_V_lo_W(lo);
+    *reinterpret_cast<HVX_Vector *>(group + 2048) = Q6_V_hi_W(lo);
+    *reinterpret_cast<HVX_Vector *>(group + 4096) = Q6_V_lo_W(hi);
+    *reinterpret_cast<HVX_Vector *>(group + 6144) = Q6_V_hi_W(hi);
+  }
+}
+
 // Four byte rows per register. Split each row at tile boundaries so the
 // masked stores also preserve columns outside a copied region.
 template <bool Pack, bool ColumnTiles, typename Byte,
@@ -353,21 +372,17 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
     if constexpr (Pack) {
       if (four && !(c0 & 31)) {
         // Four complete input registers fill four adjacent Crouton tiles.
-        for (; cols - j >= 128; j += 128) {
-          Byte *group = tiles + ((r / 64) * col_tiles + (c0 + j) / 32) * 2048 +
-                        ((r & 63) / 4) * 128;
-          Byte *row = m + i * rs + j;
-          HVX_VectorPair a =
-              Q6_W_vshuff_VVR(tl_hvx_loadu(row + rs), tl_hvx_loadu(row), -1);
-          HVX_VectorPair b = Q6_W_vshuff_VVR(tl_hvx_loadu(row + 3 * rs),
-                                             tl_hvx_loadu(row + 2 * rs), -1);
-          HVX_VectorPair lo = Q6_W_vshuff_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -2);
-          HVX_VectorPair hi = Q6_W_vshuff_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -2);
-          *reinterpret_cast<HVX_Vector *>(group) = Q6_V_lo_W(lo);
-          *reinterpret_cast<HVX_Vector *>(group + 2048) = Q6_V_hi_W(lo);
-          *reinterpret_cast<HVX_Vector *>(group + 4096) = Q6_V_lo_W(hi);
-          *reinterpret_cast<HVX_Vector *>(group + 6144) = Q6_V_hi_W(hi);
-        }
+        // Rows of whole registers load aligned: an unaligned load costs two
+        // loads and an align, and its address arithmetic, per register.
+        Byte *group = tiles + ((r / 64) * col_tiles + c0 / 32) * 2048 +
+                      ((r & 63) / 4) * 128;
+        Byte *row = m + i * rs;
+        int count = cols / 128;
+        if (!(reinterpret_cast<uintptr_t>(row) & 127) && !(rs & 127))
+          tl_crouton_pack_four_rows<true>(group, row, rs, count);
+        else
+          tl_crouton_pack_four_rows<false>(group, row, rs, count);
+        j = count * 128;
       }
     }
     for (; j < cols;) {

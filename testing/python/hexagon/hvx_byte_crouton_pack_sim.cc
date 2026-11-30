@@ -5,7 +5,7 @@
 
 template <typename Byte>
 static bool check(int row, int col, int rows, int cols, int row_stride,
-                  int col_stride) {
+                  int col_stride, int shift = 5) {
   constexpr int height = 128, width = 384;
   alignas(128) static Byte input[height * width * 2 + 128];
   alignas(128) static Byte packed[height * width + 128];
@@ -14,8 +14,10 @@ static bool check(int row, int col, int rows, int cols, int row_stride,
     input[i] = static_cast<Byte>((i * 37 + (i >> 5) * 17) & 255);
   std::memset(packed, 0xa5, sizeof packed);
   std::memset(expected, 0xa5, sizeof expected);
-  // The first row and successive row starts have different HVX alignments.
-  Byte *src = input + 5;
+  // With the default shift, the first row and successive row starts have
+  // different HVX alignments. Shift 0 and register-multiple strides take the
+  // aligned loads.
+  Byte *src = input + shift;
   tl_crouton_copy<true, false>(packed, height / 64, width / 32, row, col, rows,
                                cols, src, row_stride, col_stride);
   for (int i = 0; i < rows; ++i) {
@@ -35,7 +37,11 @@ template <typename Byte> static bool cases() {
          check<Byte>(64, 256, 4, 128, 131, 1) &&
          check<Byte>(12, 32, 4, 127, 147, 1) &&
          check<Byte>(3, 13, 7, 145, 160, 1) &&
-         check<Byte>(9, 32, 9, 256, 517, 2);
+         check<Byte>(9, 32, 9, 256, 517, 2) &&
+         check<Byte>(0, 0, 64, 384, 384, 1, 0) &&
+         check<Byte>(60, 32, 8, 300, 512, 1, 0) &&
+         check<Byte>(4, 96, 6, 256, 640, 1, 128) &&
+         check<Byte>(8, 0, 4, 384, 384, 1, 64);
 }
 
 int main() { return cases<int8_t>() && cases<uint8_t>() ? 0 : 1; }
