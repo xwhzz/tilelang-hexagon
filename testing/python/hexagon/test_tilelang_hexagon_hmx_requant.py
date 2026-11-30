@@ -9,8 +9,8 @@ from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout, pack_panel
 from test_tilelang_hexagon_gemm_int import DEVICE, _lower
 
 
-def _kernel(n=64, *, paired=True, workers=1, scope="local.fragment", mode="fused", offset=0):
-    m, k = 128, 1056
+def _kernel(n=64, *, paired=True, workers=1, scope="local.fragment", mode="fused", offset=0, m=128):
+    k = 1056
     batch = 2 * workers
     rows = m - (mode == "partial")
     cols = n + offset
@@ -105,6 +105,46 @@ def test_requant_workers_invalidate_exact_banks():
     src = _lower(_kernel(mode="mixed", workers=2)).kernel_source
     assert "tl_hexagon_hmx_gemm_int_requant<true, true>" in src
     assert next(line for line in src.splitlines() if "tl_hexagon_hmx_gemm_int<true, true>" in line).endswith(", true);")
+
+
+def _requant_case(batch, m, n, k, seed):
+    rng = torch.Generator().manual_seed(seed)
+    a = torch.randint(0, 256, (batch, m, k), generator=rng, dtype=torch.uint8)
+    w = torch.randint(-128, 128, (batch, n, k), generator=rng, dtype=torch.int8)
+    params = torch.empty((batch, 2, n), dtype=torch.int32)
+    params[:, 0].random_(-(2**31), 2**31, generator=rng)
+    params[:, 1].random_(0, 17, generator=rng)
+    return a, w, params
+
+
+def _requant_reference(a, w, params):
+    dot = a.long() @ w.long().transpose(1, 2)
+    return ((dot + params[:, 0, None, :]).int() >> params[:, 1, None, :]).short()
+
+
+@DEVICE
+@pytest.mark.parametrize("n,paired,offset", [(128, True, 0), (96, False, 0), (128, True, 3)])
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("exact_group", [None, 0, -1])
+def test_requant_overlaps_tiles_across_columns(n, paired, offset, workers, exact_group):
+    """Odd row-tile counts, an exact (wide shift) column group before or after
+    fast ones, and register-aligned or unaligned outputs: each tile is joined
+    while HMX multiplies the next, and a new column's banks wait for it."""
+    batch, m, k = workers * 2, 192, 1056
+    a, w, params = _requant_case(batch, m, n, k, 517 + n + offset)
+    width = 64 if paired else 32
+    if exact_group is not None:
+        first = exact_group * width % n
+        params[::2, 1, first : first + width : 3] = 23
+    reference = _requant_reference(a, w, params)
+    func = _kernel(n, paired=paired, workers=workers, offset=offset, m=m)
+    compiled = tilelang.compile(func, out_idx=[3, 4], target="hexagon")
+    try:
+        y, _ = compiled(a, pack_panel(w, 8, paired=paired), params)
+    finally:
+        compiled.adapter.close()
+    assert torch.count_nonzero(y[:, :, :offset]) == 0
+    assert torch.equal(y[:, :, offset:], reference)
 
 
 @DEVICE

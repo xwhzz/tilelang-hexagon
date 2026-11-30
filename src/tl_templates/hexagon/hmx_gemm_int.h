@@ -146,9 +146,11 @@ tl_hexagon_hmx_gemm_int(int M, int N, int K, int32_t *c, int ldc,
 
 // Two planes per group. vdeal joins the two column groups into full rows.
 // With a single group, only the first 32 halfwords of each row are stored.
-template <bool Paired>
-TL_HMX_INLINE void tl_hmx_requant_store(int16_t *c, int ldc,
-                                        const HVX_Vector *planes) {
+// Aligned: c and the row pitch are whole registers, for plain vmem stores.
+template <bool Paired, bool Aligned>
+TL_HMX_INLINE void tl_hmx_requant_store(int16_t *__restrict c, int ldc,
+                                        const HVX_Vector *__restrict planes) {
+#pragma clang loop unroll_count(4)
   for (int q = 0; q < 16; ++q) {
     const HVX_Vector *l = planes + q, *r = Paired ? l + 32 : l;
     if constexpr (!Paired) {
@@ -157,8 +159,8 @@ TL_HMX_INLINE void tl_hmx_requant_store(int16_t *c, int ldc,
         HVX_VectorPair pairs =
             Q6_W_vdeal_VVR(Q6_Vb_vshuffo_VbVb(l[16], l[0]),
                            Q6_Vb_vshuffe_VbVb(l[16], l[0]), -2);
-        tl_hvx_storeu(c + 128 * q, Q6_V_lo_W(pairs));
-        tl_hvx_storeu(c + 128 * q + 64, Q6_V_hi_W(pairs));
+        tl_hvx_store<Aligned>(c + 128 * q, Q6_V_lo_W(pairs));
+        tl_hvx_store<Aligned>(c + 128 * q + 64, Q6_V_hi_W(pairs));
         continue;
       }
     }
@@ -172,7 +174,7 @@ TL_HMX_INLINE void tl_hmx_requant_store(int16_t *c, int ldc,
     for (int i = 0; i < 4; ++i) {
       auto *dst = c + (4 * q + i) * ldc;
       if constexpr (Paired)
-        tl_hvx_storeu(dst, rows[i]);
+        tl_hvx_store<Aligned>(dst, rows[i]);
       else
         tl_hvx_store_bytes(dst, rows[i], 64);
     }
@@ -231,38 +233,45 @@ TL_HMX_GEMM void tl_hexagon_hmx_gemm_int_requant(
   constexpr int groups = Paired ? 2 : 1, width = groups * 32;
   auto *banks = reinterpret_cast<HVX_Vector *>(config);
   auto *planes = reinterpret_cast<HVX_Vector *>(stage);
+  // Four planes of scratch also hold two ordinary two-byte results, so HVX
+  // joins each tile while HMX multiplies the next one.
+  int16_t *pending = nullptr;
+  const HVX_Vector *pending_planes = nullptr;
+  const bool aligned =
+      !((reinterpret_cast<uintptr_t>(c) | (ldc * sizeof(int16_t))) % 128);
+  auto join_pending = [&] {
+    if (pending && aligned)
+      tl_hmx_requant_store<Paired, true>(pending, ldc, pending_planes);
+    else if (pending)
+      tl_hmx_requant_store<Paired, false>(pending, ldc, pending_planes);
+    pending = nullptr;
+  };
+  if constexpr (!Shared)
+    tl_hmx_unit_acquire();
+  int slot = 0;
   for (int nt = 0; nt < N / width; ++nt) {
     HVX_Vector biases[groups], shifts[groups];
-    bool exact = tl_hmx_requant_config(bias + nt * width, shift + nt * width,
-                                       biases, shifts, banks);
-    auto acquire = [&] {
-      tl_hmx_unit_acquire();
-#if __HVX_ARCH__ >= 79
-      // All banks belong to the unit, including between workers of this GEMM.
-      for (int i = 0; i < (exact ? 4 : 2 * groups); ++i)
-        tl_hmx_int_bias(banks, i, i);
-#endif
-    };
-    // Four planes of scratch also hold two ordinary two-byte results.
-    // An exclusive caller joins the previous tile during the next MAC.
-    auto fast_planes = [&](int mt) {
-      return planes + (Shared ? 0 : mt % 2) * groups * 32;
-    };
-    auto store_fast = [&](int mt) {
-      tl_hmx_requant_store<Paired>(c + mt * 64 * ldc + nt * width, ldc,
-                                   fast_planes(mt));
-    };
-    if constexpr (!Shared)
-      acquire();
+    bool exact = false;
     for (int mt = 0; mt < M / 64; ++mt) {
       if constexpr (Shared)
-        acquire();
+        tl_hmx_unit_acquire();
       tl_hmx_int_mac<Paired>(K, a + mt * a_row_tile_bytes,
                              b + nt * panel_bytes);
-      if constexpr (!Shared)
-        if (!exact && mt)
-          store_fast(mt - 1);
-      HVX_Vector *tile = exact ? planes : fast_planes(mt);
+      // HVX prepares the conversion while HMX multiplies: banks only act at
+      // conversion. A new column's banks replace the ones the pending tile's
+      // conversion read, so that tile is joined first.
+      if (mt == 0) {
+        join_pending();
+        exact = tl_hmx_requant_config(bias + nt * width, shift + nt * width,
+                                      biases, shifts, banks);
+      }
+#if __HVX_ARCH__ >= 79
+      // All banks belong to the unit, including between workers of this GEMM.
+      if (Shared || mt == 0)
+        for (int i = 0; i < (exact ? 4 : 2 * groups); ++i)
+          tl_hmx_int_bias(banks, i, i);
+#endif
+      HVX_Vector *tile = planes + (exact ? 0 : slot * groups * 32);
       int bytes = exact ? 4 : 2;
       for (int g = 0; g < groups; ++g)
         for (int i = 0; i < bytes; ++i) {
@@ -277,19 +286,21 @@ TL_HMX_GEMM void tl_hexagon_hmx_gemm_int_requant(
         }
       if constexpr (Shared)
         tl_hmx_unit_release();
+      int16_t *dst = c + mt * 64 * ldc + nt * width;
       if (exact) {
-        int16_t *dst = c + mt * 64 * ldc + nt * width;
+        // All four planes: no tile is pending (joined at mt == 0).
         for (int g = 0; g < groups; ++g)
           tl_hmx_requant_exact_store(dst + 32 * g, ldc, planes + 64 * g,
                                      biases[g], shifts[g]);
-      } else if constexpr (Shared) {
-        store_fast(mt);
+      } else {
+        join_pending();
+        pending = dst;
+        pending_planes = tile;
+        slot ^= 1;
       }
     }
-    if constexpr (!Shared) {
-      tl_hmx_unit_release();
-      if (!exact)
-        store_fast(M / 64 - 1);
-    }
   }
+  if constexpr (!Shared)
+    tl_hmx_unit_release();
+  join_pending();
 }
