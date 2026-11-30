@@ -2,6 +2,7 @@
 
 import functools
 import os
+import statistics
 
 import pytest
 
@@ -483,6 +484,62 @@ def test_int8_sums_into_int32():
 def test_int32_reduces_into_int8(op):
     # Four source registers fill one int8 accumulator register.
     _check(op, (16, 300), 1, "int32", "int8")
+
+
+@DEVICE
+@pytest.mark.parametrize(
+    ("cols", "clear"),
+    [(128, True), (127, True), (129, True), (129, False)],
+    ids=["full-register", "short-row-tail", "full-register-plus-tail", "accumulate"],
+)
+def test_signed_byte_absmax_into_uint8(cols, clear):
+    import torch
+
+    values = torch.zeros((4, cols), dtype=torch.int8)
+    values[:, :4] = torch.tensor(
+        [[-128, 127, 0, -128], [127, 0, -2, 3], [5, -6, 2, 3], [0, 1, -2, 3]],
+        dtype=torch.int8,
+    )
+    # The last element is the only -128 in the second row.
+    values[1, -1] = -128
+    initial = torch.tensor([200, 127, 1, 17], dtype=torch.uint8)
+    kernel = tilelang.compile(_make("absmax", values.shape, 1, "int8", "uint8", clear=clear), out_idx=[2], target="hexagon")
+    try:
+        result = kernel(values, initial)
+        expected = values.to(torch.int16).abs().amax(dim=1).to(torch.uint8)
+        if not clear:
+            expected = torch.maximum(expected, initial)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+def test_signed_byte_absmax_into_uint8_latency():
+    import torch
+
+    values = (torch.arange(4 * 128, dtype=torch.int16) % 128).to(torch.int8).reshape(4, 128)
+    initial = torch.zeros((4,), dtype=torch.uint8)
+    kernel = tilelang.compile(
+        _make("absmax", (4, 128), 1, "int8", "uint8"), out_idx=[2], target="hexagon"
+    )
+    try:
+        result = kernel(values, initial)
+        expected = values.abs().amax(dim=1).to(torch.uint8)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+        warmup_calls = 10
+        timed_calls = 100
+        for _ in range(warmup_calls):
+            kernel(values, initial)
+        device_session = kernel.adapter._device
+        latencies = []
+        for _ in range(timed_calls):
+            kernel(values, initial)
+            latencies.append(device_session.last_run_seconds() * 1000)
+        print(f"Hexagon absmax DSP time: {statistics.median(latencies):.3f} ms/call")
+    finally:
+        kernel.adapter.close()
 
 
 def _make_unaligned_output(op):

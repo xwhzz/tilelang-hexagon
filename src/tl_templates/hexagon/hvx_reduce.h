@@ -210,11 +210,8 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
           Q6_V_vand_VV(tl_hvx_bitcast<HVX_Vector>(x), Q6_V_vsplat_R(mask)));
       y = __builtin_convertvector(abs_x, tl_hvx_vec<A, E>);
     } else {
-      using WideSigned = std::conditional_t<(sizeof(S) < 4), int32_t, int64_t>;
-      tl_hvx_vec<WideSigned, E> wide_x =
-          __builtin_convertvector(x, tl_hvx_vec<WideSigned, E>);
-      wide_x = __builtin_elementwise_abs(wide_x);
-      y = __builtin_convertvector(wide_x, tl_hvx_vec<A, E>);
+      tl_hvx_vec<S, E> abs_x = __builtin_elementwise_abs(x);
+      y = __builtin_convertvector(abs_x, tl_hvx_vec<A, E>);
     }
 
     tl_hvx_reg<A> acc;
