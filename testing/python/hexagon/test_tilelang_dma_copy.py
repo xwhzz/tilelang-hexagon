@@ -435,8 +435,8 @@ def test_write_through_round_trip():
 def test_async_hmx_dsl_schedule(arch):
     source = lower(make_dma_hmx_matmul(), {"kind": "hexagon", "mcpu": f"hexagon{arch}"})
     # Double buffering: two output blocks of two copies each are in flight.
-    assert "tl_hexagon_dma_async_context<4, 4> tl_dma_async;" in source
-    assert "tl_hexagon_dma_async_wait(tl_dma_async, 2)" in source
+    assert "tl_hexagon_dma_compact_load_context<4, 4> tl_dma_async;" in source
+    assert "tl_hexagon_dma_compact_wait(tl_dma_async, 2)" in source
     assert "tl_crouton_copy<true," in source
     # The block multiplies in one call, which stores HMX's tiles into cn.
     assert "tl_hexagon_hmx_gemm<false, true, false, true>(128, 128, 2048, " in source

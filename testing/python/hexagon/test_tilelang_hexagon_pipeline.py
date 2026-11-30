@@ -89,12 +89,12 @@ def _loop_lines(source):
 def test_copies_into_row_major_buffers_are_dma_transfers():
     source = _source(_gemv(4096, 1024, 32))
     # A queue for two transfers: one in flight while the other is consumed.
-    assert "tl_hexagon_dma_async_context<2, 2> tl_dma_async;" in source
+    assert "tl_hexagon_dma_compact_load_context<2, 2> tl_dma_async;" in source
     loop = _loop_lines(source)
-    submit = next(i for i, line in enumerate(loop) if "tl_hexagon_dma_async_submit(" in line)
+    submit = next(i for i, line in enumerate(loop) if "tl_hexagon_dma_compact_submit(" in line)
     assert "w)[(((k + 1) & 1) * 32768)]" in loop[submit]
-    assert "tl_hexagon_dma_async_commit(" in loop[submit + 1]
-    assert "tl_hexagon_dma_async_wait(tl_dma_async, 1)" in loop[submit + 2]
+    assert "tl_hexagon_dma_compact_commit(" in loop[submit + 1]
+    assert "tl_hexagon_dma_compact_wait(tl_dma_async, 1)" in loop[submit + 2]
 
 
 @pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
@@ -102,7 +102,7 @@ def test_copies_into_hmx_operands_stage_through_dma(arch):
     source = _source(_gemm(128, 128, 2048, 256, 2), {"kind": "hexagon", "mcpu": f"hexagon{arch}"})
     for operand, pack in (("a", "tl_crouton_copy<true, false>"), ("b", "tl_crouton_copy<true, true>")):
         assert f"void* {operand}_dma = " in source
-        assert re.search(rf"tl_hexagon_dma_async_submit\(tl_dma_async, \(&\(\(\(half\*\){operand}_dma\)", source)
+        assert re.search(rf"tl_hexagon_dma_compact_submit\(tl_dma_async, \(&\(\(\(half\*\){operand}_dma\)", source)
         # The operand's Crouton tiles are packed from the staging buffer in VTCM.
         assert re.search(rf"{re.escape(pack)}\(\(&\(\(\(half\*\){operand}\)\[0\]\)\).*\(half\*\){operand}_dma\)", source)
 
@@ -111,7 +111,7 @@ def test_v73_stages_the_strided_hmx_operand_with_original_2d_dma():
     source = _source(_gemm(128, 128, 2048, 256, 2), {"kind": "hexagon", "mcpu": "hexagonv73"})
     # A's 4,096-byte row stride fits the original 2D descriptor. B's
     # contiguous K block keeps the one-dimensional DMA path.
-    submits = [line for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line]
+    submits = [line for line in source.splitlines() if "tl_hexagon_dma_compact_submit(" in line]
     a_submits = [line for line in submits if "a_dma" in line]
     b_submits = [line for line in submits if "b_dma" in line]
     assert a_submits and b_submits and len(submits) == len(a_submits) + len(b_submits)
@@ -133,10 +133,10 @@ def test_dma_from_read_only_arguments_skips_the_writeback():
     # dma.h: 3 is DDR to VTCM from memory the DSP did not write, 0 writes the
     # source's cache lines back first.
     source = _source(_gemv(4096, 1024, 32))
-    directions = {line.rsplit(", ", 1)[-1] for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line}
+    directions = {line.rsplit(", ", 1)[-1] for line in source.splitlines() if "tl_hexagon_dma_compact_submit(" in line}
     assert directions == {"3)) return tl_status;"}
     source = _source(_written_then_streamed(8192, 1024))
-    directions = {line.rsplit(", ", 1)[-1] for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line}
+    directions = {line.rsplit(", ", 1)[-1] for line in source.splitlines() if "tl_hexagon_dma_compact_submit(" in line}
     assert directions == {"0)) return tl_status;"}
 
 

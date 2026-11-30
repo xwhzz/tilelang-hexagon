@@ -392,8 +392,17 @@ bool IsKnownNonDMAOperation(const CallNode *call) {
     return a.size() == 2 && call->dtype.is_handle() &&
            a[0].dtype().is_handle() && !a[0].as<StringImmNode>() &&
            IsIntegerScalar(a[1]);
-  if (call->op.same_as(builtin::shift_right()))
+  // Integer bit operators print as plain C operators on their operands, like
+  // the arithmetic around them (a parity `tile & 1`, a lane `i & 3`).
+  if (call->op.same_as(builtin::shift_right()) ||
+      call->op.same_as(builtin::shift_left()) ||
+      call->op.same_as(builtin::bitwise_and()) ||
+      call->op.same_as(builtin::bitwise_or()) ||
+      call->op.same_as(builtin::bitwise_xor()))
     return a.size() == 2 && IsIntegerScalar(a[0]) && IsIntegerScalar(a[1]) &&
+           call->dtype == a[0].dtype();
+  if (call->op.same_as(builtin::bitwise_not()))
+    return a.size() == 1 && IsIntegerScalar(a[0]) &&
            call->dtype == a[0].dtype();
   if (call->op.same_as(tl::hexagon_exclusive_pointer()))
     return a.size() == 1 && call->dtype.is_handle() &&
