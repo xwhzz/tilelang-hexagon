@@ -586,6 +586,22 @@ TL_DEVICE HVX_Vector tl_panel_sum_accumulate(HVX_Vector sum, HVX_Vector bytes,
   return Q6_Vuw_vrmpyacc_VuwVubRub(sum, bytes, 0x01010101);
 }
 
+// One register of a map's stored panel, accumulated as it is produced
+// (FusePanelSumsIntoMaps): the int32 row sums of its 32 rows.
+template <typename T>
+TL_DEVICE vec_type<int32_t, 32>
+tl_panel_sum_accumulate(const vec_type<int32_t, 32> &sum,
+                        const vec_type<T, 128> &bytes, bool absolute) {
+  static_assert(sizeof(T) == 1);
+  HVX_Vector s, b;
+  __builtin_memcpy(&s, &sum, 128);
+  __builtin_memcpy(&b, &bytes, 128);
+  s = tl_panel_sum_accumulate<T>(s, b, absolute);
+  vec_type<int32_t, 32> out;
+  __builtin_memcpy(&out, &s, 128);
+  return out;
+}
+
 template <typename T>
 TL_DEVICE HVX_Vector tl_panel_sum_bias(HVX_Vector sum, int cols,
                                        bool absolute) {

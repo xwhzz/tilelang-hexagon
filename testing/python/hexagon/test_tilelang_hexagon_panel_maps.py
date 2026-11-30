@@ -168,7 +168,8 @@ def test_requant_source():
     src = _source(_requant())
     assert "tl_hvx_load_widened_nibbles(" in src and "tl_hvx_load_repeat<4, 128" in src
     assert "tl_hvx_div(" in src and "roundf(" not in src
-    assert "tl_panel_sum<true>" in src and "tl_load_nibble(" not in src
+    # The map that stores the weights also sums them (FusePanelSumsIntoMaps).
+    assert "tl_panel_sum_accumulate(" in src and "tl_panel_sum<" not in src and "tl_load_nibble(" not in src
     assert "tl_hvx_mul_round_high_bytes<int8_t>(tl_hvx_load_widened_nibbles(" in src and "*(int8_t128*)" in src
 
 
@@ -442,6 +443,52 @@ def test_panel_sums_into_one_buffer_stay_separate():
     assert len(_panel_sum_calls(_source(_sum_and_abssum(True, same_dst=True)))) == 2
 
 
+def _map_and_sums(paired, dtype="int8", *, cols=256, partial=False, overwrite=False):
+    """A byte map into a panel, then its sum (onto initial values) and its
+    magnitude sum."""
+    rows = 64
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((rows, cols), dtype),
+        Initial: T.Tensor((rows,), "int32"),
+        C: T.Tensor((rows, cols), dtype),
+        Sums: T.Tensor((rows,), "int32"),
+        L1: T.Tensor((rows,), "int32"),
+    ):
+        with T.Kernel(1):
+            w = T.alloc_shared((rows, cols), dtype)
+            s = T.alloc_shared((rows,), "int32")
+            a = T.alloc_shared((rows,), "int32")
+            T.annotate_layout({A: make_hvx_panel_layout(A, paired=paired), C: make_hvx_panel_layout(C, paired=paired)})
+            T.copy(Initial, s)
+            for r, c in T.Parallel(rows, cols // 2 if partial else cols):
+                w[r, c] = A[r, c] ^ T.Cast(dtype, 0x55)
+            if overwrite:
+                w[0, 0] = T.Cast(dtype, 1)
+            T.reduce_sum(w, s, dim=1, clear=False)
+            T.reduce_abssum(w, a, dim=1)
+            T.copy(w, C)
+            for j in T.Parallel(rows):
+                Sums[j] = s[j]
+                L1[j] = a[j]
+
+    return kernel
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_panel_sums_ride_in_the_producing_map(paired):
+    src = _source(_map_and_sums(paired))
+    assert "tl_panel_sum_accumulate(" in src and "tl_panel_sum<" not in src
+
+
+@pytest.mark.parametrize("case", ["partial", "overwrite"])
+def test_panel_sums_of_a_partly_mapped_panel_stay_separate(case):
+    # The map stores half of the panel, or a store follows it.
+    src = _source(_map_and_sums(True, partial=case == "partial", overwrite=case == "overwrite"))
+    assert "tl_panel_sum_accumulate(" not in src and len(_panel_sum_calls(src)) == 1
+
+
 def _run_standalone(tmp_path, arch, sources, main, data):
     # Standalone simulator programs supply the VTCM arena and synchronous DMA.
     header = tmp_path / "tl_templates" / "hexagon" / "dma.h"
@@ -626,3 +673,50 @@ int main(int argc, char **argv) {{
     got = np.frombuffer(data, np.int8).reshape(rows, cols)
     want = ((a.astype(np.int16) * b + np.int16(128)) >> 8).astype(np.int8)
     np.testing.assert_array_equal(got, want)
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("dtype", ["int8", "uint8"])
+def test_panel_sums_in_the_producing_map_on_simulator(arch, paired, dtype, tmp_path):
+    import tvm
+
+    rows, cols = 64, 256
+    target = tvm.target.Target({"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    source = _source(_map_and_sums(paired, dtype), target=target)
+    assert "tl_panel_sum_accumulate(" in source and "tl_panel_sum<" not in source
+    ctype = "uint8_t" if dtype == "uint8" else "int8_t"
+    main = f"""
+alignas(128) static {ctype} a[{rows * cols}], c[{rows * cols}];
+alignas(128) static int32_t initial[{rows}], sums[{rows}], l1[{rows}];
+int main(int argc, char **argv) {{
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(a, sizeof a, 1, in) != 1 || fread(initial, sizeof initial, 1, in) != 1) return 2;
+  if (kernel_kernel(a, initial, c, sums, l1)) return 3;
+  if (fwrite(c, sizeof c, 1, out) != 1 || fwrite(sums, sizeof sums, 1, out) != 1 || fwrite(l1, sizeof l1, 1, out) != 1) return 4;
+  return fclose(out);
+}}
+"""
+    rng = torch.Generator().manual_seed(11)
+    codes = torch.randint(-128, 128, (rows, cols), dtype=torch.int8, generator=rng)
+    # Bytes that map to the ends of both ranges: -128 and 127, 0 and 255.
+    codes[:, :4] = torch.tensor([-128 ^ 0x55, 127 ^ 0x55, 0x55, -1 ^ 0x55], dtype=torch.int8)
+    codes[5] = -128 ^ 0x55
+    codes = codes.to(getattr(torch, dtype))
+    initial = torch.arange(rows, dtype=torch.int32) * 1000 - 7
+    data = _run_standalone(
+        tmp_path, arch, [source], main, pack_panel(codes, 8, paired=paired).numpy().tobytes() + initial.numpy().tobytes()
+    )
+    mapped = codes ^ 0x55
+    got = unpack_panel(
+        torch.frombuffer(bytearray(data[: rows * cols]), dtype=getattr(torch, dtype)),
+        (rows, cols),
+        8,
+        signed=dtype == "int8",
+        paired=paired,
+    )
+    assert torch.equal(got.to(mapped.dtype), mapped)
+    sums = np.frombuffer(data, "<i4", 2 * rows, rows * cols).reshape(2, rows)
+    np.testing.assert_array_equal(sums[0], (mapped.int().sum(1) + initial).numpy())
+    np.testing.assert_array_equal(sums[1], mapped.int().abs().sum(1).numpy())

@@ -155,6 +155,10 @@ TVM_DLL const Op &hexagon_high_bytes();
 // in int16 arithmetic, from a128 = a * 128 (a in [-128, 255]) and int16 b.
 TVM_DLL const Op &hexagon_mul_round_high_bytes();
 TVM_DLL const Op &hexagon_panel_sum();
+// tl_panel_sum_accumulate(sum, bytes, absolute): sum (int32x32) plus the
+// four-byte row sums of one 128-byte panel register (int8 or uint8), of the
+// magnitudes when absolute; a signed byte x counts as x + 128.
+TVM_DLL const Op &hexagon_panel_sum_accumulate();
 // tl_hvx_load_interleave<2, lanes, aligned>(ptr, stride): lane l is
 // ptr[(l % 2) * stride + l / 2], two runs interleaved; aligned: both runs.
 TVM_DLL const Op &hexagon_load_interleave();

@@ -19,7 +19,7 @@ from tvm.target import Target
 
 import tilelang
 from tilelang.hexagon.transform.hmx_requant import fuse_hmx_requant
-from tilelang.hexagon.transform.panel_reduce import forward_panel_reductions, fuse_panel_sums
+from tilelang.hexagon.transform.panel_reduce import forward_panel_reductions, fuse_panel_sums, fuse_panel_sums_into_maps
 from tilelang.backend.pass_pipeline.pipeline_utils import (
     LayoutVisual,
     allow_vectorize,
@@ -171,6 +171,8 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.hexagon.transform.HoistBroadcastScalars()(mod)
     mod = tilelang.hexagon.transform.InterleaveMaps()(mod)
     mod = tilelang.hexagon.transform.BatchMapLoads()(mod)
+    # After the map's own scheduling passes, which expect one store a body.
+    mod = fuse_panel_sums_into_maps(mod)
 
     mod = tilelang.transform.MergeIfStmt()(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)

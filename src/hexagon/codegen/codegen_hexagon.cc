@@ -86,6 +86,8 @@ const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
        "hvx_lanes.h", false, false, false, -1, 1},
       {tl::hexagon_panel_sum(), "tl_panel_sum", "hvx_reduce.h", false, false,
        false, -1, 1},
+      {tl::hexagon_panel_sum_accumulate(), "tl_panel_sum_accumulate",
+       "hvx_reduce.h", false},
       {tl::hexagon_fabs(), "tl_hvx_fabs", "hvx_math.h", false},
       {tl::hexagon_exp_fast(), "tl_hvx_exp_fast", "hvx_math.h", false},
       {tl::hexagon_exp2_fast(), "tl_hvx_exp2_fast", "hvx_math.h", false},
