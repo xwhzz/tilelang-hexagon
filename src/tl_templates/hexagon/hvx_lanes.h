@@ -377,9 +377,10 @@ TL_DEVICE vec_type<int16_t, 128> tl_vec_max(const vec_type<int16_t, 128> &a,
 // columns of each row, then look up their signed or unsigned halfword values:
 // vlut16 returns the even and the odd lanes (tl_hvx_dealt_h128). The selector
 // is separate so that adjacent windows share the register and its shuffles.
+// A nonzero `shift` looks up the values shifted left by it, for free.
 template <typename T>
-TL_DEVICE tl_hvx_dealt_h128 tl_hvx_load_widened_nibbles(const T *base,
-                                                        int high) {
+TL_DEVICE tl_hvx_dealt_h128 tl_hvx_load_widened_nibbles(const T *base, int high,
+                                                        int shift = 0) {
   struct Table {
     int16_t values[64]{};
     constexpr Table() {
@@ -391,6 +392,8 @@ TL_DEVICE tl_hvx_dealt_h128 tl_hvx_load_widened_nibbles(const T *base,
   };
   alignas(128) static constexpr Table table{};
   HVX_Vector lut = *reinterpret_cast<const HVX_Vector *>(&table);
+  if (shift)
+    lut = Q6_Vh_vasl_VhR(lut, shift);
   // vlut16 reads the low four bits of each index byte.
   HVX_Vector low = *reinterpret_cast<const HVX_Vector *>(base);
   HVX_Vector top = Q6_Vuh_vlsr_VuhR(low, 4);
@@ -408,6 +411,50 @@ template <typename Byte>
 TL_DEVICE vec_type<Byte, 128> tl_hvx_high_bytes(const tl_hvx_dealt_h128 &x) {
   static_assert(sizeof(Byte) == 1);
   HVX_Vector packed = Q6_Vb_vshuffo_VbVb(x.odd, x.even);
+  vec_type<Byte, 128> out;
+  __builtin_memcpy(&out, &packed, sizeof(out));
+  return out;
+}
+
+// The bytes of (a * b + 128) >> 8, from a128 = a * 128 (a a value of at most
+// eight bits, in [-128, 255]) and any int16 b. vmpy:<<1:rnd:sat rounds the high
+// halfword of 2 * a128 * b = 256 * a * b: (256ab + 2^15) >> 16 equals
+// (ab + 128) >> 8 and never saturates (|256ab| <= 2^31 - 2^23). Its low byte is
+// the byte of the int16 arithmetic, which wraps the same value modulo 2^16.
+// One multiply per register and no add.
+template <typename Byte>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_mul_round_high_bytes(const tl_hvx_dealt_h128 &a128,
+                            const tl_hvx_dealt_h128 &b) {
+  static_assert(sizeof(Byte) == 1);
+  HVX_Vector even = Q6_Vh_vmpy_VhVh_s1_rnd_sat(a128.even, b.even);
+  HVX_Vector odd = Q6_Vh_vmpy_VhVh_s1_rnd_sat(a128.odd, b.odd);
+  HVX_Vector packed = Q6_Vb_vshuffe_VbVb(odd, even);
+  vec_type<Byte, 128> out;
+  __builtin_memcpy(&out, &packed, sizeof(out));
+  return out;
+}
+template <typename Byte, typename V, tl_if_h128<V> = 0>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_mul_round_high_bytes(const tl_hvx_dealt_h128 &a128, const V &b) {
+  return tl_hvx_mul_round_high_bytes<Byte>(a128, tl_hvx_dealt_h128::from(b));
+}
+template <typename Byte, typename V, tl_if_h128<V> = 0>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_mul_round_high_bytes(const V &a128, const tl_hvx_dealt_h128 &b) {
+  return tl_hvx_mul_round_high_bytes<Byte>(tl_hvx_dealt_h128::from(a128), b);
+}
+template <typename Byte>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_mul_round_high_bytes(const vec_type<int16_t, 128> &a128,
+                            const vec_type<int16_t, 128> &b) {
+  static_assert(sizeof(Byte) == 1);
+  HVX_VectorPair a, c;
+  __builtin_memcpy(&a, &a128, sizeof(a));
+  __builtin_memcpy(&c, &b, sizeof(c));
+  HVX_Vector lo = Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(a), Q6_V_lo_W(c));
+  HVX_Vector hi = Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_hi_W(a), Q6_V_hi_W(c));
+  HVX_Vector packed = Q6_Vb_vpacke_VhVh(hi, lo);
   vec_type<Byte, 128> out;
   __builtin_memcpy(&out, &packed, sizeof(out));
   return out;

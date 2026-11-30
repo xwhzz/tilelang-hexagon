@@ -169,7 +169,7 @@ def test_requant_source():
     assert "tl_hvx_load_widened_nibbles(" in src and "tl_hvx_load_repeat<4, 128" in src
     assert "tl_hvx_div(" in src and "roundf(" not in src
     assert "tl_panel_sum<true>" in src and "tl_load_nibble(" not in src
-    assert "tl_hvx_high_bytes<int8_t>" in src and "*(int8_t128*)" in src
+    assert "tl_hvx_mul_round_high_bytes<int8_t>(tl_hvx_load_widened_nibbles(" in src and "*(int8_t128*)" in src
 
 
 @pytest.mark.parametrize("dtype", ["uint4", "int4"])
@@ -179,6 +179,57 @@ def test_panel_map_source(dtype, paired, per_row):
     src = _source(_map(dtype, paired, per_row))
     assert "tl_hvx_load_widened_nibbles(" in src and "tl_hvx_load_repeat<4, 128" in src
     assert "*(int8_t128*)" in src and "tl_load_nibble(" not in src
+
+
+def _rounded_products(dtype, rounding=128, shift=8, panel=True):
+    """Cast(int8, (int16(a) * b + rounding) >> shift): a nibble panel times
+    per-row factors of eight columns, or plain 8-bit and int16 matrices."""
+    rows, cols = 64, 128
+    b_shape = (cols // 8, rows) if panel else (rows, cols)
+
+    @T.prim_func
+    def kernel(A: T.Tensor((rows, cols), dtype), B: T.Tensor(b_shape, "int16"), C: T.Tensor((rows, cols), "int8")):
+        with T.Kernel(1):
+            if panel:
+                T.annotate_layout({A: make_hvx_panel_layout(A), C: make_hvx_panel_layout(C, paired=True)})
+            for r, c in T.Parallel(rows, cols):
+                b = B[c // 8, r] if panel else B[r, c]
+                C[r, c] = T.Cast("int8", (T.Cast("int16", A[r, c]) * b + T.int16(rounding)) >> shift)
+
+    return kernel
+
+
+@pytest.mark.parametrize("dtype", ["int4", "uint4", "int8", "uint8"])
+def test_rounded_byte_products_use_one_multiply(dtype):
+    src = _source(_rounded_products(dtype, panel=dtype.endswith("4")))
+    assert "tl_hvx_mul_round_high_bytes<int8_t>(" in src and "tl_hvx_high_bytes" not in src
+    if dtype.endswith("4"):
+        # The lookup table holds the nibble values times 128.
+        assert "tl_hvx_load_widened_nibbles(" in src and ", 7)," in src
+
+
+@pytest.mark.parametrize("rounding, shift", [(127, 8), (128, 7), (0, 8)])
+def test_other_rounded_shifts_keep_high_bytes(rounding, shift):
+    src = _source(_rounded_products("int4", rounding, shift))
+    assert "tl_hvx_mul_round_high_bytes" not in src
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_rounded_products_of_a_bound_byte(overwrite):
+    rows, cols = 64, 128
+
+    @T.prim_func
+    def kernel(A: T.Tensor((rows, cols), "int8"), B: T.Tensor((rows, cols), "int16"), C: T.Tensor((rows, cols), "int8")):
+        with T.Kernel(1):
+            for r, c in T.Parallel(rows, cols):
+                a = T.Cast("int16", A[r, c])
+                if overwrite:
+                    A[r, c] = T.int8(0)
+                C[r, c] = T.Cast("int8", (a * B[r, c] + T.int16(128)) >> 8)
+
+    src = _source(kernel)
+    # The product recomputes the bound value, unless the loop writes what it read.
+    assert ("tl_hvx_mul_round_high_bytes<int8_t>(" in src) == (not overwrite)
 
 
 def test_group_of_24_repeats_word_factors_across_four_registers():
@@ -475,7 +526,9 @@ int main(int argc, char **argv) {
 
 @SIMULATOR
 @pytest.mark.parametrize("arch", ["v73", "v79"])
-@pytest.mark.parametrize("case", ["int4-high-bytes", "uint4-narrow", "int4-narrow-paired", "uint4-float"])
+@pytest.mark.parametrize(
+    "case", ["int4-high-bytes", "uint4-narrow", "int4-narrow-paired", "uint4-float", "int4-round", "uint4-round-paired"]
+)
 def test_widened_nibble_maps_on_simulator(arch, case, tmp_path):
     """Widened nibbles in each consumer: high bytes, a narrowing cast and a float cast."""
     import tvm
@@ -492,6 +545,8 @@ def test_widened_nibble_maps_on_simulator(arch, case, tmp_path):
                 v = T.Cast("int16", A[r, c])
                 if case == "int4-high-bytes":
                     C[r, c] = T.Cast("int8", (v * B[c // 8, r] - T.int16(77)) >> 8)
+                elif "round" in case:
+                    C[r, c] = T.Cast("int8", (v * B[c // 8, r] + T.int16(128)) >> 8)
                 elif case == "uint4-float":
                     C[r, c] = T.Cast("int8", T.Cast("float32", A[r, c]) * T.float32(-3) + T.Cast("float32", B[c // 8, r] % T.int16(5)))
                 else:
@@ -500,6 +555,7 @@ def test_widened_nibble_maps_on_simulator(arch, case, tmp_path):
     target = tvm.target.Target({"kind": "hexagon", "mcpu": f"hexagon{arch}"})
     source = _source(kernel, target=target)
     assert "tl_hvx_load_widened_nibbles(" in source
+    assert ("tl_hvx_mul_round_high_bytes" in source) == ("round" in case)
     main = f"""
 alignas(128) static int8_t a[{rows * cols // 2}], c[{rows * cols}];
 alignas(128) static int16_t b[{cols // 8 * rows}];
@@ -515,14 +571,58 @@ int main(int argc, char **argv) {{
     lo, hi = (-8, 8) if dtype == "int4" else (0, 16)
     codes = rng.integers(lo, hi, (rows, cols))
     factors = rng.integers(-4064, 4065, (cols // 8, rows)).astype(np.int16)
+    if "round" in case:
+        # Products that wrap int16, and the extreme factors.
+        factors = rng.integers(-32768, 32768, (cols // 8, rows)).astype(np.int16)
+        factors[0, :4] = [-32768, 32767, -1, 0]
     data = _run_standalone(tmp_path, arch, [source], main, pack_panel(torch.from_numpy(codes), 4).numpy().tobytes() + factors.tobytes())
     got = unpack_panel(torch.frombuffer(bytearray(data), dtype=torch.int8), (rows, cols), 8, signed=True, paired=paired).numpy()
     v = codes.astype(np.int16)
     f = factors.T.repeat(8, axis=1)
     if case == "int4-high-bytes":
         want = ((v * f - np.int16(77)) >> 8).astype(np.int8)
+    elif "round" in case:
+        # The int16 arithmetic of the kernel, which wraps.
+        want = ((v * f + np.int16(128)) >> 8).astype(np.int8)
     elif case == "uint4-float":
         want = (codes.astype(np.float32) * np.float32(-3) + np.mod(f, 5).astype(np.float32)).astype(np.int8)
     else:
         want = ((v ^ f) + v * np.int16(3)).astype(np.int8)
+    np.testing.assert_array_equal(got, want)
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+@pytest.mark.parametrize("dtype", ["int8", "uint8"])
+def test_rounded_byte_products_on_simulator(arch, dtype, tmp_path):
+    """Cast(int8, (int16(a) * b + 128) >> 8) for 8-bit a in plain row-major buffers."""
+    import tvm
+
+    rows, cols = 64, 128
+    target = tvm.target.Target({"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    source = _source(_rounded_products(dtype, panel=False), target=target)
+    assert "tl_hvx_mul_round_high_bytes<int8_t>(" in source
+    ctype = "uint8_t" if dtype == "uint8" else "int8_t"
+    main = f"""
+alignas(128) static {ctype} a[{rows * cols}];
+alignas(128) static int16_t b[{rows * cols}];
+alignas(128) static int8_t c[{rows * cols}];
+int main(int argc, char **argv) {{
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(a, sizeof a, 1, in) != 1 || fread(b, sizeof b, 1, in) != 1) return 2;
+  if (kernel_kernel(a, b, c)) return 3;
+  if (fwrite(c, sizeof c, 1, out) != 1) return 4;
+  return fclose(out);
+}}
+"""
+    rng = np.random.default_rng(5)
+    lo, hi = (-128, 128) if dtype == "int8" else (0, 256)
+    a = rng.integers(lo, hi, (rows, cols)).astype(dtype)
+    b = rng.integers(-32768, 32768, (rows, cols)).astype(np.int16)
+    # The extremes of both operands, whose products wrap int16.
+    a[0, :4] = [lo, hi - 1, lo, hi - 1]
+    b[0, :4] = [-32768, -32768, 32767, 32767]
+    data = _run_standalone(tmp_path, arch, [source], main, a.tobytes() + b.tobytes())
+    got = np.frombuffer(data, np.int8).reshape(rows, cols)
+    want = ((a.astype(np.int16) * b + np.int16(128)) >> 8).astype(np.int8)
     np.testing.assert_array_equal(got, want)
