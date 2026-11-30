@@ -217,8 +217,10 @@ def test_worker_budget_keeps_global_and_private_arena_alignment(sync, capacity, 
             g1 = T.alloc_global((65,), "float32", scope="global.vtcm")
             s = T.alloc_shared((64,), "float32")
             T.copy(A[w, :], s)
-            g0[w] = s[0]
-            g1[w] = s[1]
+            # Not s[0] and s[1]: a scalar read would keep s on the stack
+            # (KeepScalarBuffersOnStack), and the programs would need no arena.
+            g0[w] = A[w, 0]
+            g1[w] = A[w, 1]
             if sync:
                 T.sync_grid()
             T.copy(s, B[w, :])

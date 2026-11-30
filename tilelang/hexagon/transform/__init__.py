@@ -6,6 +6,7 @@ from .hoist_broadcast_scalars import HoistBroadcastScalars as HoistBroadcastScal
 from .batch_map_loads import BatchMapLoads as BatchMapLoads
 from .narrow_lane_compares import NarrowLaneCompares as NarrowLaneCompares
 from .merge_broadcast_strips import MergeBroadcastStrips as MergeBroadcastStrips
+from .stack_scalar_buffers import KeepScalarBuffersOnStack as KeepScalarBuffersOnStack
 
 
 def LowerKernelLaunch():

@@ -157,6 +157,9 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
     mod = tilelang.hexagon.transform.MarkUnwrittenDMASources()(mod)
 
+    # Small shared buffers the scalar core reads stay out of VTCM, where each
+    # scalar load stalls.
+    mod = tilelang.hexagon.transform.KeepScalarBuffersOnStack()(mod)
     # The shared buffers of a tile program become one VTCM arena. Every buffer
     # starts on a whole HVX vector (128 bytes), HMX operands on the alignment
     # their instruction declares, and a DMA buffer stays live until the wait

@@ -576,7 +576,8 @@ def _make_vector(op, n, src_dtype, dst_dtype):
 def test_a_vector_is_one_row():
     source = _source(_make_vector("sum", 300, "float32", "float32"))
     assert (
-        "tl_hvx_reduce_rows<TL_REDUCE_SUM, float, false>((&(((float*)dst)[0])), (&(((float*)src)[0])), 1, 300, 300, 1, (bool)1);" in source
+        # dst, read as a scalar, is on the stack (KeepScalarBuffersOnStack).
+        "tl_hvx_reduce_rows<TL_REDUCE_SUM, float, false>((&(dst[0])), (&(src[0])), 1, 300, 300, 1, (bool)1);" in source
     )
 
 
