@@ -102,6 +102,36 @@ def flash_stamp(clock, phase: str = ""):
 
 
 @T.macro
+def flash_softmax(bf, hq, kb, base, R: int, HD: int, first_block_init: bool = False):
+    """Query head hq's online softmax over key block kb: bf.s's scores (in
+    base 2) into probabilities bf.p, and the running max bf.m, sum bf.ls and
+    output bf.acc_o rescaled."""
+    # Causal: the chunk's own positions are visible to the
+    # rows at or after them.
+    if kb * KEYS + KEYS - 1 > base:
+        for i, j in T.Parallel(R, KEYS):
+            bf.s[i, j] = T.if_then_else(kb * KEYS + j <= base + i, bf.s[i, j], T.float16(NEG16))
+    T.reduce_max(bf.s, bf.rmax, dim=1)
+    for i in T.Parallel(R):
+        if not first_block_init or kb > 0:
+            bf.rmax[i] = T.max(bf.m[hq, i], bf.rmax[i])
+            bf.alpha[i] = T.exp2(bf.m[hq, i] - bf.rmax[i])
+        bf.m[hq, i] = bf.rmax[i]
+        # The maxima of fp16 scores are fp16.
+        bf.mh[i] = T.Cast("float16", bf.rmax[i])
+    for i, j in T.Parallel(R, KEYS):
+        bf.p[i, j] = T.exp2(bf.s[i, j] - bf.mh[i])
+    T.reduce_sum(bf.p, bf.rsum, dim=1)
+    if first_block_init and kb == 0:
+        T.copy(bf.rsum, bf.ls[hq, :])
+    else:
+        for i in T.Parallel(R):
+            bf.ls[hq, i] = bf.ls[hq, i] * bf.alpha[i] + bf.rsum[i]
+        for i, d in T.Parallel(R, HD):
+            bf.acc_o[hq, i, d] = bf.acc_o[hq, i, d] * bf.alpha[i]
+
+
+@T.macro
 def flash_kv_head(
     bf, ai, kvh, g, base, blocks, R: int, HD: int, group: int, max_pos: int, cooperative: bool, clock=None, first_block_init: bool = False
 ):
@@ -128,29 +158,7 @@ def flash_kv_head(
             flash_stamp(clock)
             T.gemm(bf.q[g, hq * R : (hq + 1) * R, :], bf.kblk, bf.s, transpose_B=True, clear_accum=True)
             flash_stamp(clock, "QK GEMM")
-            # Causal: the chunk's own positions are visible to the
-            # rows at or after them.
-            if kb * KEYS + KEYS - 1 > base:
-                for i, j in T.Parallel(R, KEYS):
-                    bf.s[i, j] = T.if_then_else(kb * KEYS + j <= base + i, bf.s[i, j], T.float16(NEG16))
-            T.reduce_max(bf.s, bf.rmax, dim=1)
-            for i in T.Parallel(R):
-                if not first_block_init or kb > 0:
-                    bf.rmax[i] = T.max(bf.m[hq, i], bf.rmax[i])
-                    bf.alpha[i] = T.exp2(bf.m[hq, i] - bf.rmax[i])
-                bf.m[hq, i] = bf.rmax[i]
-                # The maxima of fp16 scores are fp16.
-                bf.mh[i] = T.Cast("float16", bf.rmax[i])
-            for i, j in T.Parallel(R, KEYS):
-                bf.p[i, j] = T.exp2(bf.s[i, j] - bf.mh[i])
-            T.reduce_sum(bf.p, bf.rsum, dim=1)
-            if first_block_init and kb == 0:
-                T.copy(bf.rsum, bf.ls[hq, :])
-            else:
-                for i in T.Parallel(R):
-                    bf.ls[hq, i] = bf.ls[hq, i] * bf.alpha[i] + bf.rsum[i]
-                for i, d in T.Parallel(R, HD):
-                    bf.acc_o[hq, i, d] = bf.acc_o[hq, i, d] * bf.alpha[i]
+            flash_softmax(bf, hq, kb, base, R, HD, first_block_init)
             flash_stamp(clock, "softmax")
             T.gemm(bf.p, bf.vblk, bf.acc_o[hq, :, :], clear_accum=kb == 0 if first_block_init else False)
             flash_stamp(clock, "PV GEMM")
