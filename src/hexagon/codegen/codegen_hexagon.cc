@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,7 +56,7 @@ struct HexagonBuiltin {
   int template_args = 0;
 };
 
-const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
+const std::vector<HexagonBuiltin> &HexagonBuiltins() {
   // Built on first use: the Ops are registered by static initializers in
   // other translation units.
   static const std::vector<HexagonBuiltin> builtins = {
@@ -140,7 +141,11 @@ const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
        "hvx_gemm.h", false, false, false, -1, 10},
       {tl::hexagon_exclusive_pointer(), "tl_exclusive", "common.h", false},
   };
-  for (const auto &builtin : builtins) {
+  return builtins;
+}
+
+const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
+  for (const auto &builtin : HexagonBuiltins()) {
     if (call->op.same_as(builtin.op))
       return &builtin;
   }
@@ -751,11 +756,71 @@ void CodeGenTileLangHexagon::PrintType(DataType t,
   LOG(FATAL) << "Cannot convert type " << t << " to Hexagon C type";
 }
 
+void CodeGenTileLangHexagon::ReserveHexagonNames(const PrimFunc &f) {
+  ReserveKeywordsAsUnique();
+  auto reserve = [this](const char *names) {
+    std::istringstream words(names);
+    for (std::string name; words >> name;)
+      name_supply_->ReserveName(name);
+  };
+  // The kernel is C++: a variable named `new` or `this` does not compile.
+  reserve("alignas alignof and and_eq asm auto bitand bitor bool catch char8_t "
+          "char16_t char32_t class compl concept const consteval constexpr "
+          "constinit const_cast co_await co_return co_yield decltype delete "
+          "dynamic_cast explicit export false friend inline mutable namespace "
+          "new noexcept not not_eq nullptr operator or or_eq private "
+          "protected public reinterpret_cast requires signed sizeof static "
+          "static_assert static_cast template this thread_local throw true "
+          "try typeid typename using virtual volatile wchar_t xor xor_eq");
+  // The types the codegen prints (PrintType) and the templates use: a
+  // variable named `half` shadows the type, and the next `half x = ...` in its
+  // scope does not parse. tl_templates/hexagon/common.h defines `half`, and
+  // `<T>N` for each of these scalar types and lane counts (TL_DEFINE_VEC).
+  static const char *const kVectorScalars[] = {
+      "float",   "half",    "double",   "int8_t",   "int16_t", "int32_t",
+      "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t"};
+  for (const char *scalar : kVectorScalars) {
+    name_supply_->ReserveName(scalar);
+    for (int lanes = 2; lanes <= 128; lanes *= 2)
+      name_supply_->ReserveName(std::string(scalar) + std::to_string(lanes));
+  }
+  reserve("size_t ptrdiff_t intptr_t uintptr_t std vec_type tl_mask_lane "
+          "HVX_Vector HVX_VectorPair HVX_VectorPred HVX_UVector "
+          "HVX_UVectorPair tl_hvx_u32 tl_hvx_uvector tl_hvx_vec tl_hvx_reg "
+          "tl_hvx_lanes tl_hvx_lanes_of tl_if_h128 tl_worker_fn");
+  // The template functions and macros the codegen prints: the builtins', and
+  // those it prints itself.
+  for (const HexagonBuiltin &builtin : HexagonBuiltins())
+    name_supply_->ReserveName(builtin.function);
+  reserve("tl_cooperative_checkpoint tl_cooperative_dma_scope "
+          "tl_cooperative_parallel_for tl_escape tl_exclusive tl_grid_sync "
+          "tl_hexagon_dma_async_context tl_hexagon_dma_compact_commit "
+          "tl_hexagon_dma_compact_load_context tl_hexagon_dma_compact_submit "
+          "tl_hexagon_dma_compact_wait tl_hmx_worker_scope tl_hvx_div "
+          "tl_hvx_vec_loadu tl_hvx_vec_storeu tl_load_nibble tl_parallel_for "
+          "tl_vec_max tl_vec_min tl_vec_opaque tl_vec_ramp tl_vec_select "
+          "tl_vtcm_arena tl_vtcm_shared_high_water tl_vtcm_worker_arenas "
+          "tl_worker_scope TL_OK TL_ERR_VTCM TL_ERR_HMX TL_ERR_DMA "
+          "TL_ERR_GRID TL_ERR_RESOURCE TL_REDUCE_SUM TL_REDUCE_MAX "
+          "TL_REDUCE_MIN");
+  // And the external functions the kernel calls by name.
+  tirx::PostOrderVisit(f->body, [this](const ffi::ObjectRef &node) {
+    const auto *call = node.as<CallNode>();
+    if (call && !call->args.empty() &&
+        (call->op.same_as(builtin::call_extern()) ||
+         call->op.same_as(builtin::call_pure_extern()))) {
+      if (const auto *name = call->args[0].as<StringImmNode>())
+        name_supply_->ReserveName(name->value);
+    }
+  });
+}
+
 void CodeGenTileLangHexagon::AddFunction(const PrimFunc &f) {
-  // Clear previous generated state and reserve keywords.
+  // Clear previous generated state and reserve the names the generated code
+  // relies on.
   this->InitFuncState(f);
   vector_row_exclusions_.clear();
-  ReserveKeywordsAsUnique();
+  ReserveHexagonNames(f);
   arena_bound_ = false;
   // Lay out the global.vtcm buffers from the VTCM base, in order.
   grid_offsets_.clear();

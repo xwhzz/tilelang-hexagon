@@ -82,6 +82,13 @@ protected:
   void EmitPreamble_(std::ostream &os) const final;
 
 private:
+  /*!
+   * \brief Reserve the C++ keywords, the type names the Hexagon templates
+   * define and the helpers the kernel calls, so that no TIR variable is
+   * printed under one of them and shadows it.
+   */
+  void ReserveHexagonNames(const PrimFunc &f);
+
   /*! \brief names of the kernel functions emitted in this module */
   ffi::Array<ffi::String> function_names_;
 
