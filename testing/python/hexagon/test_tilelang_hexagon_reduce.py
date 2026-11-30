@@ -486,18 +486,14 @@ def test_int32_reduces_into_int8(op):
 
 
 @DEVICE
-@pytest.mark.parametrize(
-    ("op", "cols", "sign"), [("min", 127, 1), ("max", 129, -1)]
-)
+@pytest.mark.parametrize(("op", "cols", "sign"), [("min", 127, 1), ("max", 129, -1)])
 def test_narrow_integer_row_extrema_ignore_widened_source_tail(op, cols, sign):
     import torch
 
     values = sign * (7 + torch.arange(4)[:, None] + torch.arange(cols)[None, :] % 19)
     values = values.to(torch.int16)
     initial = torch.zeros((4,), dtype=torch.int8)
-    kernel = tilelang.compile(
-        _make(op, (4, cols), 1, "int16", "int8"), out_idx=[2], target="hexagon"
-    )
+    kernel = tilelang.compile(_make(op, (4, cols), 1, "int16", "int8"), out_idx=[2], target="hexagon")
     try:
         result = kernel(values, initial)
         reduced = values.amin(dim=1) if op == "min" else values.amax(dim=1)
