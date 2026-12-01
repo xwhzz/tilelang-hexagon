@@ -177,6 +177,22 @@ private:
   /*! \brief modular arithmetic of vector access offsets */
   arith::Analyzer analyzer_;
 
+  // Compute loop nests of a worker print as functions of their own
+  // (OutlineLoop): a worker is one lambda, whose register allocation and
+  // scheduling otherwise span every phase of the program.
+  bool outline_ = true;
+  bool in_outlined_ = false;
+  std::string function_symbol_;
+  // Pointers that are objects of their own in the worker: tl_exclusive
+  // bindings and stack arrays.
+  std::unordered_set<const tirx::VarNode *> exclusive_vars_;
+  // Pointer bindings of the function, by variable.
+  std::unordered_map<const tirx::VarNode *, PrimExpr> pointer_values_;
+  // Print `op` as a call to a new noinline function, if it is a compute nest
+  // that can be. Returns whether it did.
+  bool OutlineLoop(const ForNode *op);
+  bool IsExclusive(const tirx::VarNode *var) const;
+
   template <typename T>
   inline void PrintTernaryCondExpr(const T *op, const char *compare,
                                    std::ostream &os); // NOLINT(*)

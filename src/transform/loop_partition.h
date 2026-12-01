@@ -50,6 +50,14 @@ Fragment PlanLoopPartition(const For &op, int vectorize_size,
 For PragmaUnrollLoop(For stmt);
 
 /*!
+ * \brief Annotate the outermost loops of a lowered nest with `key`: the loop
+ * itself, or each loop of a sequence (a main loop and its tail). A marker of
+ * the nest (hexagon.outline) moves this way to the loops a parallel loop or
+ * a removed unit loop leaves.
+ */
+Stmt MarkLoweredNest(const Stmt &stmt, const char *key, const ffi::Any &value);
+
+/*!
  * \brief Lower a parallel loop by partitioning and vectorizing it.
  *
  * This function combines PartitionLoop and VectorizeLoop into a single

@@ -35,6 +35,8 @@
 
 #include "../op/builtin.h"
 #include "common/attr.h"
+#include "hexagon/op/builtin.h"
+#include "loop_partition.h"
 #include "tir/transforms/ir_utils.h"
 
 namespace tvm {
@@ -183,7 +185,9 @@ private:
       String thread_tag = op->thread_binding.value()->thread_tag;
       body = MakeLaunchThread(min, extent, op->loop_var, thread_tag, body);
     } else if (is_unit_loop) {
-      // Case 2. Unit loop
+      // Case 2. Unit loop. A codegen marker of the nest moves to its loops.
+      if (auto outline = op->annotations.Get(attr::kHexagonOutline))
+        return MarkLoweredNest(body, attr::kHexagonOutline, outline.value());
       return body;
     } else {
       // Case 3. An ordinary loop
@@ -205,13 +209,13 @@ private:
     if (annotations.empty()) {
       return true;
     }
-    if (annotations.size() == 1) {
-      auto it = annotations.find(tirx::attr::pragma_unroll_explicit);
-      if (it != annotations.end()) {
-        return true;
-      }
+    // A codegen marker (hexagon.outline) moves to the unit loop's body.
+    for (const auto &[key, value] : annotations) {
+      if (key != tirx::attr::pragma_unroll_explicit &&
+          key != attr::kHexagonOutline)
+        return false;
     }
-    return false;
+    return true;
   }
 
   // Whether `stmt` contains a `tl.loop_break` call. Used to prevent unit-loop

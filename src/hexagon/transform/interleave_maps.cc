@@ -415,13 +415,14 @@ private:
     Array<PrimExpr> group;
     if (loop->annotations.count(attr::kHexagonGroupDiv)) {
       loop.CopyOnWrite()->annotations.erase(attr::kHexagonGroupDiv);
-      if (native_registers_ && !in_volatile_scope_ && loop->annotations.empty())
+      if (native_registers_ && !in_volatile_scope_ &&
+          !HasLoopConstraints(loop->annotations))
         group = GroupedDivOperands(loop, parameters_);
     }
     if (int count = MapUnrollCount(loop->body)) {
       loop.CopyOnWrite()->annotations.Set(attr::kHexagonUnrollCount,
                                           Integer(count));
-    } else if (simple_maps_ && loop->annotations.empty() &&
+    } else if (simple_maps_ && !HasLoopConstraints(loop->annotations) &&
                SimpleHalfMap(loop, slices_).Matches()) {
       loop.CopyOnWrite()->annotations.Set(
           attr::kHexagonDisableSoftwarePipelining, Integer(1));

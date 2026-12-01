@@ -30,6 +30,11 @@ constexpr const char *kHexagonCooperative = "hexagon.cooperative";
 // loop unroll_count). Set by InterleaveMaps.
 constexpr const char *kHexagonUnrollCount = "hexagon.unroll_count";
 
+// Print this compute loop nest as a noinline function of its own, with what it
+// uses from outside as parameters (codegen OutlineLoop): it then gets its own
+// register allocation, apart from the rest of a large tile program.
+constexpr const char *kHexagonOutline = "hexagon.outline";
+
 // Unconstrained parallel FP32 division is eligible for grouped register
 // scheduling.
 constexpr const char *kHexagonGroupDiv = "hexagon.group_div";
@@ -40,6 +45,18 @@ constexpr const char *kHexagonDisableSoftwarePipelining =
     "hexagon.disable_software_pipelining";
 
 } // namespace attr
+
+// Whether loop annotations constrain the loop's transforms: any annotation
+// other than a codegen marker (attr::kHexagonOutline), which the transforms
+// keep on the loops they rebuild.
+template <typename Annotations>
+inline bool HasLoopConstraints(const Annotations &annotations) {
+  for (const auto &entry : annotations) {
+    if (entry.first != attr::kHexagonOutline)
+      return true;
+  }
+  return false;
+}
 
 // Hexagon User-DMA. A tile program owns one queue of descriptors, completed in
 // commit groups like cp.async groups: T.dma_copy is submits plus one commit,

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -33,6 +34,8 @@ namespace codegen {
 using namespace ffi;
 
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.hexagon_disable_dma_load_only", Bool);
+// Print loops marked hexagon.outline in place, as if unmarked.
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.hexagon_disable_outline", Bool);
 
 namespace {
 
@@ -619,6 +622,68 @@ private:
   }
 };
 
+// A loop nest that only computes on memory: no DMA, HMX, cache, sync or
+// external call, no VTCM arena or tile program of its own, nothing that
+// returns a status. Hexagon's vector helpers (hvx_math.h, hvx_lanes.h,
+// hvx_reduce.h, crouton.h, hvx_gemm.h) inline into it.
+bool IsComputeNest(const ForNode *loop) {
+  bool compute = true;
+  PostOrderVisit(GetRef<Stmt>(loop), [&](const ObjectRef &node) {
+    if (const auto *inner = node.as<ForNode>()) {
+      compute &= !IsWorkerLoop(inner);
+    } else if (const auto *attr = node.as<AttrStmtNode>()) {
+      compute &= attr->attr_key != tl::attr::kTileProgramScope &&
+                 attr->attr_key != tirx::attr::pragma_import_c;
+    } else if (const auto *alloc = node.as<AllocBufferNode>()) {
+      std::string scope = GetPtrStorageScope(alloc->buffer->data);
+      compute &= !IsSharedScope(scope) && scope != tl::hexagon::kGridVTCMScope;
+    } else if (node.as<AssertStmtNode>()) {
+      compute = false;
+    } else if (const auto *call = node.as<CallNode>()) {
+      if (const HexagonBuiltin *builtin = FindHexagonBuiltin(call)) {
+        compute &= !builtin->uses_hmx && !builtin->on_dma_queue &&
+                   !builtin->returns_status &&
+                   !call->op.same_as(tl::hexagon_exclusive_pointer());
+      } else if (!call->op.as<OpNode>() || call->op.same_as(tl::sync_grid()) ||
+                 call->op.same_as(tl::hexagon_dma_queue()) ||
+                 SideEffect(GetRef<PrimExpr>(call)) >
+                     CallEffectKind::kReadState) {
+        compute = false;
+      }
+    }
+  });
+  return compute;
+}
+
+// A pointer computed from other pointers and integers alone, which a function
+// can form again from them: no memory read but the address of an element.
+class PointerArithmetic : public tirx::ExprVisitor {
+public:
+  bool Check(const PrimExpr &value) {
+    VisitExpr(value);
+    return pure_;
+  }
+
+private:
+  bool pure_ = true;
+  void VisitExpr_(const BufferLoadNode *op) final { pure_ = false; }
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::address_of())) {
+      const auto *load = op->args[0].as<BufferLoadNode>();
+      if (!load) {
+        pure_ = false;
+        return;
+      }
+      for (const PrimExpr &index : load->indices)
+        VisitExpr(index);
+      return;
+    }
+    pure_ &= op->op.same_as(builtin::handle_add_byte_offset()) ||
+             op->op.same_as(builtin::reinterpret());
+    ExprVisitor::VisitExpr_(op);
+  }
+};
+
 } // namespace
 
 CodeGenTileLangHexagon::CodeGenTileLangHexagon() {}
@@ -631,6 +696,9 @@ void CodeGenTileLangHexagon::CheckManagedCalls(const IRModule &module) {
       break;
     }
   }
+  outline_ = !tvm::transform::PassContext::Current()
+                  ->GetConfig<Bool>("tl.hexagon_disable_outline", Bool(false))
+                  .value();
   dma_load_only_module_ =
       has_only_managed_calls_ &&
       !tvm::transform::PassContext::Current()
@@ -842,6 +910,10 @@ void CodeGenTileLangHexagon::AddFunction(const PrimFunc &f) {
       << "CodeGenTileLangHexagon: Expect PrimFunc to have the global_symbol "
          "attribute";
   function_names_.push_back(global_symbol.value());
+  function_symbol_ = global_symbol.value();
+  exclusive_vars_.clear();
+  pointer_values_.clear();
+  in_outlined_ = false;
 
   bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias);
   // A worker's lambda takes the arguments' pointers as objects of their own
@@ -991,8 +1063,10 @@ void CodeGenTileLangHexagon::PrintWorkerLoop(const ForNode *op) {
   PrintStmt(op->body);
   PrintIndent();
   stream << "return TL_OK;\n";
-  for (const auto &[var, id] : outer)
+  for (const auto &[var, id] : outer) {
     var_idmap_[var] = id;
+    exclusive_vars_.erase(var);
+  }
   in_worker_ = false;
   worker_changes_int_bias_ = false;
   in_cooperative_ = false;
@@ -1025,6 +1099,7 @@ CodeGenTileLangHexagon::BindOuterVars(const ForNode *op) {
       stream << ")tl_exclusive(" << it->second << ");\n";
       PrintIndent();
       stream << "tl_escape(" << id << ");\n";
+      exclusive_vars_.insert(var.get());
     } else {
       stream << " const " << id << " = " << it->second << ";\n";
     }
@@ -1086,6 +1161,8 @@ void CodeGenTileLangHexagon::VisitStmt_(const AllocBufferNode *op) {
     PrintType(op->buffer->dtype, stream);
     stream << ' ' << vid << '[' << constant_size
            << "] __attribute__((aligned(128)));\n";
+    if (!op->annotations.count(tirx::attr::kVolatile))
+      exclusive_vars_.insert(op->buffer->data.get());
   }
   RegisterHandleType(op->buffer->data.get(), op->buffer->dtype);
   if (op->annotations.count(tirx::attr::kVolatile))
@@ -1095,6 +1172,12 @@ void CodeGenTileLangHexagon::VisitStmt_(const AllocBufferNode *op) {
 void CodeGenTileLangHexagon::VisitStmt_(const BindNode *op) {
   CodeGenC::VisitStmt_(op);
   const auto *call = op->value.as<CallNode>();
+  if (op->var.dtype().is_handle()) {
+    if (call && call->op.same_as(tl::hexagon_exclusive_pointer()))
+      exclusive_vars_.insert(op->var.get());
+    else
+      pointer_values_[op->var.get()] = op->value;
+  }
   if (in_cooperative_ && call &&
       call->op.same_as(tl::hexagon_exclusive_pointer())) {
     // A checkpoint accesses the whole arena through its base. Publish each
@@ -1821,6 +1904,8 @@ void CodeGenTileLangHexagon::VisitStmt_(const ForNode *op) {
     PrintWorkerLoop(op);
     return;
   }
+  if (OutlineLoop(op))
+    return;
   auto outer_rows = std::move(vector_rows_);
   vector_rows_.clear();
   auto outer_bases = loop_bases_;
@@ -1851,6 +1936,165 @@ void CodeGenTileLangHexagon::VisitStmt_(const ForNode *op) {
   }
   loop_base_handles_.resize(outer_handles);
   loop_bases_ = std::move(outer_bases);
+}
+
+// A worker is one lambda: LLVM allocates registers and schedules over all of
+// its phases at once. Loop-invariant splats and tables of one phase, hoisted
+// to the lambda's entry, stay live through the others and are spilled and
+// reloaded inside the hot loops. A compute nest printed as a noinline function
+// of its own gets its own allocation and frame.
+//
+// The function takes what the nest uses from outside as parameters, by value,
+// never through a closure (a uint8 store may alias a closure's fields). A
+// pointer that is an object of its own in the worker (tl_exclusive, a stack
+// array) is a __restrict__ parameter, which states the same. A pointer the
+// worker forms by arithmetic from others is formed again in the function from
+// them, so that it keeps their identity.
+bool CodeGenTileLangHexagon::IsExclusive(const VarNode *var) const {
+  return exclusive_vars_.count(var) ||
+         exclusive_params_.count(GetRef<tirx::Var>(var));
+}
+
+bool CodeGenTileLangHexagon::OutlineLoop(const ForNode *op) {
+  if (!outline_ || in_outlined_ ||
+      !op->annotations.count(tl::attr::kHexagonOutline))
+    return false;
+  ICHECK(IsComputeNest(op))
+      << "Loop `" << op->loop_var << "` is marked " << tl::attr::kHexagonOutline
+      << " but is not a compute nest: it must not issue DMA, HMX, cache, "
+         "synchronization or external calls, nor allocate VTCM";
+  std::vector<const VarNode *> params, formed;
+  std::unordered_set<const VarNode *> seen;
+  bool ok = true;
+  std::function<void(const Var &)> use = [&](const Var &var) {
+    if (!seen.insert(var.get()).second)
+      return;
+    if (!var_idmap_.count(var.get()))
+      return;
+    if (var.dtype().is_handle() && !IsExclusive(var.get())) {
+      auto def = pointer_values_.find(var.get());
+      if (def != pointer_values_.end()) {
+        if (!PointerArithmetic().Check(def->second)) {
+          ok = false;
+          return;
+        }
+        for (const Var &dep : tirx::UndefinedVars(def->second))
+          use(dep);
+        formed.push_back(var.get());
+        return;
+      }
+    }
+    params.push_back(var.get());
+  };
+  for (const Var &var : tirx::UndefinedVars(GetRef<Stmt>(op), {}))
+    use(var);
+  if (!ok) {
+    // A pointer the function could not form again would lose its identity
+    // as a parameter. Print the nest in place.
+    LOG(WARNING) << "Loop `" << op->loop_var << "` is marked "
+                 << tl::attr::kHexagonOutline
+                 << " but uses a pointer loaded from memory; printed in place";
+    return false;
+  }
+
+  std::string name =
+      name_supply_->FreshName(function_symbol_ + "_" + op->loop_var->name_hint);
+  auto print_type = [&](const VarNode *var, std::ostream &os) {
+    auto it = handle_data_type_.find(var);
+    if (var->dtype.is_handle() && it != handle_data_type_.end()) {
+      PrintType(it->second, os);
+      os << '*';
+    } else {
+      PrintType(GetType(GetRef<Var>(var)), os);
+    }
+  };
+  // The call's arguments, printed in the worker. In the function, everything
+  // it takes or forms gets a name of its own: the C printer caches operand
+  // temporaries (SSAGetID) by their text, which must not match the worker's.
+  std::vector<std::string> args;
+  for (const VarNode *var : params) {
+    std::string arg = GetVarID(var);
+    if (var->dtype.is_handle()) {
+      std::ostringstream cast;
+      cast << "(";
+      print_type(var, cast);
+      cast << ")" << arg;
+      arg = cast.str();
+    }
+    args.push_back(arg);
+  }
+  std::vector<std::pair<const VarNode *, std::string>> renamed;
+  auto rename = [&](const VarNode *var) {
+    auto it = var_idmap_.find(var);
+    renamed.emplace_back(var, it->second);
+    it->second = name_supply_->FreshName(it->second);
+  };
+  for (const VarNode *var : params)
+    rename(var);
+  std::ostringstream body;
+  std::swap(body, stream);
+  stream << "static __attribute__((noinline)) ";
+  if (UsesFloatingArithmetic(GetRef<Stmt>(op)))
+    stream << "TL_HEXAGON_IEEE_ARITHMETIC ";
+  stream << "void " << name << "(";
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (i)
+      stream << ", ";
+    print_type(params[i], stream);
+    if (params[i]->dtype.is_handle() && IsExclusive(params[i]))
+      stream << " __restrict__";
+    stream << ' ' << GetVarID(params[i]);
+  }
+  stream << ") {\n";
+  int scope = BeginScope();
+  for (const VarNode *var : formed) {
+    std::string value = PrintExpr(pointer_values_.at(var));
+    rename(var);
+    PrintIndent();
+    print_type(var, stream);
+    stream << ' ' << GetVarID(var) << " = (";
+    print_type(var, stream);
+    stream << ")" << value << ";\n";
+  }
+  auto outer_rows = std::move(vector_rows_);
+  vector_rows_.clear();
+  auto outer_bases = std::move(loop_bases_);
+  loop_bases_.clear();
+  in_outlined_ = true;
+  VisitStmt_(op);
+  in_outlined_ = false;
+  vector_rows_ = std::move(outer_rows);
+  loop_bases_ = std::move(outer_bases);
+  EndScope(scope);
+  stream << "}\n\n";
+  std::swap(body, stream);
+  // The body printed at the worker's depth: move it to the margin.
+  std::istringstream lines(body.str());
+  std::string line;
+  size_t margin = std::string::npos;
+  std::vector<std::string> text;
+  while (std::getline(lines, line)) {
+    text.push_back(line);
+    size_t first = line.find_first_not_of(' ');
+    if (text.size() > 1 && first != std::string::npos && line[0] == ' ')
+      margin = std::min(margin, first);
+  }
+  if (margin == std::string::npos || margin < 2)
+    margin = 2;
+  for (const std::string &l : text)
+    decl_stream << (l.compare(0, margin - 2, std::string(margin - 2, ' ')) == 0
+                        ? l.substr(margin - 2)
+                        : l)
+                << "\n";
+
+  for (const auto &[var, id] : renamed)
+    var_idmap_[var] = id;
+  PrintIndent();
+  stream << name << "(";
+  for (size_t i = 0; i < args.size(); ++i)
+    stream << (i ? ", " : "") << args[i];
+  stream << ");\n";
+  return true;
 }
 
 } // namespace codegen

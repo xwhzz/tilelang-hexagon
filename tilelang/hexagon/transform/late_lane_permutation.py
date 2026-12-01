@@ -4,6 +4,8 @@ from tvm import arith, ir, tirx
 from tvm.tirx.stmt_functor import post_order_visit, substitute
 from tilelang.ir import get_stmt_span, stamp_stmt_spans
 
+from .loop_markers import constraints
+
 
 def _uses(expr, var):
     found = False
@@ -95,7 +97,7 @@ class _LatePermutation(tirx.PyStmtExprMutator):
             or loop.extent.value != 64
             or not self.analyzer.can_prove(loop.min == 0)
             or (loop.step is not None and not self.analyzer.can_prove(loop.step == 1))
-            or loop.annotations
+            or constraints(loop)
             or loop.thread_binding is not None
         ):
             return None
@@ -186,7 +188,7 @@ class _LatePermutation(tirx.PyStmtExprMutator):
                 and loop.extent.value >= 64
                 and self.analyzer.can_prove(loop.min == 0)
                 and (loop.step is None or self.analyzer.can_prove(loop.step == 1))
-                and not loop.annotations
+                and not constraints(loop)
                 and loop.thread_binding is None
                 and self._contiguous_run(store, loop)
             )
@@ -202,7 +204,7 @@ class _LatePermutation(tirx.PyStmtExprMutator):
             and self.analyzer.can_prove(inner.extent == 1)
             and self.analyzer.can_prove(inner.min == 0)
             and (inner.step is None or self.analyzer.can_prove(inner.step == 1))
-            and not inner.annotations
+            and not constraints(inner)
             and inner.thread_binding is None
             and long_run(self.parents[-2])
         ):
@@ -229,7 +231,7 @@ class _LatePermutation(tirx.PyStmtExprMutator):
                 or not isinstance(loop.extent, tirx.IntImm)
                 or not self.analyzer.can_prove(loop.min == 0)
                 or (loop.step is not None and not self.analyzer.can_prove(loop.step == 1))
-                or loop.annotations
+                or constraints(loop)
                 or loop.thread_binding is not None
             ):
                 return None

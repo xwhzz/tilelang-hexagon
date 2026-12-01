@@ -25,6 +25,7 @@ from tilelang.ir import get_stmt_span, stamp_stmt_spans
 
 from .buffer_regions import BufferRegions
 from .hoist_broadcast_scalars import call_effect
+from .loop_markers import constraints
 
 LEXICAL_SCOPE = "lexical_alloc_scope"
 # Copies per iteration by the vector registers one copy keeps live: its loads
@@ -265,7 +266,7 @@ class _Batcher(tirx.PyStmtExprMutator):
         if (
             self.volatile
             or loop.kind not in (tirx.ForKind.SERIAL, tirx.ForKind.UNROLLED)
-            or loop.annotations
+            or constraints(loop)
             or loop.thread_binding is not None
             or not isinstance(loop.extent, tirx.IntImm)
             or (loop.step is not None and not self.analyzer.can_prove(loop.step == 1))
