@@ -45,6 +45,7 @@ public:
   void VisitExpr_(const FloatImmNode *op, std::ostream &os) final; // NOLINT(*)
   // Vectorized copy/fill emit broadcasts; mirror the CPU C backend's emission.
   void VisitExpr_(const BroadcastNode *op, std::ostream &os) final; // NOLINT(*)
+  void VisitExpr_(const CastNode *op, std::ostream &os) final;      // NOLINT(*)
   // Declare the DMA queue, and return the status of failing runtime calls.
   void VisitStmt_(const EvaluateNode *op) final;    // NOLINT(*)
   void VisitStmt_(const BufferStoreNode *op) final; // NOLINT(*)

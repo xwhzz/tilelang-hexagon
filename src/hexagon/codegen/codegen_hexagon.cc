@@ -1033,6 +1033,35 @@ void CodeGenTileLangHexagon::VisitExpr_(const BroadcastNode *op,
   os << ")(" << v << "))";
 }
 
+void CodeGenTileLangHexagon::VisitExpr_(const CastNode *op,
+                                        std::ostream &os) { // NOLINT(*)
+  DataType dtype = op->dtype;
+  // Comparisons have boolean dtype in TIR. Packed 4-bit vectors use byte
+  // storage lanes and are handled by the existing packed data paths.
+  if (!op->value.dtype().is_bool() ||
+      !(dtype.is_float() || dtype.is_int() || dtype.is_uint()) ||
+      (!dtype.is_scalar() && dtype.bits() == 4)) {
+    CodeGenC::VisitExpr_(op, os);
+    return;
+  }
+
+  std::string predicate = PrintExpr(op->value);
+  DataType int_type = DataType::Int(32);
+  if (dtype.is_scalar()) {
+    os << CastFromTo("(" + predicate + " ? 1 : 0)", int_type, dtype);
+    return;
+  }
+
+  // A true comparison lane is an all-bits-set mask. Use it to select typed
+  // values so it never enters the numeric vector conversion as -1.
+  DataType element_type = dtype.element_of();
+  os << "tl_vec_select(" << predicate << ", "
+     << CastFromTo(CastFromTo("1", int_type, element_type), element_type, dtype)
+     << ", "
+     << CastFromTo(CastFromTo("0", int_type, element_type), element_type, dtype)
+     << ")";
+}
+
 void CodeGenTileLangHexagon::VisitExpr_(const CallNode *op,
                                         std::ostream &os) { // NOLINT(*)
   if (op->op.same_as(builtin::address_of())) {
