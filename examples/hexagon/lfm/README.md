@@ -146,10 +146,12 @@ per FFN down-projection slice. The KV cache and convolution history feed
 the same decode kernel. Longer prompts run several batches in one DSP call.
 
 `bench.py --pp 512,1024 --tg 0 --w8a8` times the default six-worker schedule.
-On v79, alternating with llama.cpp's integer HMX path in the same session,
-it ran pp512 at 10617-10981 t/s (llama.cpp 9409-9428) and pp1024 at
-11216-11251 t/s (llama.cpp 8924-8980). Host WikiText-2 perplexity of its
-numerics on the RTN bundle (16 windows) is 16.3278, against 16.2385 for fp16.
+On v79, alternating with llama.cpp's integer HMX path in the same session
+(two rounds each), it ran pp512 at 12896-13478 t/s (llama.cpp 9365-9418,
+1.38-1.43x) and pp1024 at 13897-13952 t/s (llama.cpp 8999-9007, 1.54-1.55x);
+the fp16 prefill ran 6134 and 6095 t/s in the same session. Host WikiText-2
+perplexity of its numerics on the RTN bundle (16 windows) is 16.3278, against
+16.2385 for fp16.
 The default uses 512-row batches for requests shorter than 1,024 tokens. For
 longer requests it uses 1,024 rows when the target VTCM budget permits. Set
 `--prefill-rows` to fix the batch size, or `--workers` to change the worker
@@ -240,7 +242,7 @@ architecture, other weights), with a 1K-token prompt and 100 new tokens,
 without saying how they are timed. On this phone, nexa's demo app decodes at
 65-68 t/s and prefills a 40-token prompt at 1.1-1.5k t/s. llama.cpp's
 Hexagon backend (Q4_0, `llama-bench -p 512,1024 -n 0 -ngl 99 --device HTP0`)
-runs pp512 at 9409-9428 t/s and pp1024 at 8924-8980 t/s with its integer HMX
+runs pp512 at 9365-9418 t/s and pp1024 at 8999-9007 t/s with its integer HMX
 matmuls (`GGML_HEXAGON_MM_SELECT=3`); see the W8A8 prefill below.
 
 ## LFM3
