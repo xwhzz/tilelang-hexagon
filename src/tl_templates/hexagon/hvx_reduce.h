@@ -196,10 +196,8 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
   } else if constexpr (tl_reduce_is_abs<K> && std::is_signed_v<S> &&
                        std::is_unsigned_v<A>) {
     // Handle abs reductions from signed source S to unsigned accumulator A:
-    // take absolute value before converting to unsigned so negative values
-    // do not wrap into large unsigned numbers (e.g. int8 -2 -> uint8 254).
-    // For integers, widen to a larger signed type before abs to avoid
-    // minimum-value overflow (e.g. int8 -128), then convert directly to A.
+    // take the absolute value on S first, then convert to A so negative
+    // values do not wrap into large unsigned values when converted directly.
     tl_hvx_vec<S, E> x;
     __builtin_memcpy(&x, src, sizeof(x));
 
