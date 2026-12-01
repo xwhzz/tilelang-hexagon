@@ -1575,6 +1575,19 @@ def test_token_batch_adaptive_profile(n, count):
     assert totals.shape[-1] == len(COUNTERS)
 
 
+def _inline_outlined(src):
+    """The kernel source with each outlined function's body in place of its call."""
+    pattern = re.compile(
+        r"^static __attribute__\(\(noinline\)\) (?:TL_HEXAGON_IEEE_ARITHMETIC )?void (\w+)\(.*?\) \{\n(.*?)^\}\n", re.M | re.S
+    )
+    bodies = {m.group(1): m.group(2) for m in pattern.finditer(src)}
+    src = pattern.sub("", src)
+    for name, body in bodies.items():
+        src, count = re.subn(rf"\b{name}\([^;]*\);", lambda _, body=body: body, src)
+        assert count == 1, name
+    return src
+
+
 @pytest.mark.parametrize("rows,workers,profile", [(128, 6, False), (128, 6, True), (1024, 1, True)])
 def test_token_batch_prefill_lowering(tiny_bundle, rows, workers, profile):
     from prefill_int8 import make_prefill as token_batch
@@ -1585,6 +1598,9 @@ def test_token_batch_prefill_lowering(tiny_bundle, rows, workers, profile):
     capacity = max(rows, 256)
     kernel = token_batch(c, shapes, rows, capacity, capacity, workers=workers, adaptive=rows == 1024, profile=profile)
     ((_, src, _, _),) = lower_kernels([(kernel, [])], target=FP16_SOURCE_TARGET)
+    # The order checks below read the program in order: the outlined nests
+    # (hexagon.outline) in place of their calls.
+    src = _inline_outlined(src)
     # The second weight panel and residual DMA use one independent grid root.
     assert "tl_exclusive(shared_projection)" in src
     for buf in ("up_weight", "xcol"):

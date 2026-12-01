@@ -17,6 +17,9 @@ from prefill import BLOCK, KEYS, LOG2E, flash_kv_head, flash_stamp, normalize_fl
 
 B = R = 64
 ATT = 128
+# Compute nests that spill in the worker's lambda print as functions of their
+# own (hexagon.outline): each then gets its own register allocation.
+OUTLINE = "hexagon.outline"
 DOWN_ROWS = 4
 GATE_ROWS = ATT
 PHASES = ("operator norm", "conv or QKV", "attention", "operator quant", "out + residual", "FFN norm", "gate/up", "down + residual")
@@ -130,7 +133,7 @@ def fetch_panel(bf, W, S, layer, part, col, tile, slot):
 
 
 @T.macro
-def prepare(bf, tile, slot, weight, scale, bias, shift, K: int):
+def prepare(bf, tile, slot, weight, scale, bias, shift, K: int, outline: bool = True):
     """Convert the resident panel while DMA fills the other raw slot."""
     start(bf, 0)
     bits = T.view(tile.groups, dtype="uint16")
@@ -151,7 +154,7 @@ def prepare(bf, tile, slot, weight, scale, bias, shift, K: int):
     for g, j in T.Parallel(K // 64, B):
         v = T.Cast("float32", tile.groups[slot, g, j]) * reciprocal[j]
         factor[g, j] = T.Cast("int16", v + T.Select(v < 0, T.float32(-0.5), T.float32(0.5)))
-    for j, k in T.Parallel(B, K):
+    for j, k in T.Parallel(B, K, annotations={OUTLINE: 1} if outline else None):
         weight[j, k] = T.Cast("int8", (T.Cast("int16", tile.raw[slot, j, k]) * factor[k // 64, j] + T.int16(128)) >> 8)
     sums = T.alloc_shared((B,), "int32")
     l1 = T.alloc_shared((B,), "int32")
@@ -275,7 +278,7 @@ def quantize_hidden(ring, slot, rec, qrows, off=0, scale_stride=1, scale_col=0):
     for i in T.vectorized(lanes):
         # Finite for every row. Only the rows of multipliers <= 65504 read it.
         hmult[i] = T.Cast("float16", T.min(rec[i % n], T.float32(65504)))
-    for i in T.serial(int(qrows.shape[0])):
+    for i in T.serial(int(qrows.shape[0]), annotations={OUTLINE: 1}):
         # The peak is taken from the same half row. Its largest
         # scaled magnitude is at most 127 plus half rounding error.
         if mult[i * scale_stride + scale_col] <= T.float32(65504):
@@ -350,7 +353,7 @@ def quantize(bf, src, off, norm, layer, valid, K: int, normalize: bool, nw: int)
         T.copy(scales[:nrows], bf.sa[row : row + nrows])
         quant_multipliers(den, rec, 0)
         if normalize:
-            for i, k in T.Parallel(nrows, K):
+            for i, k in T.Parallel(nrows, K, annotations={OUTLINE: 1}):
                 v = rows[i, k] * rec[i]
                 qrows[i, k] = activation_code(v, "float32", "int32")
         else:
@@ -381,7 +384,7 @@ def swiglu(gate, up, sa, row, sg, su, result, out_row):
     dtype = sa.dtype
     # Four live FP16 rows can spill an unrounded QFloat product on v79.
     unroll = 2 if dtype == "float16" else 4
-    for i in T.serial(R, annotations={"hexagon.unroll_count": unroll}):
+    for i in T.serial(R, annotations={"hexagon.unroll_count": unroll, OUTLINE: 1}):
         for j in T.Parallel(B):
             g = T.Cast("float16", T.Cast(dtype, gate[i, j]) * sa[row + i] * sg[j])
             u = T.Cast("float16", T.Cast(dtype, up[i, j]) * sa[row + i] * su[j])
@@ -469,12 +472,12 @@ def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=Non
         fetch_panel(bf, W, S, layer, 0, col, tile, 0)
         fetch_panel(bf, W, S, layer, 0, col + F, tile, 1)
     wait(bf, 2, WEIGHT_WAIT)
-    prepare(bf, tile, 0, tile.w, bf.sw, bf.bias, bf.shift, D)
+    prepare(bf, tile, 0, tile.w, bf.sw, bf.bias, bf.shift, D, outline=False)
     wait(bf, 0, WEIGHT_WAIT)
     after = col + nw * B
     if after < F:
         fetch_panel(bf, W, S, layer, 0, after, tile, 0)
-    prepare(bf, tile, 1, bf.up_weight, su, bias, shift, D)
+    prepare(bf, tile, 1, bf.up_weight, su, bias, shift, D, outline=False)
     if after < F:
         fetch_panel(bf, W, S, layer, 0, after + F, tile, 1)
     elif then is not None:
