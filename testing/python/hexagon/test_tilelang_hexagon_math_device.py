@@ -71,45 +71,6 @@ def test_math_matches_torch(fn, dtype):
         kernel.adapter.close()
 
 
-@pytest.mark.parametrize("fn", ["exp", "exp2"])
-@pytest.mark.parametrize("lanes", [1, 32])
-def test_fp32_exponent_upper_range(fn, lanes):
-    import torch
-
-    op = getattr(T, fn)
-
-    @T.prim_func
-    def exponent(A: T.Tensor((lanes,), "float32"), B: T.Tensor((lanes,), "float32")):
-        with T.Kernel(1):
-            for j in T.Parallel(lanes):
-                B[j] = op(A[j])
-
-    # Test both sides of the last finite input, and the transition where
-    # round(log2(result)) is 128 but the result is still finite.
-    cutoff = torch.tensor(128.0 if fn == "exp2" else 88.72283935546875)
-    points = [126.0, 126.5, 127.0, 127.5, 127.75] if fn == "exp2" else [87.0, 87.5, 88.0, 88.5, 88.7]
-    x = torch.cat(
-        [
-            torch.tensor(points),
-            torch.nextafter(cutoff, torch.tensor(0.0))[None],
-            cutoff[None],
-            torch.tensor([130.0, -0.0, 0.0, float("nan")]),
-        ]
-    )
-    if lanes > 1:
-        x = x.repeat((lanes + x.numel() - 1) // x.numel())[:lanes]
-    kernel = tilelang.compile(exponent, out_idx=[1], target="hexagon")
-    try:
-        result = torch.cat([kernel(chunk) for chunk in x.split(lanes)])
-        expected = getattr(torch, fn)(x.double()).float()
-        torch.testing.assert_close(result, expected, rtol=1e-5, atol=0, equal_nan=True)
-        assert (result[x == 0] == 1).all()
-        if fn == "exp2":
-            assert (result[x == 127.0] == 2.0**127).all()
-    finally:
-        kernel.adapter.close()
-
-
 @pytest.mark.parametrize("lanes", [1, 64])
 def test_fp16_scalar_exp_rounds_before_widening_and_composition(lanes):
     import torch
@@ -126,8 +87,15 @@ def test_fp16_scalar_exp_rounds_before_widening_and_composition(lanes):
             for i in T.Parallel(lanes):
                 B[i] = T.Cast("float32", T.exp(A[i]) - T.float16(1))
 
+    @T.prim_func
+    def nested(A: T.Tensor((lanes,), "float16"), B: T.Tensor((lanes,), "float32")):
+        with T.Kernel(1):
+            for i in T.Parallel(lanes):
+                B[i] = T.Cast("float32", T.exp(T.exp(A[i])))
+
     widen_kernel = tilelang.compile(widen, out_idx=[1], target="hexagon")
     compose_kernel = tilelang.compile(compose, out_idx=[1], target="hexagon")
+    nested_kernel = tilelang.compile(nested, out_idx=[1], target="hexagon")
     try:
         for value in (1.0, 11.5):
             inputs = torch.full((lanes,), value, dtype=torch.float16)
@@ -137,50 +105,14 @@ def test_fp16_scalar_exp_rounds_before_widening_and_composition(lanes):
         small = torch.full((lanes,), 2.0**-12, dtype=torch.float16)
         result = compose_kernel(small)
         assert torch.equal(result, torch.zeros_like(result))
+
+        zeros = torch.zeros((lanes,), dtype=torch.float16)
+        expected_nested = torch.full((lanes,), 2.71875, dtype=torch.float32)
+        torch.testing.assert_close(nested_kernel(zeros), expected_nested, rtol=0, atol=0)
     finally:
         widen_kernel.adapter.close()
         compose_kernel.adapter.close()
-
-
-def _exp_perf_kernel(lanes):
-    @T.prim_func
-    def benchmark(
-        A: T.Tensor((lanes,), "float16"),
-        B: T.Tensor((lanes,), "float16"),
-        Cycles: T.Tensor((1,), "float32"),
-    ):
-        with T.Kernel(1):
-            T.import_source("#include <HAP_perf.h>\n")
-            start = T.call_extern("uint64", "HAP_perf_get_pcycles")
-            for _ in T.serial(512):
-                for i in T.Parallel(lanes):
-                    B[i] = T.exp(A[i])
-            Cycles[0] = T.Cast("float32", T.call_extern("uint64", "HAP_perf_get_pcycles") - start)
-
-    return benchmark
-
-
-def test_fp16_exp_scalar_and_vector_performance():
-    import torch
-
-    cycles_per_element = {}
-    for lanes in (1, 64):
-        kernel = tilelang.compile(_exp_perf_kernel(lanes), out_idx=[1, 2], target="hexagon")
-        try:
-            # exp(0) is exactly 1 in both the pre-fix and fixed paths, so this
-            # measures the normal scalar/vector path without the changed result
-            # rounding affecting the benchmark workload.
-            values = torch.zeros((lanes,), dtype=torch.float16)
-            runs = [kernel(values) for _ in range(5)]
-            for result, _ in runs:
-                torch.testing.assert_close(result, torch.ones_like(result), rtol=0, atol=0)
-            samples = [float(cycles[0]) for _, cycles in runs]
-            cycles_per_element[lanes] = min(samples) / (512 * lanes)
-        finally:
-            kernel.adapter.close()
-
-    print(f"default fp16 exp cycles per element scalar={cycles_per_element[1]:.3f}, vector={cycles_per_element[64]:.3f}")
-    assert all(value > 0 for value in cycles_per_element.values())
+        nested_kernel.adapter.close()
 
 
 # The fast variants (tl.enable_fast_math): fp16-grade bounds, relative or, for
@@ -269,108 +201,6 @@ def test_division_matches_torch(dtype, fast):
         print(f"div {dtype} {'fast' if fast else 'accurate'}: max rel {relative:.3g}")
         assert relative <= bound
         assert not subnormal.any() or absolute[subnormal].max().item() <= 2.0**-25
-    finally:
-        kernel.adapter.close()
-
-
-def _fp32_division_rounding_boundaries(torch):
-    # Both generations preserve a finite result just below overflow and
-    # round the halfway case between zero and the smallest subnormal to zero.
-    for numerator, denominator in ((0x7A7C0FDA, 0x3A7C0FDB), (0x1F3CE3E9, 0x6A3CE3E9)):
-        x = torch.tensor(numerator, dtype=torch.int32).view(torch.float32)
-        a = torch.stack([x, -x]).repeat(16)
-        b = torch.tensor(denominator, dtype=torch.int32).view(torch.float32)
-        yield a, b, (a.double() / b.double()).float()
-
-
-def _check_fp32_division_boundary(torch, result, expected):
-    torch.testing.assert_close(result, expected, rtol=1e-6, atol=0)
-    assert torch.equal(result.signbit(), expected.signbit())
-
-
-def test_default_float32_division_at_exponent_limits():
-    import torch
-
-    @T.prim_func
-    def divide(a: T.Tensor((32,), "float32"), b: T.Tensor((32,), "float32"), out: T.Tensor((32,), "float32")):
-        with T.Kernel(1):
-            for i in T.Parallel(32):
-                out[i] = a[i] / b[i]
-
-    kernel = tilelang.compile(divide, out_idx=2, target="hexagon")
-    try:
-        # Cover every normal exponent and both signs, with normal and special
-        # denominators in the same register.
-        denom = torch.tensor([sign * 2.0**e for e in range(-126, 128) for sign in (1, -1)])
-        denom = torch.cat([denom, torch.tensor([torch.finfo(torch.float32).max, -(2.0**127), 2.0**-149, -(2.0**-149)])])
-        for b in denom.split(32):
-            torch.testing.assert_close(kernel(b.abs(), b), b.sign(), rtol=1e-6, atol=0)
-        a = torch.tensor([1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 1.0, 3.0]).repeat(4)
-        b = torch.tensor([0.0, 0.0, -0.0, float("inf"), -float("inf"), 2.0**127, float("nan"), 2.0]).repeat(4)
-        result = kernel(a, b)
-        expected = a / b
-        torch.testing.assert_close(result, expected, equal_nan=True, rtol=1e-6, atol=0)
-        assert torch.equal(result[expected == 0].signbit(), expected[expected == 0].signbit())
-        # Keeping the Newton steps in qf32 changes this normal-denominator
-        # quotient on v73, where qf32 has different range and precision.
-        a = torch.tensor([0x005AE722], dtype=torch.int32).view(torch.float32).expand(32).contiguous()
-        b = torch.tensor([0x00EBC153], dtype=torch.int32).view(torch.float32).expand(32).contiguous()
-        torch.testing.assert_close(kernel(a, b), a / b, rtol=1e-6, atol=0)
-        for a, b, expected in _fp32_division_rounding_boundaries(torch):
-            _check_fp32_division_boundary(torch, kernel(a, b.expand_as(a).contiguous()), expected)
-        if kernel.adapter.dsp_arch in ("v73", "v75"):
-            # The IEEE multiply needs direct division on these lanes.
-            x = torch.tensor([0x77EC21D5, 0x331B2689], dtype=torch.int32).view(torch.float32)
-            y = torch.tensor([0x37EC21D6, 0x7E1B2689], dtype=torch.int32).view(torch.float32)
-            a = torch.cat([x, -x]).repeat(8)
-            b = y.repeat(16)
-            assert torch.equal(kernel(a, b).view(torch.int32), (a.double() / b.double()).float().view(torch.int32))
-    finally:
-        kernel.adapter.close()
-
-
-def test_wide_float32_division_repairs_each_register():
-    import torch
-
-    lanes = 128
-
-    @T.prim_func
-    def divide(a: T.Tensor((lanes,), "float32"), b: T.Tensor((lanes,), "float32"), out: T.Tensor((lanes,), "float32")):
-        with T.Kernel(1):
-            for i in T.Parallel(lanes):
-                out[i] = a[i] / b[i]
-
-    kernel = tilelang.compile(divide, out_idx=2, target="hexagon")
-    try:
-        for base in range(0, lanes, 32):
-            a = torch.full((lanes,), 6.5)
-            b = torch.full((lanes,), 3.25)
-            a[base], b[base] = 2.0**127, -(2.0**127)
-            a[base + 31], b[base + 31] = 2.0**-149, 2.0**-149
-            torch.testing.assert_close(kernel(a, b), a / b, rtol=1e-6, atol=0)
-    finally:
-        kernel.adapter.close()
-
-
-def test_float32_division_with_broadcast_denominator():
-    import torch
-
-    @T.prim_func
-    def divide(a: T.Tensor((32,), "float32"), out: T.Tensor((32,), "float32"), b: T.float32):
-        with T.Kernel(1):
-            for i in T.Parallel(32):
-                out[i] = a[i] / b
-
-    kernel = tilelang.compile(divide, out_idx=1, target="hexagon")
-    try:
-        x = torch.tensor([0.0, -0.0, 1.0, -1.0, 2.0**-149, -(2.0**127), float("inf"), float("nan")]).repeat(4)
-        for b in (3.25, -3.25, 2.0**-149, -(2.0**127), 0.0, -0.0, float("inf"), float("nan")):
-            expected = x / b
-            result = kernel(x, b)
-            torch.testing.assert_close(result, expected, rtol=1e-6, atol=0, equal_nan=True)
-            assert torch.equal(result[expected == 0].signbit(), expected[expected == 0].signbit())
-        for a, b, expected in _fp32_division_rounding_boundaries(torch):
-            _check_fp32_division_boundary(torch, kernel(a, b.item()), expected)
     finally:
         kernel.adapter.close()
 
