@@ -180,12 +180,16 @@ def add_gumbel(logit, scale, seed, pos, first, hx, hy):
     hexagon-clang 19 miscompiles a vector product shifted right, so the hash
     multiplies nothing; its state hx, hy goes through memory between rounds,
     as an expression of them all would double with each round."""
+    # Keep the low 16 seed bits in the position word. Key the first round
+    # with the upper eight, preserving every existing low-seed stream.
+    seed_word = T.Cast("uint32", seed)
     for i, j in T.Parallel(1, logit.shape[1]):
         hx[i, j] = T.Cast("uint32", first + j)
-        hy[i, j] = T.Cast("uint32", pos) ^ (T.Cast("uint32", seed) << T.uint32(16))
+        hy[i, j] = T.Cast("uint32", pos) ^ (seed_word << T.uint32(16))
     for r in list(range(len(NOISE_KEYS))):
+        key = T.uint32(NOISE_KEYS[r]) ^ (seed_word >> T.uint32(16)) if r == 0 else T.uint32(NOISE_KEYS[r])
         for i, j in T.Parallel(1, logit.shape[1]):
-            hx[i, j] = (((hx[i, j] >> T.uint32(8)) | (hx[i, j] << T.uint32(24))) + hy[i, j]) ^ T.uint32(NOISE_KEYS[r])
+            hx[i, j] = (((hx[i, j] >> T.uint32(8)) | (hx[i, j] << T.uint32(24))) + hy[i, j]) ^ key
         for i, j in T.Parallel(1, logit.shape[1]):
             hy[i, j] = ((hy[i, j] << T.uint32(3)) | (hy[i, j] >> T.uint32(29))) ^ hx[i, j]
     for i, j in T.Parallel(1, logit.shape[1]):

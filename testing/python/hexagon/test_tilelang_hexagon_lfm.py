@@ -426,23 +426,32 @@ def test_generation_with_short_token_buffer_matches_single_steps(model, tiny_bun
 
 
 @DEVICE
-def test_sampling_highest_bin():
+def test_sampling_seed_bits_and_highest_bin():
     # At seed 26, position 0, the hash of vocabulary index 118408 ends
     # in the highest bin. Its fp32 midpoint rounds to 1 before clamping.
     @T.prim_func
-    def sample(scores: T.Tensor((1, 32), "float32")):
+    def sample(scores: T.Tensor((1, 32), "float32"), seed: T.int32):
         with T.Kernel(1):
             hx = T.alloc_shared((1, 32), "uint32")
             hy = T.alloc_shared((1, 32), "uint32")
-            add_gumbel(scores, T.float32(1), 26, 0, 118400, hx, hy)
+            add_gumbel(scores, T.float32(1), seed, 0, 118400, hx, hy)
 
     kernel = tilelang.compile(sample, target="hexagon")
     try:
-        scores = torch.zeros((1, 32))
-        kernel(scores)
+
+        def noise(seed):
+            scores = torch.zeros((1, 32))
+            kernel(scores, seed)
+            return scores
+
+        scores = noise(26)
         assert scores.isfinite().all()
         expected = -torch.log(-torch.log(torch.tensor(1.0 - 2.0**-24)))
         torch.testing.assert_close(scores[0, 8], expected)
+        for bit in range(16, 24):
+            assert not torch.equal(noise(26 | (1 << bit)), scores)
+        maximum = (1 << 24) - 1
+        assert torch.equal(noise(maximum), noise(maximum))
     finally:
         kernel.adapter.close()
 
@@ -459,6 +468,7 @@ def test_decode_samples_at_a_temperature(tiny_bundle):
         a = decoder.generate(prompt, 12, temperature=1.0, seed=1)
         assert decoder.generate(prompt, 12, temperature=1.0, seed=1) == a
         assert decoder.generate(prompt, 12, temperature=1.0, seed=2) != a
+        assert decoder.generate(prompt, 12, temperature=1.0, seed=1 + (1 << 16)) != a
         # A stream of decode calls gives the tokens of one call.
         assert [t for part in decoder.stream(prompt, 12, temperature=1.0, seed=1, chunk=5) for t in part] == a
     finally:
