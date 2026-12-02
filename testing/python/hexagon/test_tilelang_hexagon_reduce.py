@@ -520,9 +520,7 @@ def test_signed_byte_absmax_into_uint8_latency():
 
     values = (torch.arange(4 * 128, dtype=torch.int16) % 128).to(torch.int8).reshape(4, 128)
     initial = torch.zeros((4,), dtype=torch.uint8)
-    kernel = tilelang.compile(
-        _make("absmax", (4, 128), 1, "int8", "uint8"), out_idx=[2], target="hexagon"
-    )
+    kernel = tilelang.compile(_make("absmax", (4, 128), 1, "int8", "uint8"), out_idx=[2], target="hexagon")
     try:
         result = kernel(values, initial)
         expected = values.abs().amax(dim=1).to(torch.uint8)
@@ -540,6 +538,7 @@ def test_signed_byte_absmax_into_uint8_latency():
         print(f"Hexagon absmax DSP time: {statistics.median(latencies):.3f} ms/call")
     finally:
         kernel.adapter.close()
+
 
 @pytest.mark.parametrize(("op", "cols", "sign"), [("min", 127, 1), ("max", 129, -1)])
 def test_narrow_integer_row_extrema_ignore_widened_source_tail(op, cols, sign):
