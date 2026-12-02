@@ -1069,10 +1069,15 @@ def _lower(func, target, configs: dict) -> tuple[str, str]:
     name = str(single_device_kernel(art.device_mod).attrs["global_symbol"])
     if path is not None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump({"name": name, "source": source, "source_digest": hashlib.sha256(source.encode()).hexdigest()}, f)
-        os.replace(tmp, path)
+        tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+        staging = open(tmp, "x")  # noqa: SIM115
+        try:
+            with staging as f:
+                json.dump({"name": name, "source": source, "source_digest": hashlib.sha256(source.encode()).hexdigest()}, f)
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
     return name, source
 
 

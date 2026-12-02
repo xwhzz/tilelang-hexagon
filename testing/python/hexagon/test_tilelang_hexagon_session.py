@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+from threading import Barrier
 import time
 from types import SimpleNamespace
 
@@ -472,6 +473,30 @@ def test_session_kernels_lower_once(tmp_path, monkeypatch):
     finally:
         if not enabled:
             env.disable_cache()
+
+
+def test_concurrent_lowering_publishes_one_cache_entry(tmp_path, monkeypatch):
+    import tilelang
+    from tilelang.env import env
+
+    monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(env, "is_cache_enabled", lambda: True)
+    kernel = [(_exp(False), [1])]
+    publish = Barrier(2, timeout=30)
+    replace = os.replace
+
+    def publish_together(src, dst):
+        publish.wait()
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", publish_together)
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(session.lower_kernels, kernel) for _ in range(2)]
+        first, second = (job.result() for job in jobs)
+    assert first[0][:2] == second[0][:2]
+    assert len(list((tmp_path / "hexagon_lowered").iterdir())) == 1
+    monkeypatch.setattr(tilelang, "lower", lambda *a, **kw: pytest.fail("expected a warm cache hit"))
+    assert session.lower_kernels(kernel)[0][:2] == first[0][:2]
 
 
 def test_session_skel_dispatches_by_kernel():
