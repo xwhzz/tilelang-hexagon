@@ -88,6 +88,20 @@ def test_pack_panel_puts_a_lane_in_a_word():
     assert packed[4:8].tolist() == [0x21, 0x43, 0x65, 0x87]
 
 
+@pytest.mark.parametrize("bits", [4, 8])
+def test_pack_panel_keeps_low_bits_of_strided_weights(bits):
+    values = (torch.arange(2 * 16 * 64, dtype=torch.int16) - 1025).reshape(2, 16, 64).transpose(1, 2)
+    packed = pack_panel(values, bits)
+    torch.testing.assert_close(unpack_panel(packed, values.shape, bits, signed=False), values.long() & ((1 << bits) - 1))
+
+
+def test_pack_panel_owns_uint8_storage():
+    values = torch.ones((32, 4), dtype=torch.uint8)
+    packed = pack_panel(values, 8)
+    values.zero_()
+    assert packed.tolist() == [1] * 128
+
+
 def test_panel_copy_moves_whole_panels_by_dma():
     source = _lower(_gemm(1, 128, 256, "int16", "uint4", True)).kernel_source
     # 128 x 256 4-bit elements, contiguous on both sides: one 16 KB transfer.
