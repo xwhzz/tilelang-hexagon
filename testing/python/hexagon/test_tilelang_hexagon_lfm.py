@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -269,6 +270,35 @@ def test_bundle_checks_streamed_byte_count(tmp_path, length):
 
     with pytest.raises(ValueError, match="weights.*5"):
         bundle.write(tmp_path / "invalid.bundle", {}, {"weights": (chunks, "uint8", (5,), "row_major")}, {})
+
+
+def test_bundle_rejects_short_reads_before_writing_weights(tmp_path):
+    path = tmp_path / "weights.bundle"
+    values = torch.arange(8, dtype=torch.float16).reshape(2, 4)
+    tensor = (values, "float16", (2, 4), "row_major")
+    header = bundle.write(path, {}, {"first": tensor, "second": tensor}, {})
+    start = header["data_offset"] + header["tensors"]["second"]["offset"]
+    with path.open("r+b") as f:
+        f.truncate(start + 8)
+
+    first, second = Mock(), Mock()
+    session = Mock()
+    session.buffer.side_effect = [first, second]
+    with pytest.raises(ValueError, match=r"second: expected 16 bytes .*read 8"):
+        bundle.load(session, path)
+    first.write.assert_called_once_with(values.numpy().tobytes())
+    second.write.assert_not_called()
+    first.free.assert_called_once_with()
+    second.free.assert_called_once_with()
+    with pytest.raises(ValueError, match=r"second: expected 16 bytes .*read 8"):
+        bundle.read_tensor(path, header, "second")
+
+    dst = Mock()
+    with pytest.raises(ValueError, match=r"second: expected 8 bytes .*read 0"):
+        bundle.load_part(dst, path, header, "second", start=1, count=1)
+    dst.write.assert_not_called()
+    bundle.load_part(dst, path, header, "second", start=0, count=1)
+    dst.write.assert_called_once_with(values[0].numpy().tobytes())
 
 
 @pytest.mark.parametrize("arch", ("v73", "v75", "v79"))

@@ -28,6 +28,7 @@ header-only copy; older bundles without it remain readable.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import struct
@@ -89,12 +90,20 @@ def read_header(path: str) -> dict:
     return header
 
 
+def _read_bytes(path: str, at: int, nbytes: int, name: str) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(at)
+        data = f.read(nbytes)
+    if len(data) != nbytes:
+        raise ValueError(f"{path} ends inside {name}: expected {nbytes} bytes at offset {at}, read {len(data)}")
+    return data
+
+
 def read_tensor(path: str, header: dict, name: str) -> torch.Tensor:
     """A tensor's bytes from the bundle: uint8, or its dtype when it has one."""
     t = header["tensors"][name]
-    with open(path, "rb") as f:
-        f.seek(header["data_offset"] + t["offset"])
-        raw = torch.frombuffer(bytearray(f.read(t["nbytes"])), dtype=torch.uint8)
+    data = _read_bytes(path, header["data_offset"] + t["offset"], t["nbytes"], name)
+    raw = torch.frombuffer(bytearray(data), dtype=torch.uint8)
     if t["dtype"] in _TORCH and t["layout"] == "row_major":
         return raw.view(_TORCH[t["dtype"]]).reshape(t["shape"])
     return raw
@@ -162,9 +171,7 @@ def load_bytes(buf, path: str, header: dict, name: str, start: int, nbytes: int,
     `buf`, as load_part."""
     at = header["data_offset"] + header["tensors"][name]["offset"] + start
     if device_path is None:
-        with open(path, "rb") as f:
-            f.seek(at)
-            buf.write(f.read(nbytes))
+        buf.write(_read_bytes(path, at, nbytes, name))
     elif buf.at(0, nbytes).load(device_path, at) != nbytes:
         raise ValueError(f"{device_path} on the device ends inside {name}: not the bundle {path} heads")
 
@@ -181,7 +188,13 @@ def load(session, path: str, device_path: str | None = None) -> dict:
     header = read_header(path)
     tensors = header["tensors"]
     buffers = {}
-    for name in sorted(tensors, key=lambda n: -tensors[n]["nbytes"]):
-        buffers[name] = session.buffer(tensors[name]["nbytes"])
-        load_part(buffers[name], path, header, name, device_path=device_path)
+    try:
+        for name in sorted(tensors, key=lambda n: -tensors[n]["nbytes"]):
+            buffers[name] = session.buffer(tensors[name]["nbytes"])
+            load_part(buffers[name], path, header, name, device_path=device_path)
+    except BaseException:
+        for buf in buffers.values():
+            with contextlib.suppress(Exception):  # A transport failure may already have closed the session.
+                buf.free()
+        raise
     return {name: buffers[name] for name in tensors}
