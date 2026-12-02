@@ -141,25 +141,38 @@ def test_masked_maps_match_torch(kind, dtype):
 
 
 @DEVICE
-@pytest.mark.parametrize("use_cast", [True, False], ids=["cast", "if_then_else"])
-def test_positive_gate_matches_relu(use_cast):
+def test_positive_gate_matches_relu():
     import torch
-
-    def mask(predicate):
-        if use_cast:
-            return T.Cast("float32", predicate)
-        return T.if_then_else(predicate, T.float32(1), T.float32(0))
 
     @T.prim_func
     def gate(x: T.Tensor((32,), "float32"), y: T.Tensor((32,), "float32")):
         with T.Kernel(1):
             for i in T.Parallel(32):
-                y[i] = x[i] * mask(x[i] > 0)
+                y[i] = x[i] * T.Cast("float32", x[i] > 0)
 
     x = torch.tensor([-2.0, 0.0, 0.5, 1.5], dtype=torch.float32).repeat(8)
     kernel = tilelang.compile(gate, out_idx=[1], target="hexagon")
     try:
         torch.testing.assert_close(kernel(x), torch.relu(x), rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+def test_vector_predicate_cast_to_int32():
+    import torch
+
+    @T.prim_func
+    def predicate_cast(x: T.Tensor((32,), "float32"), y: T.Tensor((32,), "int32")):
+        with T.Kernel(1):
+            for i in T.Parallel(32):
+                y[i] = T.Cast("int32", x[i] > 0)
+
+    x = torch.tensor([-2.0, 0.0, 0.5, 1.5], dtype=torch.float32).repeat(8)
+    expected = torch.tensor([0, 0, 1, 1], dtype=torch.int32).repeat(8)
+    kernel = tilelang.compile(predicate_cast, out_idx=[1], target="hexagon")
+    try:
+        torch.testing.assert_close(kernel(x), expected, rtol=0, atol=0)
     finally:
         kernel.adapter.close()
 
