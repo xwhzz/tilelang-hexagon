@@ -28,6 +28,7 @@ _CTYPE = {
     "float16": "__fp16",
     "float64": "double",
     "int32": "int32_t",
+    "uint32": "uint32_t",
     "int64": "int64_t",
     "int16": "int16_t",
     "int8": "int8_t",
@@ -68,9 +69,10 @@ class BufferPlan:
 
     def scalar_word(self, value) -> int:
         """Encode a by-value argument in the signed FastRPC wire word."""
-        if self.ctype == "float":
-            return struct.unpack("<i", struct.pack("<f", value))[0]
-        return int(value)
+        if self.ctype == "int32_t":
+            return int(value)
+        fmt = "<I" if self.ctype == "uint32_t" else "<f"
+        return struct.unpack("<i", struct.pack(fmt, value))[0]
 
     def scalar_expr(self, word: str) -> str:
         """Convert a wire word into the C++ kernel argument."""

@@ -413,6 +413,40 @@ def test_by_value_float32_reaches_jit_and_resident_calls():
             s.pipeline([(kernel, 0, (src, dst, s.STEP))], 1)
 
 
+@DEVICE
+def test_uint32_tensor_and_scalar_arguments_keep_all_bits():
+    import tilelang
+
+    @T.prim_func
+    def add_word(x: T.Tensor((4,), "uint32"), y: T.Tensor((4,), "uint32"), seed: T.uint32):
+        with T.Kernel(1):
+            for i in T.serial(4):
+                y[i] = x[i] + seed
+
+    words = [0, 1, 0x80000000, 0xFFFFFFFF]
+    x = torch.tensor(words, dtype=torch.uint32)
+    jit = tilelang.compile(add_word, target="hexagon", out_idx=1)
+    try:
+        for value in (7, 0x80000000, 0xFFFFFFFF):
+            actual = jit(x, value)
+            assert actual.dtype == torch.uint32
+            assert actual.tolist() == [(word + value) & 0xFFFFFFFF for word in words]
+    finally:
+        jit.adapter.close()
+
+    with session.Session([(add_word, [1])]) as s:
+        (kernel,) = s.kernels
+        src, dst = s.buffer(16), s.buffer(16)
+        src.write(x)
+        s.pipeline([(kernel, 0, (src, dst, 0xFFFFFFFF))], 1)
+        assert struct.unpack("<4I", dst.read()) == (0xFFFFFFFF, 0, 0x7FFFFFFF, 0xFFFFFFFE)
+        s.run_sequence([session.Run(kernel, (src, dst, 0x80000000))])
+        assert struct.unpack("<4I", dst.read()) == (0x80000000, 0x80000001, 0, 0x7FFFFFFF)
+        for first in (0x7FFFFFFF, 0x80000000):
+            s.pipeline([(kernel, 0, (src, dst, s.STEP + first))], 2)
+            assert struct.unpack("<4I", dst.read()) == tuple((word + first + 1) & 0xFFFFFFFF for word in words)
+
+
 def test_imported_helper_preceding_the_kernel_entry(monkeypatch):
     import tilelang
     from tilelang import tvm

@@ -484,7 +484,8 @@ barrier and does not release resources or drain DMA. See the
     bytes back and drops them, so a dirty line a kernel left cannot overwrite the
     host's bytes later; before a host read, it writes them back.
   - **Arguments.** Each parameter takes, per call, a `DeviceBuffer`, a tensor (copied
-    inline), or a by-value int32 or float32 scalar. The host converts a Python coefficient
+    inline), or a by-value int32, uint32 or float32 scalar. A uint32 argument accepts Python
+    integers from 0 through 2³² − 1. The host converts a Python coefficient
     to FP32 and sends the resulting bits, including signed zero, in one wire word. Pipeline
     stages accept constant coefficients. `Session.STEP` requires an integer parameter.
   - **Imported C.** By default the Session compiles all kernels in one C++
@@ -507,7 +508,7 @@ barrier and does not release resources or drain DMA. See the
     closes the Session without replaying the list, and the ordinary socket
     timeout is restored after a completed sequence.
     Each Run targets process 0 and supplies every parameter, using resident buffers
-    and int32 or float32 scalars. A Run buffer remains 128-byte aligned and must
+    and int32, uint32 or float32 scalars. A Run buffer remains 128-byte aligned and must
     contain the kernel's full static extent. Copy uses arbitrary byte offsets
     relative to its views, checks cache synchronization in every mapping process, and supports overlap
     via `memmove`. No loop, branch, automatic retry, or model logic is implicit.

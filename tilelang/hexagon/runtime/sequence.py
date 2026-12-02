@@ -114,7 +114,9 @@ def encode(session, operations):
                         scalar = plan.scalar_word(value)
                     else:
                         scalar = _integer(value, "a Run scalar")
-                        if plan.ctype != "int32_t" or not -(1 << 31) <= scalar < 1 << 31:
+                        if plan.ctype == "uint32_t":
+                            scalar = plan.scalar_word(scalar)
+                        elif not -(1 << 31) <= scalar < 1 << 31:
                             raise ValueError("Run integer scalar must fit in int32")
                     payload += struct.pack("<IIQQ", 3, scalar & 0xFFFFFFFF, 0, 0)
                 else:

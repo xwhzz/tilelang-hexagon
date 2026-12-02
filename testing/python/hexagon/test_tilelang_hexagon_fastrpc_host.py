@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 
 import pytest
@@ -71,11 +72,29 @@ def test_one_shot_propagates_close_failure(driver, monkeypatch):
     assert "close failed: 0x1005" in result.stderr
 
 
-@pytest.mark.parametrize(("value", "word"), [(0.375, 0x3EC00000), (-0.5, -1090519040), (-0.0, -(1 << 31)), (2**-149, 1)])
-def test_one_shot_driver_transports_float32_bits(driver, value, word):
-    (plan,) = fastrpc._plan([KernelParam("float32", [])], [])
+@pytest.mark.parametrize(
+    ("dtype", "value", "word"),
+    [
+        ("float32", 0.375, 0x3EC00000),
+        ("float32", -0.5, -1090519040),
+        ("float32", -0.0, -(1 << 31)),
+        ("float32", 2**-149, 1),
+        ("uint32", 7, 7),
+        ("uint32", 0x80000000, -(1 << 31)),
+        ("uint32", 0xFFFFFFFF, -1),
+    ],
+)
+def test_one_shot_driver_transports_scalar_bits(driver, dtype, value, word):
+    (plan,) = fastrpc._plan([KernelParam(dtype, [])], [])
     result = subprocess.run([str(driver), "3", str(plan.scalar_word(value))], capture_output=True, text=True, check=True, timeout=5)
     assert result.stdout == f"domain=3 value={word}\n"
+
+
+@pytest.mark.parametrize("value", [-1, 1 << 32, 1.5])
+def test_uint32_scalar_rejects_values_outside_its_domain(value):
+    (plan,) = fastrpc._plan([KernelParam("uint32", [])], [])
+    with pytest.raises(struct.error):
+        plan.scalar_word(value)
 
 
 def test_cooperative_dispatch_preserves_policy_and_first_error(tmp_path):
