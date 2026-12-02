@@ -1040,9 +1040,29 @@ void CodeGenTileLangHexagon::VisitExpr_(const BroadcastNode *op,
   os << ")(" << v << "))";
 }
 
+// The scalar half exp helper returns float because the SDK's __fp16 is a
+// storage type. Restore the operand and result types at the call boundary.
+// A direct widening can keep the rounded value in an fp32 register.
+bool CodeGenTileLangHexagon::PrintScalarHalfExp(const CallNode *op, bool widen,
+                                                std::ostream &os) {
+  if (!op || !op->op.same_as(tl::hexagon_exp()) ||
+      op->dtype != DataType::Float(16))
+    return false;
+  const HexagonBuiltin &builtin = *FindHexagonBuiltin(op);
+  headers_.insert(builtin.header);
+  ICHECK_EQ(op->args.size(), 1U);
+  os << (widen ? "tl_hvx_round_half(" : "static_cast<half>(")
+     << builtin.function << "(static_cast<half>(" << PrintExpr(op->args[0])
+     << ")))";
+  return true;
+}
+
 void CodeGenTileLangHexagon::VisitExpr_(const CastNode *op,
                                         std::ostream &os) { // NOLINT(*)
   DataType dtype = op->dtype;
+  if (dtype == DataType::Float(32) &&
+      PrintScalarHalfExp(op->value.as<CallNode>(), true, os))
+    return;
   // Comparisons have boolean dtype in TIR. Packed 4-bit vectors use byte
   // storage lanes and are handled by the existing packed data paths.
   if (dtype.is_scalar() || !op->value.dtype().is_bool() ||
@@ -1067,6 +1087,8 @@ void CodeGenTileLangHexagon::VisitExpr_(const CastNode *op,
 
 void CodeGenTileLangHexagon::VisitExpr_(const CallNode *op,
                                         std::ostream &os) { // NOLINT(*)
+  if (PrintScalarHalfExp(op, false, os))
+    return;
   if (op->op.same_as(builtin::address_of())) {
     const auto *load = op->args[0].as<BufferLoadNode>();
     if (load && load->buffer->dtype.bits() == 4) {

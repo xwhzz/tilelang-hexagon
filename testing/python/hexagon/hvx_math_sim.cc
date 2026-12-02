@@ -4,6 +4,32 @@
 #include <stdio.h>
 #include <tl_templates/hexagon/hvx_math.h>
 
+// Check both signs on either side of every binary16 rounding midpoint,
+// including zero, the smallest normal, and overflow.
+static bool check_scalar_half_rounding() {
+  for (uint16_t h = 0; h < 0x7c00; ++h) {
+    float lo = __builtin_bit_cast(half, h);
+    uint16_t next = h + 1;
+    float hi =
+        next == 0x7c00 ? 65536.0f : (float)__builtin_bit_cast(half, next);
+    uint32_t mid = __builtin_bit_cast(uint32_t, (lo + hi) * 0.5f);
+    for (uint32_t bits = mid - 1; bits <= mid + 1; ++bits) {
+      for (uint32_t sign : {0u, 0x80000000u}) {
+        float x = __builtin_bit_cast(float, bits | sign);
+        float expected = static_cast<float>(static_cast<half>(x));
+        if (__builtin_bit_cast(uint32_t, tl_hvx_round_half(x)) !=
+            __builtin_bit_cast(uint32_t, expected))
+          return false;
+      }
+    }
+  }
+  for (float x : {0.0f, -0.0f, __builtin_inff(), -__builtin_inff()})
+    if (__builtin_bit_cast(uint32_t, tl_hvx_round_half(x)) !=
+        __builtin_bit_cast(uint32_t, x))
+      return false;
+  return __builtin_isnan(tl_hvx_round_half(__builtin_nanf("")));
+}
+
 // Clang pads a 96-lane native vector to 512 bytes. All three logical HVX
 // registers must remain usable by callers of the header template.
 static bool check_three_register_division() {
@@ -23,6 +49,8 @@ int main(int argc, char **argv) {
   SIM_SET_HVX_DOUBLE_MODE;
   if (!check_three_register_division())
     return 7;
+  if (!check_scalar_half_rounding())
+    return 8;
   FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
   if (!in || !out)
     return 2;

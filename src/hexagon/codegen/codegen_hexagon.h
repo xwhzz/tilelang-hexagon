@@ -82,6 +82,7 @@ protected:
   void EmitPreamble_(std::ostream &os) const final;
 
 private:
+  bool PrintScalarHalfExp(const CallNode *op, bool widen, std::ostream &os);
   /*! \brief names of the kernel functions emitted in this module */
   ffi::Array<ffi::String> function_names_;
 
