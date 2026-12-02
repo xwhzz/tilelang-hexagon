@@ -65,18 +65,25 @@ template <typename T>
 constexpr bool tl_reduce_is_float =
     std::is_floating_point_v<T> || std::is_same_v<T, half>;
 
+// v73/v75 fp32 sums take the native IEEE add (tl_hvx_add_sf_ieee): legacy
+// Qfloat is not an fp32 sum, while the IEEE add makes a sum that fp32
+// represents exact. The reduce call sites are generated IEEE scopes
+// (codegen_hexagon.cc), where the add inlines.
+#if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
+    __HVX_LENGTH__ == 128
+#define TL_REDUCE_IEEE_SUM 1
+#endif
+
 // The combine of two registers, or of two scalars. An fp32 register sum is
-// spelled out as sf + sf through qf32 and back, as hvx_math.h's adds are:
-// hexagon-clang 19 miscompiled long chains of generic fp32 vector adds (a
-// Crouton row lost one tile's sum), and of qf32 values kept across permutes
-// and spills.
+// spelled out as an explicit HVX add, as hvx_math.h's adds are: hexagon-clang
+// 19 miscompiled long chains of generic fp32 vector adds (a Crouton row lost
+// one tile's sum), and of qf32 values kept across permutes and spills.
 template <int K, typename V> TL_DEVICE V tl_reduce_combine(V a, V b) {
   if constexpr ((K == TL_REDUCE_SUM || K == TL_REDUCE_ABSSUM) &&
                 std::is_same_v<V, tl_hvx_reg<float>>) {
-#if __HVX_ARCH__ == 73
-    // Legacy Qfloat is fully represented in the vector bits across a spill.
-    return tl_hvx_bitcast<V>(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(
-        tl_hvx_bitcast<HVX_Vector>(a), tl_hvx_bitcast<HVX_Vector>(b))));
+#if defined(TL_REDUCE_IEEE_SUM)
+    return tl_hvx_bitcast<V>(tl_hvx_add_sf_ieee(tl_hvx_bitcast<HVX_Vector>(a),
+                                                tl_hvx_bitcast<HVX_Vector>(b)));
 #else
     // v79 Qfloat state cannot survive a spill. Keep its producer and
     // conversion in one block so register allocation only sees IEEE values.
@@ -189,7 +196,10 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
   if constexpr (std::is_same_v<A, S>) {
     return tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(src[0]));
   } else if constexpr (std::is_same_v<A, float> && std::is_same_v<S, half>) {
-    HVX_VectorPair w = tl_hvx_convert_hf_to_sf(src[0]);
+    // Only max/min see a NaN's sign.
+    HVX_VectorPair w = K == TL_REDUCE_SUM || K == TL_REDUCE_ABSSUM
+                           ? tl_hvx_convert_hf_to_sf_arith(src[0])
+                           : tl_hvx_convert_hf_to_sf(src[0]);
     return tl_reduce_combine<K>(
         tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_lo_W(w))),
         tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_hi_W(w))));
@@ -264,9 +274,17 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_load_step(const S *p) {
 template <int K, typename A, typename S>
 TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
   // In the abs reductions, 0 (whose absolute value is the identity).
-  tl_hvx_reg<S> pad = tl_reduce_identity<K, S>();
-  if constexpr (tl_reduce_is_abs<K>)
+  tl_hvx_reg<S> pad;
+  if constexpr (tl_reduce_is_abs<K>) {
     pad = static_cast<S>(0);
+  } else if constexpr (sizeof(S) > sizeof(A) && K == TL_REDUCE_MIN) {
+    // Tail lanes must remain neutral after conversion from S to A.
+    pad = static_cast<S>(std::numeric_limits<A>::max());
+  } else if constexpr (sizeof(S) > sizeof(A) && K == TL_REDUCE_MAX) {
+    pad = static_cast<S>(std::numeric_limits<A>::lowest());
+  } else {
+    pad = tl_reduce_identity<K, S>();
+  }
   HVX_Vector x[tl_reduce_step_regs<A, S>];
 #pragma clang loop unroll(full)
   for (int r = 0; r < tl_reduce_step_regs<A, S>; ++r) {
@@ -286,7 +304,8 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
 // An fp32 sum of a long row keeps its accumulators in qf32, one qf32 + sf add
 // per step, and converts once: the spelled-out sf + sf of tl_reduce_combine
 // is two instructions. The qf32 values live in the row's loop only, across
-// no permutes or spills.
+// no permutes or spills. v73/v75 add in IEEE fp32 instead, one instruction a
+// step too (tl_hvx_add_sf_ieee).
 template <int K, typename A, typename S>
 constexpr bool tl_reduce_qf32_row =
     std::is_same_v<A, float> &&
@@ -310,15 +329,33 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_qf32_sum(const S *row, int steps) {
   // fp32 register, or the two fp32 halves of a widened fp16 register.
   auto first = [&](int s) TL_HEXAGON_VECTOR_INLINE {
     HVX_Vector x = load(s);
+#if defined(TL_REDUCE_IEEE_SUM)
+    if constexpr (std::is_same_v<S, float>) {
+      return x;
+    } else {
+      HVX_VectorPair w = tl_hvx_convert_hf_to_sf_arith(x);
+      return tl_hvx_add_sf_ieee(Q6_V_lo_W(w), Q6_V_hi_W(w));
+    }
+#else
     if constexpr (std::is_same_v<S, float>) {
       return Q6_Vqf32_vadd_VsfVsf(x, Q6_V_vzero());
     } else {
       HVX_VectorPair w = tl_hvx_convert_hf_to_sf(x);
       return Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(w), Q6_V_hi_W(w));
     }
+#endif
   };
   auto next = [&](HVX_Vector acc, int s) TL_HEXAGON_VECTOR_INLINE {
     HVX_Vector x = load(s);
+#if defined(TL_REDUCE_IEEE_SUM)
+    if constexpr (std::is_same_v<S, float>) {
+      return tl_hvx_add_sf_ieee(acc, x);
+    } else {
+      HVX_VectorPair w = tl_hvx_convert_hf_to_sf_arith(x);
+      return tl_hvx_add_sf_ieee(acc,
+                                tl_hvx_add_sf_ieee(Q6_V_lo_W(w), Q6_V_hi_W(w)));
+    }
+#else
     if constexpr (std::is_same_v<S, float>) {
       return Q6_Vqf32_vadd_Vqf32Vsf(acc, x);
     } else {
@@ -327,6 +364,7 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_qf32_sum(const S *row, int steps) {
       return Q6_Vqf32_vadd_Vqf32Vqf32(
           acc, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(w), Q6_V_hi_W(w)));
     }
+#endif
   };
   HVX_Vector a0 = first(0), a1 = first(1), a2 = first(2), a3 = first(3);
   int s = 4;
@@ -338,18 +376,23 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_qf32_sum(const S *row, int steps) {
   }
   for (; s < steps; ++s)
     a0 = next(a0, s);
+#if defined(TL_REDUCE_IEEE_SUM)
+  return tl_hvx_bitcast<tl_hvx_reg<A>>(tl_hvx_add_sf_ieee(
+      tl_hvx_add_sf_ieee(a0, a1), tl_hvx_add_sf_ieee(a2, a3)));
+#else
   return tl_hvx_bitcast<tl_hvx_reg<A>>(
       Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
           Q6_Vqf32_vadd_Vqf32Vqf32(a0, a1), Q6_Vqf32_vadd_Vqf32Vqf32(a2, a3))));
+#endif
 }
 
 #if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
     __HVX_LENGTH__ == 128
-// Keep half widening and the explicit Qfloat loop in one leaf across v73/v75's
-// IEEE entry boundary. This avoids spilling the caller's live vectors around
-// individual widening steps without changing the FP32-source reduction path.
+// Keep half widening and the row's loop of IEEE adds in one leaf. This avoids
+// spilling the caller's live vectors around individual widening steps without
+// changing the FP32-source reduction path.
 template <int K, typename A, bool Aligned>
-static __attribute__((noinline)) tl_hvx_reg<A>
+TL_HEXAGON_IEEE_ARITHMETIC static __attribute__((noinline)) tl_hvx_reg<A>
 tl_reduce_qf32_half_sum(const half *row, int steps) {
   return tl_reduce_qf32_sum<K, A, half, Aligned>(row, steps);
 }

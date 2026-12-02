@@ -546,28 +546,48 @@ TL_DEVICE HVX_Vector tl_crouton_pair_factors(const uint16_t *h, int q) {
       static_cast<int>(h[4 * q] | (uint32_t(h[4 * q + 2]) << 16)));
 }
 
+#if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
+    __HVX_LENGTH__ == 128
+// HMX output tiles reach fp32 rows of C through native IEEE operations on
+// v73/v75, whose Qfloat is not fp32: converting a qf32 product or sum to IEEE
+// sets the low significand bit of most results. The product of two fp16
+// values is exact in fp32, and the IEEE add rounds C's sum once. Those
+// stores run in IEEE leaves, one call per tile from a default-feature caller
+// (an HMX GEMM).
+#define TL_CROUTON_SF_IEEE 1
+#endif
+
+// a + b of two IEEE fp32 registers, as IEEE fp32.
+TL_DEVICE HVX_Vector tl_crouton_add_sf(HVX_Vector a, HVX_Vector b) {
+#if defined(TL_CROUTON_SF_IEEE)
+  return tl_hvx_add_sf_ieee(a, b);
+#else
+  return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+#endif
+}
+
 // Writes the fp16 Crouton tile `tile` into the 32 x 32 block at `dst`, or adds
 // it (Accumulate); Scaled multiplies row i by scale[i * ld], in fp16. Rows: the
 // block is row-major, element (i, j) at dst[i * ldc + j], fp16 or fp32;
 // Aligned when its rows start on register boundaries (fp32) or half-register
 // ones (fp16). Otherwise dst is a Crouton tile, fp16.
 template <bool Accumulate, bool Rows, bool Aligned, bool Scaled, typename D>
-TL_DEVICE void tl_crouton_tile_store(D *__restrict__ dst, int ldc,
-                                     const half *__restrict__ tile,
-                                     const float *__restrict__ scale = 0,
-                                     int ld = 1) {
+TL_DEVICE void tl_crouton_tile_store_impl(D *__restrict__ dst, int ldc,
+                                          const half *__restrict__ tile,
+                                          const float *__restrict__ scale = 0,
+                                          int ld = 1) {
   const HVX_Vector *t = reinterpret_cast<const HVX_Vector *>(tile);
   alignas(128) uint16_t h[64];
   if constexpr (Scaled)
     tl_crouton_row_factors(h, scale, ld);
   // Row pair q's factors (1.0 unscaled), and the pair scaled.
-  auto factors = [&](int q) {
+  auto factors = [&](int q) TL_HEXAGON_VECTOR_INLINE {
     if constexpr (Scaled)
       return tl_crouton_pair_factors(h, q);
     else
       return Q6_Vh_vsplat_R(0x3c00);
   };
-  auto pair = [&](int q) {
+  auto pair = [&](int q) TL_HEXAGON_VECTOR_INLINE {
     if constexpr (Scaled)
       return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(t[q], factors(q)));
     else
@@ -598,6 +618,16 @@ TL_DEVICE void tl_crouton_tile_store(D *__restrict__ dst, int ldc,
       }
 #pragma clang loop unroll(full)
       for (int i = 0; i < 2; ++i) {
+#if defined(TL_CROUTON_SF_IEEE)
+        HVX_VectorPair w = Q6_Wsf_vmpy_VhfVhf(t[q + i], factors(q + i));
+        HVX_Vector even = Q6_V_lo_W(w), odd = Q6_V_hi_W(w);
+        if constexpr (Accumulate) {
+          even = tl_crouton_add_sf(even, x[2 * i]);
+          odd = tl_crouton_add_sf(odd, x[2 * i + 1]);
+        }
+        tl_hvx_store<Aligned>(r + 2 * i * ldc, even);
+        tl_hvx_store<Aligned>(r + (2 * i + 1) * ldc, odd);
+#else
 #if __HVX_ARCH__ < 79
         if constexpr (!Scaled) {
           HVX_VectorPair w = tl_hvx_convert_hf_to_sf(t[q + i]);
@@ -619,6 +649,7 @@ TL_DEVICE void tl_crouton_tile_store(D *__restrict__ dst, int ldc,
         }
         tl_hvx_store<Aligned>(r + 2 * i * ldc, Q6_Vsf_equals_Vqf32(even));
         tl_hvx_store<Aligned>(r + (2 * i + 1) * ldc, Q6_Vsf_equals_Vqf32(odd));
+#endif
       }
     }
   } else {
@@ -642,9 +673,9 @@ TL_DEVICE void tl_crouton_tile_store(D *__restrict__ dst, int ldc,
 // what they hold. Aligned as for tl_crouton_tile_store: whole rows (cols of
 // 32) then store whole registers or half registers.
 template <bool Accumulate, bool Rows, bool Aligned, typename D>
-TL_DEVICE void tl_crouton_tile_store_part(D *__restrict__ dst, int ldc,
-                                          const half *__restrict__ tile,
-                                          int rows, int cols) {
+TL_DEVICE void tl_crouton_tile_store_part_impl(D *__restrict__ dst, int ldc,
+                                               const half *__restrict__ tile,
+                                               int rows, int cols) {
   const HVX_Vector *t = reinterpret_cast<const HVX_Vector *>(tile);
   if constexpr (!Rows) {
     static_assert(std::is_same_v<D, half>, "Crouton tiles are fp16");
@@ -675,14 +706,12 @@ TL_DEVICE void tl_crouton_tile_store_part(D *__restrict__ dst, int ldc,
           HVX_Vector w = row[i];
           if (cols == 32) {
             if constexpr (Accumulate)
-              w = Q6_Vsf_equals_Vqf32(
-                  Q6_Vqf32_vadd_VsfVsf(w, tl_hvx_load<Aligned>(r)));
+              w = tl_crouton_add_sf(w, tl_hvx_load<Aligned>(r));
             tl_hvx_store<Aligned>(r, w);
             continue;
           }
           if constexpr (Accumulate)
-            w = Q6_Vsf_equals_Vqf32(
-                Q6_Vqf32_vadd_VsfVsf(w, tl_hvx_load_bytes(r, cols * 4)));
+            w = tl_crouton_add_sf(w, tl_hvx_load_bytes(r, cols * 4));
           tl_hvx_store_bytes(r, w, cols * 4);
         } else {
           static_assert(std::is_same_v<D, half>, "fp16 or fp32 matrices");
@@ -699,6 +728,57 @@ TL_DEVICE void tl_crouton_tile_store_part(D *__restrict__ dst, int ldc,
       }
     }
   }
+}
+
+#if defined(TL_CROUTON_SF_IEEE)
+template <bool Accumulate, bool Aligned, bool Scaled>
+static inline __attribute__((target("hvx-ieee-fp"))) void
+tl_crouton_tile_store_sf(float *__restrict__ dst, int ldc,
+                         const half *__restrict__ tile, const float *scale,
+                         int ld) {
+  tl_crouton_tile_store_impl<Accumulate, true, Aligned, Scaled>(dst, ldc, tile,
+                                                                scale, ld);
+}
+
+template <bool Accumulate, bool Aligned>
+static inline __attribute__((target("hvx-ieee-fp"))) void
+tl_crouton_tile_store_part_sf(float *__restrict__ dst, int ldc,
+                              const half *__restrict__ tile, int rows,
+                              int cols) {
+  tl_crouton_tile_store_part_impl<Accumulate, true, Aligned>(dst, ldc, tile,
+                                                             rows, cols);
+}
+#endif
+
+template <bool Accumulate, bool Rows, bool Aligned, bool Scaled, typename D>
+TL_DEVICE void tl_crouton_tile_store(D *__restrict__ dst, int ldc,
+                                     const half *__restrict__ tile,
+                                     const float *__restrict__ scale = 0,
+                                     int ld = 1) {
+#if defined(TL_CROUTON_SF_IEEE)
+  if constexpr (Rows && std::is_same_v<D, float>) {
+    tl_crouton_tile_store_sf<Accumulate, Aligned, Scaled>(dst, ldc, tile, scale,
+                                                          ld);
+    return;
+  }
+#endif
+  tl_crouton_tile_store_impl<Accumulate, Rows, Aligned, Scaled>(dst, ldc, tile,
+                                                                scale, ld);
+}
+
+template <bool Accumulate, bool Rows, bool Aligned, typename D>
+TL_DEVICE void tl_crouton_tile_store_part(D *__restrict__ dst, int ldc,
+                                          const half *__restrict__ tile,
+                                          int rows, int cols) {
+#if defined(TL_CROUTON_SF_IEEE)
+  if constexpr (Rows && std::is_same_v<D, float>) {
+    tl_crouton_tile_store_part_sf<Accumulate, Aligned>(dst, ldc, tile, rows,
+                                                       cols);
+    return;
+  }
+#endif
+  tl_crouton_tile_store_part_impl<Accumulate, Rows, Aligned>(dst, ldc, tile,
+                                                             rows, cols);
 }
 
 // Copy the active K lanes of one Crouton tile into private HMX staging.

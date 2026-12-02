@@ -57,7 +57,11 @@
 // places, as a megakernel's phases do, stays within the instruction cache.
 #define TL_GEMM static __attribute__((noinline))
 
-constexpr int tl_gemm_min(int a, int b) { return a < b ? a : b; }
+// Always inline: the v73/v75 IEEE scope of tl_gemm_int_scaled_ieee inlines
+// only always_inline callees of the default feature set.
+constexpr inline __attribute__((always_inline)) int tl_gemm_min(int a, int b) {
+  return a < b ? a : b;
+}
 
 constexpr int tl_gemm_log2(int n) {
   return n <= 1 ? 0 : 1 + tl_gemm_log2(n / 2);
@@ -941,6 +945,9 @@ struct tl_gemm_int_row {
   // The row's sum, for a signed B.
   int32_t sum = 0;
 
+  // Inline into the v73/v75 IEEE scope of tl_gemm_int_scaled_ieee.
+  inline __attribute__((always_inline)) tl_gemm_int_row() {}
+
   TL_DEVICE HVX_Vector deal(HVX_Vector v) {
     if constexpr (BBits == 4)
       return Q6_Vb_vdeal_Vb(v);
@@ -1231,6 +1238,17 @@ TL_DEVICE HVX_Vector tl_gemm_wide_planes(HVX_Vector hi, HVX_Vector lo,
                             Q6_Vsf_equals_Vw(lower));
 }
 
+// v73/v75 legacy Qfloat is not fp32 arithmetic: its conversion to IEEE sets
+// the low significand bit of most results, so even exact sums and products
+// come out an ulp off. There the block-scaled GEMM keeps its scales and sums
+// in native IEEE fp32, as wide groups do on every target.
+#if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
+    __HVX_LENGTH__ == 128
+constexpr bool tl_gemm_scaled_ieee = true;
+#else
+constexpr bool tl_gemm_scaled_ieee = false;
+#endif
+
 // The groups [g0, g0 + groups) of NB panels, from the staged chunk of A's row
 // that starts at group g0, added to their fp32 sums `total`. sfa and sfb hold
 // the factors of the row of A and of the panels' rows of B, from group 0.
@@ -1244,6 +1262,7 @@ TL_DEVICE void tl_gemm_int_panels_scaled(
   constexpr int lane = 32 / BBits;
   constexpr int steps = Group / lane;
   constexpr bool hi_signed = planes == 2 || std::is_signed_v<TA>;
+  constexpr bool IEEE = Wide || tl_gemm_scaled_ieee;
   const HVX_Vector nibble = Q6_Vb_vsplat_R(0x0F);
   const HVX_Vector flip = Q6_Vb_vsplat_R(BBits == 4 ? 0x88 : 0x80);
 #pragma clang loop unroll(disable)
@@ -1283,7 +1302,7 @@ TL_DEVICE void tl_gemm_int_panels_scaled(
     // chain of products added to one accumulator each. A's factor joins B's
     // here only when A has one per group (GroupA); else at the end.
     HVX_Vector scale[NB];
-    tl_gemm_half_rows_sf<NB, Wide>(scale, sfb + ((g0 + g) / sfb_per) * ld_sfb);
+    tl_gemm_half_rows_sf<NB, IEEE>(scale, sfb + ((g0 + g) / sfb_per) * ld_sfb);
     if constexpr (GroupA) {
       float a_scale = sfa[(g0 + g) / sfa_per];
       int32_t a_bits;
@@ -1292,7 +1311,7 @@ TL_DEVICE void tl_gemm_int_panels_scaled(
 #pragma clang loop unroll(full)
       for (int b = 0; b < NB; ++b)
         scale[b] =
-            Wide ? Q6_Vsf_vmpy_VsfVsf(scale[b], va)
+            IEEE ? Q6_Vsf_vmpy_VsfVsf(scale[b], va)
                  : Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(scale[b], va));
     }
     HVX_Vector offset;
@@ -1311,8 +1330,13 @@ TL_DEVICE void tl_gemm_int_panels_scaled(
           r = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(r, 8), acc[1][b]);
         if constexpr (BSigned)
           r = Q6_Vw_vsub_VwVw(r, offset);
-        HVX_Vector p = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(r), scale[b]);
-        total[b] = Q6_Vqf32_vadd_Vqf32Vqf32(total[b], p);
+        if constexpr (IEEE) {
+          total[b] = Q6_Vsf_vadd_VsfVsf(
+              total[b], Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(r), scale[b]));
+        } else {
+          HVX_Vector p = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(r), scale[b]);
+          total[b] = Q6_Vqf32_vadd_Vqf32Vqf32(total[b], p);
+        }
       }
     }
   }
@@ -1321,6 +1345,8 @@ TL_DEVICE void tl_gemm_int_panels_scaled(
 // An unsigned B needs no group sums.
 struct tl_gemm_int_no_sums {
   int32_t sum[1] = {0};
+  // Inline into the v73/v75 IEEE scope of tl_gemm_int_scaled_ieee.
+  inline __attribute__((always_inline)) tl_gemm_int_no_sums() {}
 };
 
 // The panels an accumulator block of tl_hvx_gemm_int_scaled holds: 4, or the
@@ -1377,19 +1403,29 @@ TL_DEVICE void tl_gemm_wide_groups(float *C, const TA *A, const uint8_t *B,
   }
 }
 
-// Keep the v73/v75 native IEEE feature on wide panel computations.
+// Keep the v73/v75 native IEEE feature on IEEE panel computations.
 template <typename F, typename Width>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 tl_gemm_wide_scaled_block(F &block, int p, Width width) {
   [[clang::always_inline]] block(p, width);
 }
 
+// Whether one scale group's integer dot can exceed int32, so that its groups
+// take the wide (byte plane) path.
+template <typename TA, int BBits, bool BSigned, int GA, int GB>
+constexpr bool tl_gemm_int_scaled_wide =
+    int64_t{tl_gemm_min(GA, GB)} *
+        (std::is_signed_v<TA> ? -int64_t{std::numeric_limits<TA>::min()}
+                              : int64_t{std::numeric_limits<TA>::max()}) *
+        (BSigned ? (1 << (BBits - 1)) : (1 << BBits) - 1) >
+    INT32_MAX;
+
 template <int M, int N, int K, int BBits, bool BSigned, int LdA, int LdC,
           int GA, int GB, bool AlignC, typename TA>
-TL_GEMM void tl_hvx_gemm_int_scaled(float *C, const TA *A, const void *B_,
-                                    int panel_bytes, const float *sfa,
-                                    int ld_sfa, const half *sfb, int ld_sfb,
-                                    bool clear) {
+TL_DEVICE void tl_gemm_int_scaled_body(float *C, const TA *A, const void *B_,
+                                       int panel_bytes, const float *sfa,
+                                       int ld_sfa, const half *sfb, int ld_sfb,
+                                       bool clear) {
   const uint8_t *B = static_cast<const uint8_t *>(B_);
   static_assert(std::is_same_v<TA, int8_t> || std::is_same_v<TA, uint8_t> ||
                     std::is_same_v<TA, int16_t>,
@@ -1401,10 +1437,8 @@ TL_GEMM void tl_hvx_gemm_int_scaled(float *C, const TA *A, const void *B_,
   static_assert(N % 32 == 0 && K % GA == 0 && K % GB == 0 &&
                     Group % lane == 0 && GA % Group == 0 && GB % Group == 0,
                 "HVX block-scaled GEMM: whole panels and whole scale groups");
-  constexpr int MaxA = std::is_signed_v<TA> ? -std::numeric_limits<TA>::min()
-                                            : std::numeric_limits<TA>::max();
-  constexpr int MaxB = BSigned ? (1 << (BBits - 1)) : (1 << BBits) - 1;
-  constexpr bool Wide = int64_t{Group} * MaxA * MaxB > INT32_MAX;
+  constexpr bool Wide = tl_gemm_int_scaled_wide<TA, BBits, BSigned, GA, GB>;
+  constexpr bool IEEE = Wide || tl_gemm_scaled_ieee;
   // Keep the staged byte planes within 16 KiB and each plane's dot in int32.
   if constexpr (Wide && (sizeof(TA) != 2 || Group > 8192)) {
     tl_gemm_wide_groups<M, N, K, BBits, BSigned, LdA, LdC, GA, GB>(
@@ -1478,21 +1512,22 @@ TL_GEMM void tl_hvx_gemm_int_scaled(float *C, const TA *A, const void *B_,
         }
 #pragma clang loop unroll(full)
         for (int b = 0; b < NB; ++b) {
-          HVX_Vector r = Wide ? total[b] : tl_gemm_result(total[b]);
+          HVX_Vector r = IEEE ? total[b] : tl_gemm_result(total[b]);
           if constexpr (GA >= K)
-            r = Wide ? Q6_Vsf_vmpy_VsfVsf(r, va)
+            r = IEEE ? Q6_Vsf_vmpy_VsfVsf(r, va)
                      : tl_gemm_result(Q6_Vqf32_vmpy_VsfVsf(r, va));
           if (!clear) {
             HVX_Vector old = tl_hvx_load<RowsC>(c0 + 32 * (p + b));
-            r = Wide ? Q6_Vsf_vadd_VsfVsf(r, old) : tl_gemm_add_sf(r, old);
+            r = IEEE ? Q6_Vsf_vadd_VsfVsf(r, old) : tl_gemm_add_sf(r, old);
           }
           tl_hvx_store<RowsC>(c0 + 32 * (p + b), r);
         }
       };
-      // Wide blocks inherit the IEEE feature of the v73/v75 caller. Leave
-      // ordinary blocks to the original inlining policy.
+      // IEEE blocks inline through the v73/v75 IEEE leaf, so the lambda's
+      // IEEE operations are selected in a feature scope. Leave other blocks to
+      // the original inlining policy.
       auto apply = [&](int p, auto width) TL_HEXAGON_VECTOR_INLINE {
-        if constexpr (Wide) {
+        if constexpr (IEEE) {
           tl_gemm_wide_scaled_block(block, p, width);
         } else {
           block(p, width);
@@ -1506,4 +1541,34 @@ TL_GEMM void tl_hvx_gemm_int_scaled(float *C, const TA *A, const void *B_,
               std::integral_constant<int, Panels % Block>{});
     }
   }
+}
+
+// The v73/v75 entry of ordinary (not wide) groups, whose arithmetic is IEEE
+// there (tl_gemm_scaled_ieee): the whole call is an IEEE scope, so it inlines.
+// An IEEE leaf called from a default-feature function stays out of line,
+// which cost small calls 5 to 12% in simulator cycles. Wide groups keep their
+// IEEE leaf in the default-feature call.
+template <int M, int N, int K, int BBits, bool BSigned, int LdA, int LdC,
+          int GA, int GB, bool AlignC, typename TA>
+TL_HEXAGON_IEEE_ARITHMETIC TL_GEMM void
+tl_gemm_int_scaled_ieee(float *C, const TA *A, const void *B_, int panel_bytes,
+                        const float *sfa, int ld_sfa, const half *sfb,
+                        int ld_sfb, bool clear) {
+  tl_gemm_int_scaled_body<M, N, K, BBits, BSigned, LdA, LdC, GA, GB, AlignC>(
+      C, A, B_, panel_bytes, sfa, ld_sfa, sfb, ld_sfb, clear);
+}
+
+template <int M, int N, int K, int BBits, bool BSigned, int LdA, int LdC,
+          int GA, int GB, bool AlignC, typename TA>
+TL_GEMM void tl_hvx_gemm_int_scaled(float *C, const TA *A, const void *B_,
+                                    int panel_bytes, const float *sfa,
+                                    int ld_sfa, const half *sfb, int ld_sfb,
+                                    bool clear) {
+  if constexpr (tl_gemm_scaled_ieee &&
+                !tl_gemm_int_scaled_wide<TA, BBits, BSigned, GA, GB>)
+    tl_gemm_int_scaled_ieee<M, N, K, BBits, BSigned, LdA, LdC, GA, GB, AlignC>(
+        C, A, B_, panel_bytes, sfa, ld_sfa, sfb, ld_sfb, clear);
+  else
+    tl_gemm_int_scaled_body<M, N, K, BBits, BSigned, LdA, LdC, GA, GB, AlignC>(
+        C, A, B_, panel_bytes, sfa, ld_sfa, sfb, ld_sfb, clear);
 }

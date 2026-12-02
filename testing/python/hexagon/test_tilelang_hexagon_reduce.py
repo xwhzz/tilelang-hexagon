@@ -558,6 +558,7 @@ def test_narrow_integer_row_extrema_ignore_widened_source_tail(op, cols, sign):
     finally:
         kernel.adapter.close()
 
+
 def _make_unaligned_output(op):
     """Reduces 64 rows into elements [3, 67) of a 70-element buffer."""
 

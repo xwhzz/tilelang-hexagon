@@ -70,10 +70,15 @@ tl_hvx_exp_impl(HVX_Vector input) {
   } else {
     // At this bias the fp32 ULP is one. The rounded exponent is in the
     // low mantissa bits; only those bits are used when scaling the result.
+    // Take k from those bits as an integer and f from that same k. Without
+    // IEEE arithmetic (v79) the compiler forms ki in qf32 and, subtracting
+    // the bias again in qf32, leaves k and f to separate qf32 values that
+    // can be spilled; the kernels build with --disable-handle-qfp, so a
+    // spilled qf32 register reloads changed and f lost one against k.
     HVX_Vector bias = tl_hvx_splat_f(0x1.8p23f);
     ki = Q6_Vsf_vadd_VsfVsf(x, bias);
-    HVX_Vector kf = Q6_Vsf_vsub_VsfVsf(ki, bias);
-    f = Q6_Vsf_vsub_VsfVsf(x, kf);
+    HVX_Vector k = Q6_Vw_vsub_VwVw(ki, bias); // the bias spans one binade
+    f = Q6_Vsf_vsub_VsfVsf(x, Q6_Vsf_equals_Vw(k));
   }
   // 2^f via Horner in qf32:  ((((C5 f + C4) f + C3) f + C2) f + C1) f + C0
   HVX_Vector fq = Q6_Vqf32_vadd_VsfVsf(f, Q6_V_vzero()); // f as qf32

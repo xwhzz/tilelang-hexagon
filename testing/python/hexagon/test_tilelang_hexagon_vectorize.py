@@ -16,6 +16,26 @@ def _source(func, fast_math=False, target="hexagon"):
         return str(tilelang.lower(func, target=target, enable_host_codegen=False, enable_device_compile=False).kernel_source)
 
 
+@pytest.mark.parametrize("workers", [None, 2])
+@pytest.mark.parametrize("allow_alias", [False, True])
+def test_map_pointer_alias_contract(workers, allow_alias):
+    @T.prim_func
+    def add(A: T.Tensor((2, 64), "float32"), B: T.Tensor((2, 64), "float32"), C: T.Tensor((2, 64), "float32")):
+        with T.Kernel(2, num_workers=workers) as bx:
+            if allow_alias:
+                T.annotate_restrict_buffers(A, C)
+            for j in T.Parallel(64):
+                C[bx, j] = A[bx, j] + B[bx, j]
+
+    src = _source(add)
+    signature = next(line for line in src.splitlines() if line.startswith("int32_t add_kernel("))
+    for name in ("A", "B", "C"):
+        exclusive = name == "B" or not allow_alias
+        assert (f"* __restrict__ {name}" in signature) == exclusive
+        if workers:
+            assert (f"tl_exclusive({name})" in src) == exclusive
+
+
 @pytest.mark.parametrize("dtype,vector", [("float16", "half64"), ("float32", "float32"), ("int8", "int8_t128")])
 def test_maps_use_whole_hvx_registers(dtype, vector):
     @T.prim_func
@@ -419,6 +439,77 @@ def test_row_broadcast_maps_match_torch(rows, cols, row_dtype):
         torch.testing.assert_close(y, expected, rtol=2e-3, atol=2e-3)
     finally:
         kernel.adapter.close()
+
+
+@pytest.mark.skipif(__import__("os").environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator")
+@pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
+def test_row_broadcast_exp_matches_torch_on_simulator(arch, tmp_path):
+    # The device test's 64 x 64 case, built with the device kernel flags. On
+    # v79 register pressure there spilled a qf32 value of exp's exponent
+    # reduction; under --disable-handle-qfp it reloaded changed, and the second
+    # register of the strip's second row came out at twice or half its value.
+    import subprocess
+    from pathlib import Path
+
+    import numpy as np
+    import torch
+    from test_tilelang_hexagon_convert_sim import _tool
+
+    target = tvm.target.Target({"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    with target, tvm.transform.PassContext(opt_level=3):
+        source = str(
+            tilelang.lower(_row_map(64, 64, "float32"), target=target, enable_host_codegen=False, enable_device_compile=False).kernel_source
+        )
+    assert "tl_hvx_broadcast_lane<32, 1>(r_lanes, i_lane)" in source
+    # A standalone arena in place of the QURT VTCM allocator.
+    source = source.replace("#include <tl_templates/hexagon/vtcm.h>", "")
+    prelude = """
+#include <stdio.h>
+#include <hexagon_standalone.h>
+alignas(128) static uint8_t arena[8448];
+static uint8_t *tl_vtcm_arena() { return arena; }
+static unsigned tl_vtcm_shared_high_water;
+"""
+    main = """
+alignas(128) static half X[64 * 64], Y[64 * 64];
+alignas(128) static float R[64];
+int main(int argc, char **argv) {
+  if (argc != 3) return 1;
+  SIM_ACQUIRE_HVX; SIM_SET_HVX_DOUBLE_MODE;
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out) return 2;
+  if (fread(X, sizeof(X), 1, in) != 1 || fread(R, sizeof(R), 1, in) != 1) return 3;
+  if (kernel_kernel(X, R, Y)) return 4;
+  if (fwrite(Y, sizeof(Y), 1, out) != 1) return 5;
+  fclose(in); return fclose(out);
+}
+"""
+    program, executable, inputs, output = (tmp_path / name for name in ("row_map.cc", "row_map", "input.bin", "output.bin"))
+    program.write_text(prelude + source + main)
+    gen = torch.Generator().manual_seed(3)
+    x = (torch.randn(64, 64, generator=gen) * 0.5).half()
+    r = torch.randn(64, generator=gen)
+    inputs.write_bytes(x.numpy().tobytes() + r.numpy().tobytes())
+    root = Path(__file__).resolve().parents[3]
+    flags = ["-mllvm", "--disable-handle-qfp", "-mllvm", "-hexagon-insert=false"]  # as fastrpc.py builds kernels
+    compiled = subprocess.run(
+        [_tool("hexagon-clang++"), f"-m{arch}", "-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", *flags]
+        + ["-I", str(root / "src"), str(program), "-o", str(executable)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    simulated = subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", str(executable), "--", str(inputs), str(output)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert simulated.returncode == 0, simulated.stdout + simulated.stderr
+    y = torch.from_numpy(np.frombuffer(output.read_bytes(), np.float16).reshape(64, 64).copy())
+    torch.testing.assert_close(y, torch.exp(x.float() - r[:, None]).half(), rtol=2e-3, atol=2e-3)
 
 
 # Accesses off register boundaries (vmemu).
