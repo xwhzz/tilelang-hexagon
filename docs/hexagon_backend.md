@@ -440,7 +440,12 @@ barrier and does not release resources or drain DMA. See the
   separately from ARM FastRPC time: the ADB or SSH round trip depends on the
   transport and device. Agent replies combine their header and payload to avoid
   a delayed ACK between small writes.
-- **JIT tensor arguments.** Both eager JIT and `tilelang.compile` copy a supplied
+- **JIT tensor arguments.** Pass PyTorch tensors and NumPy arrays with the kernel
+  parameter's dtype. NumPy values use little-endian storage. For a signed `int8`
+  panel, pass `pack_panel(weights, 8).view(torch.int8)`. Packed `int4` and
+  `uint4` inputs take two values per byte. Pass raw bytes to supply a physical
+  buffer directly.
+  Both eager JIT and `tilelang.compile` copy a supplied
   writable PyTorch tensor back into its original view after the kernel succeeds.
   Supply `None` or omit the designated `out_idx` arguments to receive newly
   allocated outputs. Supplying every output returns `None`. Kernels can read the

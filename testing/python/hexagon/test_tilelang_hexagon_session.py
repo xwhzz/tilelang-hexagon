@@ -227,6 +227,49 @@ def test_jit_copies_dense_strided_tensors(src_strides, dst_strides):
         HexagonKernelAdapter.close_all()
 
 
+def test_inline_inputs_check_dtype_before_packing():
+    import numpy as np
+    from tilelang.engine.param import KernelParam
+    from tilelang.hexagon.runtime.tensor import pack_buffer
+
+    param = KernelParam("float16", [4])
+    (plan,) = fastrpc._plan([param], [])
+    x = torch.arange(4, dtype=torch.float16)
+    raw = x.numpy().tobytes()
+    for value in (x, x.numpy(), raw, bytearray(raw), memoryview(raw)):
+        assert pack_buffer(value, param, plan, "add_one") == raw
+    for value in (x.bfloat16(), x.short(), x.numpy().astype("int16"), x.numpy().astype(">f2")):
+        with pytest.raises(ValueError, match=f"argument 0 of add_one expects dtype .*float16, got {value.dtype}"):
+            pack_buffer(value, param, plan, "add_one")
+
+    for dtype in ("int4", "uint4"):
+        packed = KernelParam(dtype, [8])
+        (plan,) = fastrpc._plan([packed], [])
+        data = np.array([0x01, 0x23, 0x45, 0x67], dtype=np.uint8)
+        assert pack_buffer(torch.from_numpy(data), packed, plan, "gemm") == data.tobytes()
+
+
+@DEVICE
+def test_jit_rejects_mismatched_input_dtypes():
+    import tilelang
+
+    @T.prim_func
+    def add_one(x: T.Tensor((64,), "float16"), y: T.Tensor((64,), "float16")):
+        with T.Kernel(1):
+            for i in T.Parallel(64):
+                y[i] = x[i] + T.float16(1)
+
+    kernel = tilelang.compile(add_one, target="hexagon", out_idx=1)
+    try:
+        x = torch.arange(64, dtype=torch.float16)
+        for value in (x.bfloat16(), x.short().numpy()):
+            with pytest.raises(ValueError, match=f"expects dtype .*float16, got {value.dtype}"):
+                kernel(value)
+        torch.testing.assert_close(kernel(x), x + 1, rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
+
+
 def test_writable_arguments_reject_overlap_and_invalid_destinations_before_dispatch():
     from tilelang.engine.param import KernelParam
 
@@ -237,8 +280,8 @@ def test_writable_arguments_reject_overlap_and_invalid_destinations_before_dispa
         (x[:4], x[2:6], "overlap"),
         (x[2:6].numpy(), x[:4], "overlap"),
         (x[:4], x[4:5].expand(4), "non-overlapping"),
-        (x[:4], torch.zeros(4, dtype=torch.int32), "shape or dtype"),
-        (x[:4], torch.zeros((2, 2)), "shape or dtype"),
+        (x[:4], torch.zeros(4, dtype=torch.int32), "expects dtype torch.float32, got torch.int32"),
+        (x[:4], torch.zeros((2, 2)), "incompatible shape"),
         (x[:4], bytearray(16), "PyTorch tensor"),
     ]:
         with pytest.raises((ValueError, TypeError), match=message):

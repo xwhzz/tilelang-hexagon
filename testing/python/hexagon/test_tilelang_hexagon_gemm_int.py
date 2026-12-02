@@ -135,6 +135,11 @@ CASES = [
 ]
 
 
+def _panel_input(values, dtype):
+    packed = pack_panel(values, BITS[dtype])
+    return packed.view(torch.int8) if dtype == "int8" else packed
+
+
 @DEVICE
 @pytest.mark.parametrize("a_dtype,b_dtype", CASES)
 @pytest.mark.parametrize("M,N,K", [(1, 160, 1040), (3, 96, 136)])
@@ -145,7 +150,7 @@ def test_integer_gemms_match_torch(a_dtype, b_dtype, M, N, K):
         a, b = _random((M, K), a_dtype), _random((N, K), b_dtype)
         c = kernel(
             a.to(torch.int16 if a_dtype == "int16" else torch.int8 if a_dtype == "int8" else torch.uint8),
-            pack_panel(b, BITS[b_dtype]),
+            _panel_input(b, b_dtype),
             torch.zeros(M, N, dtype=torch.int32),
         )
         assert torch.equal(c.to(torch.int64), a @ b.t())
@@ -488,7 +493,7 @@ def test_blockscaled_gemms_match_torch(b_dtype, M, N, K, G, GA, split):
         sa = torch.rand(M, K // GA) * 1e-3
         sb = (torch.rand(K // G, N) * 1e-2).half()
         c0 = torch.randn(M, N)
-        c = kernel(a.to(torch.int16), sa, pack_panel(b, BITS[b_dtype]), sb, c0)
+        c = kernel(a.to(torch.int16), sa, _panel_input(b, b_dtype), sb, c0)
         g = min(G, GA)
         dots = (a.double().view(M, 1, K // g, g) * b.double().view(1, N, K // g, g)).sum(-1)  # [M, N, groups]
         fa = sa.double().repeat_interleave(GA // g, dim=1)[:, None]  # [M, 1, groups]
@@ -551,7 +556,7 @@ def test_blockscaled_wide_groups_preserve_integer_dots(dtype, ga, gb, clear, n):
         expected += c0
     kernel = tilelang.compile(_blockscaled(m, n, k, gb, "int16", dtype, clear, ga), out_idx=[5], target="hexagon")
     try:
-        torch.testing.assert_close(kernel(a, sa, pack_panel(w, bits), sb, c0), expected, rtol=0, atol=0)
+        torch.testing.assert_close(kernel(a, sa, _panel_input(w, dtype), sb, c0), expected, rtol=0, atol=0)
     finally:
         kernel.adapter.close()
 
