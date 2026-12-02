@@ -43,14 +43,7 @@ def get_tensor_supply(supply_type: TensorSupplyType = TensorSupplyType.Integer):
     from tilelang.engine.param import KernelParam
     from .device import get_current_device
 
-    def get_tensor(param: KernelParam) -> torch.Tensor:
-        # Convert tvm.DataType to torch.dtype for tensor creation
-        dtype: torch.dtype = param.torch_dtype()
-        device = get_current_device()
-
-        if param.is_scalar():
-            raise ValueError("A by-value scalar requires an explicit input value.")
-
+    def get_tensor(param: KernelParam, dtype: torch.dtype, device) -> torch.Tensor:
         # Check if with dynamic symbolic shape
         for shape in param.shape:
             if isinstance(shape, tirx.Var):
@@ -112,7 +105,15 @@ def get_tensor_supply(supply_type: TensorSupplyType = TensorSupplyType.Integer):
         else:
             raise NotImplementedError(supply_type)
 
-    return get_tensor
+    def supply(param: KernelParam) -> torch.Tensor | int:
+        dtype = param.torch_dtype()
+        if param.is_scalar():
+            if dtype != torch.int32:
+                raise ValueError(f"A by-value scalar of type {param.dtype} requires an explicit input value.")
+            return get_tensor(param, dtype, "cpu").item()
+        return get_tensor(param, dtype, get_current_device())
+
+    return supply
 
 
 # Adapted from https://github.com/pytorch/pytorch/blob/main/torch/testing/_comparison.py

@@ -569,7 +569,9 @@ class JITKernel(Generic[_P, _T]):
         Parameters
         ----------
         tensor_supply_type : TensorSupplyType, optional
-            The type of input tensors to supply for profiling (default: TensorSupplyType.Auto).
+            The distribution for generated tensor inputs and by-value int32 arguments
+            (default: TensorSupplyType.Auto). Pass explicit inputs to the profiler
+            when a scalar must satisfy a kernel-specific constraint.
 
         Returns
         -------

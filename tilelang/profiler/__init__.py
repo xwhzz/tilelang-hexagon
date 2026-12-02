@@ -127,7 +127,7 @@ class Profiler:
     def assert_allclose(
         self,
         reference_program: Callable,
-        input_tensors: list[torch.Tensor] | None = None,
+        input_tensors: list[torch.Tensor | int | float] | None = None,
         atol: float = 1e-2,
         rtol: float = 1e-2,
         max_mismatched_ratio=0.01,
@@ -136,7 +136,7 @@ class Profiler:
 
         Args:
             reference_program: Reference implementation to compare against
-            input_tensors: Optional pre-generated input tensors
+            input_tensors: Optional positional inputs, including any by-value scalars
             atol: Absolute tolerance for comparison
             rtol: Relative tolerance for comparison
             max_mismatched_ratio: Maximum allowed ratio of mismatched elements
@@ -187,14 +187,14 @@ class Profiler:
     def manual_assert_close(
         self,
         reference_program: Callable,
-        input_tensors: list[torch.Tensor] | None = None,
+        input_tensors: list[torch.Tensor | int | float] | None = None,
         manual_check_prog: Callable = None,
     ):
         """Validates kernel output against a reference implementation.
 
         Args:
             reference_program: Reference implementation to compare against
-            input_tensors: Optional pre-generated input tensors
+            input_tensors: Optional positional inputs, including any by-value scalars
             atol: Absolute tolerance for comparison
             rtol: Relative tolerance for comparison
             max_mismatched_ratio: Maximum allowed ratio of mismatched elements
@@ -247,7 +247,7 @@ class Profiler:
         rep: int = 100,
         n_warmup: int = 0,
         n_repeat: int = 0,
-        input_tensors: list[torch.Tensor] = None,
+        input_tensors: list[torch.Tensor | int | float] | None = None,
         backend: Literal["event", "cupti", "cudagraph", "wall", "msprof", "msprof_detail"] = "event",
         quantiles: list[float] | None = None,
         return_mode: Literal["min", "max", "mean", "median"] = "mean",
@@ -264,7 +264,7 @@ class Profiler:
             n_warmup: Number of warmup iterations
             n_repeat: Number of timing iterations
             backend: Which profiling backend to use - "event", "cupti", "cudagraph", "wall", "msprof", or "msprof_detail"
-            input_tensors: Optional pre-generated input tensors
+            input_tensors: Optional positional inputs, including any by-value scalars
             dynamic_symbolic_constraints: Optional dict mapping dynamic symbolic variable
                 names to concrete int values. Use this when benchmarking kernels with
                 dynamic shapes, e.g., {"m": 2048, "n": 1024}

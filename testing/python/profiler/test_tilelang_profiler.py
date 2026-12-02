@@ -1,6 +1,25 @@
 import tilelang
 import tilelang.language as T
 import pytest
+import torch
+
+from tilelang.engine.param import KernelParam
+from tilelang.profiler import Profiler, TensorSupplyType
+
+
+@pytest.mark.parametrize("supply_type", list(TensorSupplyType))
+def test_int32_scalar_uses_host_supply(supply_type, monkeypatch):
+    scalar = KernelParam.from_var(T.Var("bias", "int32"))
+    buffer = KernelParam("int32", [], is_buffer=True)
+    monkeypatch.setattr("tilelang.utils.device.get_current_device", lambda: "cpu")
+    with torch.random.fork_rng(devices=[]):
+        state = torch.get_rng_state()
+        value = Profiler([scalar], [], supply_type).run_once(lambda x: x)
+        torch.set_rng_state(state)
+        tensor = Profiler([buffer], [], supply_type).run_once(lambda x: x)
+    assert type(value) is int
+    assert tensor.shape == () and tensor.dtype == torch.int32
+    assert value == tensor.item()
 
 
 @tilelang.jit(out_idx=[-1])
@@ -30,8 +49,6 @@ def matmul(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.fl
 @pytest.mark.perf
 def test_profiler():
     kernel = matmul(1024, 1024, 1024, 128, 128, 32)
-
-    import torch
 
     a = torch.randn(1024, 1024).cuda().half()
     b = torch.randn(1024, 1024).cuda().half()
