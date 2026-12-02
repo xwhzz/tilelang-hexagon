@@ -357,7 +357,7 @@ def test_stream_bounds_token_storage_without_repeating_positions(rows, capacity,
             self.consumed.extend(ids)
             self.calls.append("prefill")
 
-        def run(self, ids, pos0, n, n_forced, temperature, seed):
+        def _decode(self, ids, pos0, n, n_forced, temperature, seed):
             assert pos0 == len(self.consumed) and n + 1 <= capacity
             assert n_forced == len(ids) and (temperature, seed) == (0.7, 21)
             out = list(ids)
@@ -366,7 +366,10 @@ def test_stream_bounds_token_storage_without_repeating_positions(rows, capacity,
                 if step + 1 >= n_forced:
                     out.append((out[step] + pos0 + step + seed) % 101)
             self.calls.append("decode")
-            return out, None
+            self.output = out
+
+        def _read_tokens(self, first, count):
+            return self.output[first : first + count]
 
     decoder = Calls.__new__(Calls)
     decoder.prefill_rows, decoder.max_tokens, decoder.max_pos, decoder.fp16 = rows, capacity, n_prompt + n_new - 1, fp16
@@ -380,6 +383,42 @@ def test_stream_bounds_token_storage_without_repeating_positions(rows, capacity,
     if not rows and n_prompt + n_new <= capacity:
         assert decoder.calls == ["decode"]
     assert decoder.generate(prompt, n_new, 0.7, 21) == expected
+
+
+def test_decode_reads_only_the_requested_outputs():
+    from unittest.mock import Mock, call
+
+    decoder = Decoder.__new__(Decoder)
+    decoder.max_tokens, decoder.max_pos, decoder.prefill_rows = 4, 64, None
+    decoder.reset, decoder._decode = Mock(), Mock()
+    decoder.tokens, decoder.logits, decoder.scores = Mock(), Mock(), Mock()
+    tokens = torch.tensor([5, 7, 11, 13], dtype=torch.int32).numpy().tobytes()
+    decoder.tokens.read.side_effect = lambda size, offset: tokens[offset : offset + size]
+    decoder.logits.read.return_value = torch.tensor([0.5]).numpy().tobytes()
+    decoder.scores.read.return_value = torch.tensor([-0.25, -0.75]).numpy().tobytes()
+
+    out, logits = decoder.run([5, 7], 0, 3, 2)
+    assert out == [5, 7, 11, 13] and logits.tolist() == [0.5]
+    decoder.logits.read.assert_called_once_with()
+    decoder.tokens.read.assert_called_once_with(16, offset=0)
+    decoder.tokens.read.reset_mock()
+    decoder.logits.read.reset_mock()
+
+    assert decoder.score([5, 7, 11]) == [-0.25, -0.75]
+    decoder.scores.read.assert_called_once_with(8)
+    decoder.tokens.read.assert_not_called()
+
+    # The first call consumes a fully forced prompt window. The two calls
+    # producing tokens need only their new suffixes, even across a yield.
+    stream = decoder.stream([2, 3, 5, 7, 11], 3, chunk=2)
+    part = next(stream)
+    assert part == [11, 13]
+    part.clear()
+    assert next(stream) == [7]
+    assert decoder.tokens.read.call_args_list == [call(8, offset=8), call(4, offset=4)]
+    assert decoder._decode.call_args.args[0] == [13]
+    decoder.logits.read.assert_not_called()
+    decoder.scores.read.assert_called_once_with(8)
 
 
 def test_generation_rejects_impossible_requests_before_mutating_state():
@@ -778,7 +817,7 @@ def test_chat_reuses_only_consumed_state(rows):
             self.calls.append((pos0, len(tokens)))
             self.state.extend(tokens)
 
-        def run(self, tokens, pos0, n, n_forced, temperature=0.0, seed=0):
+        def _decode(self, tokens, pos0, n, n_forced, temperature=0.0, seed=0):
             assert pos0 == len(self.state) and n + 1 <= self.max_tokens
             self._chat_tokens = None
             self.calls.append((pos0, n))
@@ -787,7 +826,10 @@ def test_chat_reuses_only_consumed_state(rows):
                 self.state.append(result[i])
                 if i + 1 >= n_forced:
                     result.append((sum(self.state) + len(self.state)) % 101)
-            return result, None
+            self.output = result
+
+        def _read_tokens(self, first, count):
+            return self.output[first : first + count]
 
     d = TrackingDecoder()
     prompt = [2, 5, 7, 11]

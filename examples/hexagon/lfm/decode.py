@@ -841,12 +841,7 @@ class Decoder:
         for state in self._conv_buffers():
             state.write(bytes(state.nbytes))
 
-    def run(self, tokens: list, pos0: int, n: int, n_forced: int, temperature: float = 0.0, seed: int = 0) -> tuple:
-        """Steps pos0 .. pos0 + n - 1 from tokens[0 .. n_forced): the tokens of all
-        n + 1 positions, and the last step's logits. Past the forced tokens,
-        each step's token is the argmax of its logits, or at a temperature
-        a sample of their softmax, which `seed` (below 2^24) makes
-        reproducible."""
+    def _decode(self, tokens: list, pos0: int, n: int, n_forced: int, temperature: float = 0.0, seed: int = 0) -> None:
         assert 1 <= n_forced <= n + 1 <= self.max_tokens and pos0 + n <= self.max_pos and 0 <= seed < 1 << 24
         self._chat_tokens = None
         self.tokens.write(torch.tensor(list(tokens[:n_forced]), dtype=torch.int32))
@@ -869,7 +864,19 @@ class Decoder:
             ]
             self.session.kernels[0](*args, pos0, n, n_forced)
             self.seconds = self.session.last_run_seconds()
-        out = torch.frombuffer(bytearray(self.tokens.read((n + 1) * 4)), dtype=torch.int32).tolist()
+
+    def _read_tokens(self, first: int, count: int) -> list:
+        raw = self.tokens.read(count * 4, offset=first * 4)
+        return torch.frombuffer(bytearray(raw), dtype=torch.int32).tolist()
+
+    def run(self, tokens: list, pos0: int, n: int, n_forced: int, temperature: float = 0.0, seed: int = 0) -> tuple:
+        """Steps pos0 .. pos0 + n - 1 from tokens[0 .. n_forced): the tokens of all
+        n + 1 positions, and the last step's logits. Past the forced tokens,
+        each step's token is the argmax of its logits, or at a temperature
+        a sample of their softmax, which `seed` (below 2^24) makes
+        reproducible."""
+        self._decode(tokens, pos0, n, n_forced, temperature, seed)
+        out = self._read_tokens(0, n + 1)
         logits = torch.frombuffer(bytearray(self.logits.read()), dtype=torch.float32)
         return out, logits
 
@@ -909,7 +916,7 @@ class Decoder:
         each i: the decode, every token forced."""
         self.reset()
         n = len(tokens) - 1
-        self.run(tokens, 0, n, n + 1)
+        self._decode(tokens, 0, n, n + 1)
         return torch.frombuffer(bytearray(self.scores.read(n * 4)), dtype=torch.float32).tolist()
 
     def stream(
@@ -970,7 +977,7 @@ class Decoder:
             # The overlapping token is a forced output of this call and the
             # first input of the next. Every position advances KV exactly once.
             n = capacity - 1
-            self.run(prompt[pos : pos + capacity], pos, n, capacity, temperature, seed)
+            self._decode(prompt[pos : pos + capacity], pos, n, capacity, temperature, seed)
             timed("decode", n)
             pos += n
 
@@ -978,7 +985,7 @@ class Decoder:
             if pos < end:
                 # Finish the forced suffix so the checkpoint is immediately
                 # before the prompt's last token, even with no prefill kernel.
-                self.run(prompt[pos:], pos, end - pos, end - pos + 1, temperature, seed)
+                self._decode(prompt[pos:], pos, end - pos, end - pos + 1, temperature, seed)
                 timed("decode", end - pos)
             pos = end
             if pos:
@@ -992,14 +999,16 @@ class Decoder:
                 raise RuntimeError("Decoder state changed between streamed chunks")
             k = min(chunk, n_new - done, capacity - len(forced))
             steps = len(forced) - 1 + k
-            tokens, _ = self.run(forced, pos, steps, len(forced), temperature, seed)
+            self._decode(forced, pos, steps, len(forced), temperature, seed)
+            new = self._read_tokens(len(forced), k)
             if reuse:
                 # The returned chunk's final prediction has not advanced state.
-                consumed.extend(tokens[:-1])
+                consumed.extend(forced)
+                consumed.extend(new[:-1])
                 self._chat_tokens = consumed
             timed("decode", steps)
-            yield tokens[len(forced) :]
-            forced, pos, done = tokens[-1:], pos + steps, done + k
+            forced, pos, done = new[-1:], pos + steps, done + k
+            yield new
 
     def generate(self, prompt: list, n_new: int, temperature: float = 0.0, seed: int = 0) -> list:
         """The `n_new` tokens after `prompt`, from an empty context: greedy, or
