@@ -35,7 +35,7 @@ _CTYPE = {
     # 4-bit integers: two to a byte, the first in its low nibble.
     "int4": "int8_t",
     "uint4": "uint8_t",
-    "bool": "uint8_t",
+    "bool": "int8_t",  # Lowered boolean buffers have signed byte elements.
 }
 
 

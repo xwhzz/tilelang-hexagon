@@ -413,6 +413,27 @@ def test_by_value_float32_reaches_jit_and_resident_calls():
             s.pipeline([(kernel, 0, (src, dst, s.STEP))], 1)
 
 
+@DEVICE
+def test_session_passes_boolean_mask_between_kernels():
+    @T.prim_func
+    def positive(x: T.Tensor((17,), "int32"), mask: T.Tensor((17,), "bool")):
+        with T.Kernel(1):
+            for i in T.serial(17):
+                mask[i] = x[i] > 0
+
+    @T.prim_func
+    def select_sign(mask: T.Tensor((17,), "bool"), sign: T.Tensor((17,), "int32")):
+        with T.Kernel(1):
+            for i in T.serial(17):
+                sign[i] = T.if_then_else(mask[i], 1, -1)
+
+    x = torch.arange(-8, 9, dtype=torch.int32)
+    with session.Session([(positive, [1]), (select_sign, [1])]) as s:
+        mask = s.kernels[0](x)
+        torch.testing.assert_close(mask, x > 0)
+        torch.testing.assert_close(s.kernels[1](mask), torch.where(x > 0, 1, -1).to(torch.int32))
+
+
 def test_imported_helper_preceding_the_kernel_entry(monkeypatch):
     import tilelang
     from tilelang import tvm
