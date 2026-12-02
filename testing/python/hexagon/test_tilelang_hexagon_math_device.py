@@ -110,6 +110,79 @@ def test_fp32_exponent_upper_range(fn, lanes):
         kernel.adapter.close()
 
 
+@pytest.mark.parametrize("lanes", [1, 64])
+def test_fp16_scalar_exp_rounds_before_widening_and_composition(lanes):
+    import torch
+
+    @T.prim_func
+    def widen(A: T.Tensor((lanes,), "float16"), B: T.Tensor((lanes,), "float32")):
+        with T.Kernel(1):
+            for i in T.Parallel(lanes):
+                B[i] = T.Cast("float32", T.exp(A[i]))
+
+    @T.prim_func
+    def compose(A: T.Tensor((lanes,), "float16"), B: T.Tensor((lanes,), "float32")):
+        with T.Kernel(1):
+            for i in T.Parallel(lanes):
+                B[i] = T.Cast("float32", T.exp(A[i]) - T.float16(1))
+
+    widen_kernel = tilelang.compile(widen, out_idx=[1], target="hexagon")
+    compose_kernel = tilelang.compile(compose, out_idx=[1], target="hexagon")
+    try:
+        for value in (1.0, 11.5):
+            inputs = torch.full((lanes,), value, dtype=torch.float16)
+            expected = torch.exp(inputs).half().float()
+            torch.testing.assert_close(widen_kernel(inputs), expected, rtol=0, atol=0)
+
+        small = torch.full((lanes,), 2.0**-12, dtype=torch.float16)
+        result = compose_kernel(small)
+        assert torch.equal(result, torch.zeros_like(result))
+    finally:
+        widen_kernel.adapter.close()
+        compose_kernel.adapter.close()
+
+
+def _exp_perf_kernel(lanes):
+    @T.prim_func
+    def benchmark(
+        A: T.Tensor((lanes,), "float16"),
+        B: T.Tensor((lanes,), "float16"),
+        Cycles: T.Tensor((1,), "float32"),
+    ):
+        with T.Kernel(1):
+            T.import_source("#include <HAP_perf.h>\n")
+            start = T.call_extern("uint64", "HAP_perf_get_pcycles")
+            for _ in T.serial(512):
+                for i in T.Parallel(lanes):
+                    B[i] = T.exp(A[i])
+            Cycles[0] = T.Cast("float32", T.call_extern("uint64", "HAP_perf_get_pcycles") - start)
+
+    return benchmark
+
+
+def test_fp16_exp_scalar_and_vector_performance():
+    import torch
+
+    cycles_per_element = {}
+    for lanes in (1, 64):
+        kernel = tilelang.compile(_exp_perf_kernel(lanes), out_idx=[1, 2], target="hexagon")
+        try:
+            # exp(0) is exactly 1 in both the pre-fix and fixed paths, so this
+            # measures the normal scalar/vector path without the changed result
+            # rounding affecting the benchmark workload.
+            values = torch.zeros((lanes,), dtype=torch.float16)
+            runs = [kernel(values) for _ in range(5)]
+            for result, _ in runs:
+                torch.testing.assert_close(result, torch.ones_like(result), rtol=0, atol=0)
+            samples = [float(cycles[0]) for _, cycles in runs]
+            cycles_per_element[lanes] = min(samples) / (512 * lanes)
+        finally:
+            kernel.adapter.close()
+
+    print(f"default fp16 exp cycles per element scalar={cycles_per_element[1]:.3f}, vector={cycles_per_element[64]:.3f}")
+    assert all(value > 0 for value in cycles_per_element.values())
+
+
 # The fast variants (tl.enable_fast_math): fp16-grade bounds, relative or, for
 # the bounded functions, absolute, over the fp32 ranges above.
 FAST = {

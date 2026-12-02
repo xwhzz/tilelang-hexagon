@@ -698,10 +698,10 @@ TL_DEVICE float tl_hvx_apply_hf(const half &x) {
     return tl_hvx_apply<kernel>(x);                                            \
   }                                                                            \
   TL_DEVICE float tl_hvx_##name(float x) { return tl_hvx_apply<kernel>(x); }   \
-  /* __fp16 is storage-only: the result is the fp32 value, rounded once by */  \
-  /* the store, as scalar fp16 arithmetic is computed in fp32 anyway. */       \
+  /* Round to fp16 before returning through the scalar float interface. */     \
   TL_DEVICE float tl_hvx_##name(const half &x) {                               \
-    return tl_hvx_apply<kernel>((float)x);                                     \
+    return static_cast<float>(                                             \
+        static_cast<half>(tl_hvx_apply<kernel>((float)x)));                    \
   }
 
 TL_HVX_MATH(exp, tl_hvx_exp_vsf)
