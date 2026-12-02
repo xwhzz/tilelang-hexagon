@@ -541,6 +541,22 @@ def test_signed_byte_absmax_into_uint8_latency():
     finally:
         kernel.adapter.close()
 
+@pytest.mark.parametrize(("op", "cols", "sign"), [("min", 127, 1), ("max", 129, -1)])
+def test_narrow_integer_row_extrema_ignore_widened_source_tail(op, cols, sign):
+    import torch
+
+    values = sign * (7 + torch.arange(4)[:, None] + torch.arange(cols)[None, :] % 19)
+    # Put each row's unique extremum in its final valid lane.
+    values[:, -1] = sign * (1 + torch.arange(4))
+    values = values.to(torch.int16)
+    initial = torch.zeros((4,), dtype=torch.int8)
+    kernel = tilelang.compile(_make(op, (4, cols), 1, "int16", "int8"), out_idx=[2], target="hexagon")
+    try:
+        result = kernel(values, initial)
+        reduced = values.amin(dim=1) if op == "min" else values.amax(dim=1)
+        torch.testing.assert_close(result, reduced.to(torch.int8), rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
 
 def _make_unaligned_output(op):
     """Reduces 64 rows into elements [3, 67) of a 70-element buffer."""
