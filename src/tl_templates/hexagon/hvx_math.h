@@ -700,7 +700,7 @@ TL_DEVICE float tl_hvx_apply_hf(const half &x) {
   TL_DEVICE float tl_hvx_##name(float x) { return tl_hvx_apply<kernel>(x); }   \
   /* Round to fp16 before returning through the scalar float interface. */     \
   TL_DEVICE float tl_hvx_##name(const half &x) {                               \
-    return static_cast<float>(                                             \
+    return static_cast<float>(                                                 \
         static_cast<half>(tl_hvx_apply<kernel>((float)x)));                    \
   }
 
