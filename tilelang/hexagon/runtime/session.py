@@ -1063,7 +1063,7 @@ def _lower(func, target, configs: dict) -> tuple[str, str]:
             if entry.get("source_digest") == hashlib.sha256(source.encode()).hexdigest():
                 source = _GeneratedSource(source)
             return entry["name"], source
-    with tvm.target.Target(target), tvm.transform.PassContext(opt_level=3, config=configs):
+    with tvm.transform.PassContext(opt_level=3, config=configs):
         art = tilelang.lower(func, target=target, enable_host_codegen=False, enable_device_compile=False)
     source = _GeneratedSource(art.kernel_source)
     name = str(single_device_kernel(art.device_mod).attrs["global_symbol"])

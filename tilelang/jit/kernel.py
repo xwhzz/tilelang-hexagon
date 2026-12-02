@@ -314,7 +314,6 @@ class JITKernel(Generic[_P, _T]):
         with (
             jit_phase("lower", verbose=self.verbose, **compile_metadata),
             tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=pass_instruments),
-            self.target,
         ):
             from tilelang.engine.lower import lower_with_context
 

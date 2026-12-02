@@ -164,7 +164,8 @@ def lower_with_context(
     has_session = current_compile_pass_instrumentation() is not None
     with compile_pass_instrumentation(name="lower-with-context"):
         attach_instruments = nullcontext() if has_session else instrument_current_pass_context()
-        with attach_instruments:
+        # Native passes consult Target::Current for capabilities such as vector width.
+        with attach_instruments, context.target:
             return _lower_with_context_impl(
                 func_or_mod,
                 context,

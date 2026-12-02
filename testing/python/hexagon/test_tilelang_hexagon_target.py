@@ -5,7 +5,6 @@ import json
 import pytest
 
 import tilelang
-from tilelang import tvm
 from tilelang.backend.target import determine_target
 from tilelang.hexagon import language as T
 from tilelang.hexagon.target import SUPPORTED_ARCHS, hexagon_arch, normalize_hexagon_target
@@ -72,9 +71,23 @@ def test_other_targets_are_left_alone():
 
 
 def _lower(func, spec):
-    target = determine_target(spec, return_object=True)
-    with tvm.target.Target(target):
-        return tilelang.lower(func, target=target, enable_host_codegen=False, enable_device_compile=False)
+    return tilelang.lower(func, target=spec)
+
+
+@pytest.mark.parametrize("spec", ["hexagon", Target({"kind": "hexagon", "mcpu": "hexagonv73"})])
+def test_standalone_lower_uses_requested_vector_width(spec):
+    @T.prim_func
+    def add_one(x: T.Tensor((32,), "float32"), y: T.Tensor((32,), "float32")):
+        with T.Kernel(1):
+            for j in T.Parallel(32):
+                y[j] = x[j] + 1
+
+    source = _lower(add_one, spec).kernel_source
+    assert "*(float32*)(y + 0)" in source
+    with Target("llvm") as outer:
+        assert _lower(add_one, spec).kernel_source == source
+        assert Target.current().same_as(outer)
+    assert Target.current() is None
 
 
 def _dma_2d_kernel():
