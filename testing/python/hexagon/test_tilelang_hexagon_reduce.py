@@ -2,7 +2,6 @@
 
 import functools
 import os
-import statistics
 
 import pytest
 
@@ -487,6 +486,36 @@ def test_int32_reduces_into_int8(op):
 
 
 @DEVICE
+def test_float_absmax_into_uint8():
+    import torch
+
+    values = torch.zeros((4, 128), dtype=torch.float32)
+    # Put each row's maximum magnitude in a different source register.
+    rows = torch.arange(4)
+    values[rows, rows * 32] = torch.tensor([-4.0, -5.0, -6.0, -7.0])
+    kernel = tilelang.compile(_make("absmax", (4, 128), 1, "float32", "uint8"), out_idx=[2], target="hexagon")
+    try:
+        expected = torch.tensor([4, 5, 6, 7], dtype=torch.uint8)
+        torch.testing.assert_close(kernel(values, torch.zeros(4, dtype=torch.uint8)), expected, rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+def test_int32_absmax_into_uint8():
+    import torch
+
+    values = torch.zeros((4, 128), dtype=torch.int32)
+    values[:, :4] = torch.tensor([-4, 1, -2, 3], dtype=torch.int32)
+    kernel = tilelang.compile(_make("absmax", (4, 128), 1, "int32", "uint8"), out_idx=[2], target="hexagon")
+    try:
+        expected = values.abs().amax(dim=1).to(torch.uint8)
+        torch.testing.assert_close(kernel(values, torch.zeros(4, dtype=torch.uint8)), expected, rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
 @pytest.mark.parametrize(
     ("cols", "clear"),
     [(128, True), (127, True), (129, True), (129, False)],
@@ -497,7 +526,7 @@ def test_signed_byte_absmax_into_uint8(cols, clear):
 
     values = torch.zeros((4, cols), dtype=torch.int8)
     values[:, :4] = torch.tensor(
-        [[-128, 127, 0, -128], [127, 0, -2, 3], [5, -6, 2, 3], [0, 1, -2, 3]],
+        [[-128, 127, 0, -128], [127, 0, -2, 3], [5, -6, 2, 3], [-4, 1, -2, 3]],
         dtype=torch.int8,
     )
     # The last element is the only -128 in the second row.
@@ -515,31 +544,52 @@ def test_signed_byte_absmax_into_uint8(cols, clear):
 
 
 @DEVICE
-def test_signed_byte_absmax_into_uint8_latency():
+def test_signed_byte_abssum_into_uint8():
     import torch
 
-    values = (torch.arange(4 * 128, dtype=torch.int16) % 128).to(torch.int8).reshape(4, 128)
+    values = torch.zeros((4, 128), dtype=torch.int8)
+    values[:, :4] = torch.tensor([[-4, 1, -2, 3], [-128, 0, 0, 0], [-128, 127, 1, 1], [0, 0, 0, 0]], dtype=torch.int8)
+    values[3, -1] = -7
     initial = torch.zeros((4,), dtype=torch.uint8)
-    kernel = tilelang.compile(_make("absmax", (4, 128), 1, "int8", "uint8"), out_idx=[2], target="hexagon")
+    kernel = tilelang.compile(_make("abssum", values.shape, 1, "int8", "uint8"), out_idx=2, target="hexagon")
     try:
-        result = kernel(values, initial)
-        expected = values.abs().amax(dim=1).to(torch.uint8)
-        torch.testing.assert_close(result, expected, rtol=0, atol=0)
-
-        warmup_calls = 10
-        timed_calls = 100
-        for _ in range(warmup_calls):
-            kernel(values, initial)
-        device_session = kernel.adapter._device
-        latencies = []
-        for _ in range(timed_calls):
-            kernel(values, initial)
-            latencies.append(device_session.last_run_seconds() * 1000)
-        print(f"Hexagon absmax DSP time: {statistics.median(latencies):.3f} ms/call")
+        # The third row sums to 257, which wraps to 1 in uint8.
+        expected = torch.tensor([10, 128, 1, 7], dtype=torch.uint8)
+        torch.testing.assert_close(kernel(values, initial), expected, rtol=0, atol=0)
     finally:
         kernel.adapter.close()
 
 
+@DEVICE
+@pytest.mark.parametrize("op", ["absmax", "abssum"])
+@pytest.mark.parametrize("rows", [1, 33], ids=["single-row", "multiple-rows"])
+def test_signed_byte_minimum_value_abs_reductions_into_uint16(op, rows):
+    import torch
+
+    @T.prim_func
+    def kernel(A: T.Tensor((rows, 128), "int8"), B: T.Tensor((rows,), "int32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((rows, 128), "int8")
+            dst = T.alloc_shared((rows,), "uint16")
+            T.copy(A, src)
+            _emit(op, src, dst, 1, True)
+            for row in T.serial(rows):
+                B[row] = T.cast(dst[row], "int32")
+
+    values = torch.zeros((rows, 128), dtype=torch.int8)
+    # The first row contains only -128. Other rows have distinct magnitudes.
+    indices = torch.arange(rows)
+    magnitudes = (128 - indices).to(torch.int32)
+    values[indices, indices * 17 % 128] = (-magnitudes).to(torch.int8)
+    compiled = tilelang.compile(kernel, out_idx=1, target="hexagon")
+    try:
+        result = compiled(values)
+        torch.testing.assert_close(result, magnitudes, rtol=0, atol=0)
+    finally:
+        compiled.adapter.close()
+
+
+@DEVICE
 @pytest.mark.parametrize(("op", "cols", "sign"), [("min", 127, 1), ("max", 129, -1)])
 def test_narrow_integer_row_extrema_ignore_widened_source_tail(op, cols, sign):
     import torch
