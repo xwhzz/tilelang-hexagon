@@ -1423,7 +1423,8 @@ int main(int argc, char **argv) {
     np.testing.assert_array_equal(np.frombuffer(raw, np.uint8).reshape(x.shape), expected)
 
 
-def test_token_batch_gate_scale_guard_on_simulator(tmp_path):
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_token_batch_gate_scale_guard_on_simulator(arch, tmp_path):
     import numpy as np
     from prefill_int8 import COUNTERS, FALLBACK_CHUNKS, FAST_CHUNKS, gate_epilogue, gate_scales, swiglu
     from w8a8 import backend_half_tables
@@ -1500,8 +1501,8 @@ int main(int argc, char **argv) {
 
         data.extend(np.array([valid, dtype == np.float16], dtype="int32").tobytes() + a.tobytes() + w.tobytes() + v.tobytes())
         cases.append((scaled(g, a, w, dtype), scaled(u, a, v, dtype)))
-    raw = _run_lfm_map(tmp_path, "v79", gate, main, data)
-    sigmoid = backend_half_tables("v79")[0].numpy()
+    raw = _run_lfm_map(tmp_path, arch, gate, main, data)
+    sigmoid = backend_half_tables(arch)[0].numpy()
     with np.errstate(over="ignore"):
         expected = np.stack([(gg * sigmoid[gg.view("uint16")]) * uu for gg, uu in cases])
     got, forced = np.frombuffer(raw, "float16").reshape(len(cases), 2, 64, 64).transpose(1, 0, 2, 3)

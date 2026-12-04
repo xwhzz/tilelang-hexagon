@@ -524,15 +524,16 @@ TL_DEVICE HVX_Vector tl_hvx_erf_fast_vsf(HVX_Vector x) {
 // relative for exp and exp2 and 2 ulps absolute for sigmoid, at a third to a
 // half of the cycles of two fp32 registers.
 // ---------------------------------------------------------------------------
-#if __HVX_ARCH__ >= 79
-// Older HVX qfloat arithmetic does not meet these functions' error bounds.
-// Those targets use the fp32 register kernels with one final fp16 rounding.
 TL_DEVICE HVX_Vector tl_hvx_splat_hf(float c) {
   __fp16 h = static_cast<__fp16>(c);
   short bits;
   __builtin_memcpy(&bits, &h, 2);
   return Q6_Vh_vsplat_R(bits);
 }
+
+#if __HVX_ARCH__ >= 79
+// Older HVX qfloat arithmetic does not meet these functions' error bounds.
+// Those targets use the fp32 register kernels with one final fp16 rounding.
 
 // 2^x for x clamped to [-14, 15], and 0 below -14 (softmax masks with -inf):
 // k = round(x) from the truncation of x + 16.5, f = x - k in [-0.5, 0.5], 2^f
@@ -592,7 +593,14 @@ TL_DEVICE HVX_Vector tl_hvx_exp_fast_vhf(HVX_Vector x) {
       under, Q6_V_vzero(),
       Q6_Vh_vadd_VhVh(Q6_Vhf_equals_Vqf16(p), Q6_Vh_vasl_VhR(k, 10)));
 }
+#endif
 
+#if __HVX_ARCH__ >= 73
+// The sigmoid's table lookup is half-bit and integer arithmetic only (no
+// qf16 multiply, whose rounding is what keeps exp and exp2 above off older
+// targets), and every instruction it takes exists from v73 on. It serves the
+// fp16 fast sigmoid there too; the fp32 fallback costs the W8A8 gate map a
+// measured 2.9x in simulator cycles.
 // Interpolate sigmoid(-|x|) between quarter-unit knots. A pair of byte
 // indices selects consecutive Q15 endpoints. For f=1/(1+exp(j/4)), each
 // endpoint is round(32768*(f - f*(1-f)*(1-2*f)/192)), correcting the mean
@@ -745,10 +753,13 @@ TL_HVX_MATH(erf, tl_hvx_erf_vsf)
 #if __HVX_ARCH__ >= 79
 TL_HVX_MATH_HF(exp_fast, tl_hvx_exp_fast_vsf, tl_hvx_exp_fast_vhf)
 TL_HVX_MATH_HF(exp2_fast, tl_hvx_exp2_fast_vsf, tl_hvx_exp2_fast_vhf)
-TL_HVX_MATH_HF(sigmoid_fast, tl_hvx_sigmoid_fast_vsf, tl_hvx_sigmoid_fast_vhf)
 #else
 TL_HVX_MATH(exp_fast, tl_hvx_exp_fast_vsf)
 TL_HVX_MATH(exp2_fast, tl_hvx_exp2_fast_vsf)
+#endif
+#if __HVX_ARCH__ >= 73
+TL_HVX_MATH_HF(sigmoid_fast, tl_hvx_sigmoid_fast_vsf, tl_hvx_sigmoid_fast_vhf)
+#else
 TL_HVX_MATH(sigmoid_fast, tl_hvx_sigmoid_fast_vsf)
 #endif
 TL_HVX_MATH(log_fast, tl_hvx_log_fast_vsf)

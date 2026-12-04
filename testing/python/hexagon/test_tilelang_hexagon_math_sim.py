@@ -188,8 +188,8 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
         real = ~np.isnan(values)
         with np.errstate(over="ignore"):
             _check_error(f"{arch} {name}", actual[real], reference(values[real].astype(np.float64)), kind, bound, 1e-4)
-        if name == "sigmoid_fast_hf" and arch == "v79":
-            # The fast v79 implementation saturates NaNs at their signed tail.
+        if name == "sigmoid_fast_hf":
+            # The fast implementation saturates NaNs at their signed tail.
             for negative in (False, True):
                 nan = ~real & (np.signbit(values) == negative)
                 tail = actual[np.isinf(values) & (np.signbit(values) == negative)][0]
@@ -197,6 +197,8 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
             ordered = actual[real][np.argsort(values[real])]
             assert (ordered[1:] >= ordered[:-1]).all()
             assert (actual[values == 0] == 0.5).all()
-            # The instruction choice is free; the arithmetic is fixed.
+            # The instruction choice is free; the arithmetic is fixed. The
+            # table lookup has no qf16 arithmetic, so it is the same integers
+            # on every arch that takes it (v73 and v79).
             np.testing.assert_array_equal(actual.view(np.uint16), _sigmoid_q15_model(values).view(np.uint16))
     assert offset == len(data), "unexpected fixture output layout"
