@@ -12,6 +12,7 @@ from tilelang.hexagon.target import SUPPORTED_ARCHS, hexagon_arch, normalize_hex
 from tvm.target import Target
 
 V79_VTCM = 8 << 20
+V73_VTCM = 8 << 20
 
 
 @pytest.fixture(autouse=True)
@@ -40,8 +41,7 @@ def test_explicit_arch_wins_over_the_environment(spec, monkeypatch):
     monkeypatch.setenv("HEXAGON_DSP_ARCH", "v79")
     target = determine_target(spec, return_object=True)
     assert target.attrs["mcpu"] == "hexagonv73"
-    # Not measured on v73 hardware: left to the runtime.
-    assert "vtcm-capacity" not in target.attrs
+    assert int(target.attrs["vtcm-capacity"]) == V73_VTCM
 
 
 @pytest.mark.parametrize("value", ["v75", "hexagonv75", "75"])
