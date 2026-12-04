@@ -66,8 +66,10 @@ PrimExpr As(DataType t, PrimExpr e) {
 
 DataType AccType(const ReduceOpNode &op) {
   DataType dst = op.dst->dtype;
-  if (!dst.is_float())
-    return dst;
+  if (!dst.is_float()) {
+    // Integer sums of magnitudes wrap at the output width for either sign.
+    return op.type->IsAbsSum() ? DataType::UInt(dst.bits()) : dst;
+  }
   bool exact = !op.type->IsSum() && !op.type->IsAbsSum();
   if (exact && op.src->dtype == DataType::Float(16) &&
       (op.clear || dst == DataType::Float(16)))
@@ -130,10 +132,22 @@ public:
     if (auto crouton = CroutonReduce())
       return *crouton;
     if (Innermost()) {
-      // The row helper accepts a row pitch but indexes adjacent columns.
-      if (RowMajor(op_.src, layout_map_) && RowMajor(op_.dst, layout_map_) &&
-          analyzer->CanProveEqual(Stride(op_.src, op_.dim), 1))
-        return RowReduce(analyzer);
+      if (RowMajor(op_.src, layout_map_) && RowMajor(op_.dst, layout_map_)) {
+        PrimExpr stride = analyzer->Simplify(Stride(op_.src, op_.dim));
+        if (is_one(stride))
+          return RowReduce(analyzer, 1);
+        // A scalar register pair can gather at least two byte or halfword
+        // operands from a fixed-stride row.
+        const auto *step = stride.as<IntImmNode>();
+        bool nonnegative =
+            op_.type->IsAbsMax() || op_.type->IsAbsSum() ||
+            (src_t_.is_uint() && (op_.type->IsSum() || op_.type->IsMax()));
+        if (step && (step->value == 2 || step->value == 4) &&
+            (src_t_.is_int() || src_t_.is_uint()) &&
+            step->value * src_t_.bytes() <= 4 && acc_t_.is_uint() &&
+            nonnegative)
+          return RowReduce(analyzer, step->value);
+      }
       return ScalarRowReduce();
     }
     // Loops over the outputs: every axis but the reduced one and the innermost
@@ -163,7 +177,7 @@ private:
 
   // Merge adjacent axes while both buffers advance by a constant pitch from
   // each logical row to the next, including across an outer-axis boundary.
-  Stmt RowReduce(arith::Analyzer *analyzer) {
+  Stmt RowReduce(arith::Analyzer *analyzer, int col_stride) {
     int rows_axis = ndim_ - 2;
     PrimExpr one = make_const(DataType::Int(32), 1);
     PrimExpr rows = rows_axis >= 0 ? Extent(rows_axis) : one;
@@ -204,10 +218,37 @@ private:
     Array<PrimExpr> dst_indices = Output(first_row);
     BufferLoad first =
         Downcast<BufferLoad>(Source(make_zero(DataType::Int(32)), first_row));
+    bool packed = col_stride != 1;
+    if (packed) {
+      int group = 8 / (col_stride * src_t_.bytes());
+      if (!RowsAligned(first, src_stride, 8))
+        return ScalarRowReduce();
+      if (analyzer->CanProveEqual(cols, group) &&
+          analyzer->CanProveEqual(rows, 1)) {
+        // End the source lifetime before storing the result, so the VTCM
+        // planner can reuse its storage. Read through the last selected lane.
+        PrimExpr ptr =
+            Call(DataType::Handle(), builtin::address_of(), {Source(0)});
+        PrimExpr word = Call(acc_t_, hexagon_reduce_strided_word(),
+                             {StringImm(KindName()), TypeAnnotation(acc_t_),
+                              StringImm(std::to_string(col_stride)), ptr});
+        Stmt body = SeqStmt(
+            {BufferStore(res_, word, {0}), Store({}, BufferLoad(res_, {0}))});
+        for (int d = ndim_ - 2; d >= 0; --d)
+          body = Loop(vars_[d], Extent(d), ForKind::kSerial, body);
+        return SeqStmt({AllocBuffer(res_), body});
+      }
+      if (analyzer->CanProve(cols < group) ||
+          (IsLocalBuffer(op_.src) && analyzer->CanProveEqual(cols, group)))
+        return ScalarRowReduce();
+    }
+    std::string access = packed ? std::to_string(col_stride)
+                         : RowsAligned(first, src_stride) ? "true"
+                                                          : "false";
     Stmt body = Evaluate(
-        Call(DataType::Void(), hexagon_reduce_rows(),
-             {StringImm(KindName()), TypeAnnotation(acc_t_),
-              StringImm(RowsAligned(first, src_stride) ? "true" : "false"),
+        Call(DataType::Void(),
+             packed ? hexagon_reduce_strided_rows() : hexagon_reduce_rows(),
+             {StringImm(KindName()), TypeAnnotation(acc_t_), StringImm(access),
               Call(DataType::Handle(), builtin::address_of(),
                    {BufferLoad(op_.dst, dst_indices)}),
               Call(DataType::Handle(), builtin::address_of(), {first}),
@@ -225,7 +266,8 @@ private:
     Optional<Layout> layout = layout_map_.Get(op_.src);
     const auto *crouton =
         layout ? layout.value().as<CroutonLayoutNode>() : nullptr;
-    if (!crouton || ndim_ != 2 || !RowMajor(op_.dst, layout_map_))
+    if (!crouton || ndim_ != 2 || src_t_ != DataType::Float(16) ||
+        !acc_t_.is_float() || !RowMajor(op_.dst, layout_map_))
       return std::nullopt;
     arith::Analyzer analyzer;
     for (int d = 0; d < ndim_; ++d) {
@@ -257,13 +299,14 @@ private:
   // Whether every row from `first` on starts on a register boundary. The
   // buffers start on one: VTCM arena buffers and stack arrays are 128-byte
   // aligned.
-  bool RowsAligned(const BufferLoad &first, const PrimExpr &row_stride) const {
+  bool RowsAligned(const BufferLoad &first, const PrimExpr &row_stride,
+                   int alignment = 128) const {
     PrimExpr offset = cast(DataType::Int(64), op_.src->elem_offset);
     for (size_t d = 0; d < first->indices.size(); ++d)
       offset = offset + cast(DataType::Int(64), first->indices[d]) *
                             cast(DataType::Int(64), Stride(op_.src, d));
     PrimExpr bytes = make_const(DataType::Int(64), src_t_.bytes());
-    PrimExpr line = make_const(DataType::Int(64), 128);
+    PrimExpr line = make_const(DataType::Int(64), alignment);
     arith::Analyzer analyzer;
     return analyzer.CanProve(floormod(offset * bytes, line) == 0) &&
            analyzer.CanProve(
@@ -283,6 +326,11 @@ private:
          Store({}, BufferLoad(res_, {0}))});
     for (int d = ndim_ - 2; d >= 0; --d)
       body = Loop(vars_[d], Extent(d), ForKind::kSerial, body);
+    // Let clang keep tiny strided tiles in registers across the output rows.
+    // The unroll pass counts the whole nest and leaves larger tiles looped.
+    body =
+        AttrStmt(Integer(0), "pragma_auto_unroll_max_step", Integer(16), body);
+    body = AttrStmt(Integer(0), "pragma_unroll_explicit", Bool(true), body);
     return SeqStmt({AllocBuffer(res_), body});
   }
 
@@ -402,19 +450,28 @@ private:
     return As(acc_t_, backend::reduce::MakeInitValue(op_));
   }
 
-  PrimExpr Abs(PrimExpr x) const {
+  // Unsigned accumulators need the source magnitude before conversion. Work
+  // in unsigned words so INT_MIN is representable and subword subtraction
+  // cannot be promoted to signed int by the C++ backend.
+  PrimExpr AbsOperand(DataType acc, PrimExpr x) const {
+    if (!acc.is_uint())
+      x = As(acc, x);
     if (x.dtype().is_float())
       return Call(x.dtype(), hexagon_fabs(), {x});
     if (x.dtype().is_uint())
       return x;
-    return Max(x, make_zero(x.dtype()) - x);
+    if (acc.is_uint()) {
+      PrimExpr bits = As(DataType::UInt(32), x);
+      return Select(x < make_zero(x.dtype()), -bits, bits);
+    }
+    return Max(x, -x);
   }
 
   // An accumulator with one source element.
   PrimExpr Accumulate(PrimExpr acc, PrimExpr x) const {
-    x = As(acc.dtype(), std::move(x));
     if (op_.type->IsAbsSum() || op_.type->IsAbsMax())
-      x = Abs(x);
+      x = AbsOperand(acc.dtype(), x);
+    x = As(acc.dtype(), x);
     return Combine(std::move(acc), std::move(x));
   }
 

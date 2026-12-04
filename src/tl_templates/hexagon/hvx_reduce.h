@@ -154,8 +154,7 @@ template <int K, typename T> TL_DEVICE tl_hvx_reg<T> tl_reduce_identity() {
 
 // A register of source values as operands: absolute values in the abs
 // reductions.
-template <int K, typename A>
-TL_DEVICE tl_hvx_reg<A> tl_reduce_operand(tl_hvx_reg<A> x) {
+template <int K, typename A, typename V> TL_DEVICE V tl_reduce_operand(V x) {
   if constexpr (!tl_reduce_is_abs<K> || std::is_unsigned_v<A>) {
     return x;
   } else if constexpr (tl_reduce_is_float<A>) {
@@ -187,16 +186,8 @@ constexpr int tl_reduce_step_regs = sizeof(S) > sizeof(A)
 // Non-saturating integer abs leaves the signed minimum's magnitude in the
 // high bit. Its lanes must be interpreted as unsigned before widening.
 template <typename S> TL_DEVICE HVX_Vector tl_reduce_magnitude(HVX_Vector v) {
-  if constexpr (tl_reduce_is_float<S>) {
-    constexpr int mask = sizeof(S) == 4 ? 0x7fffffff : 0x7fff7fff;
-    return Q6_V_vand_VV(v, Q6_V_vsplat_R(mask));
-  } else if constexpr (sizeof(S) == 1) {
-    return Q6_Vb_vabs_Vb(v);
-  } else if constexpr (sizeof(S) == 2) {
-    return Q6_Vh_vabs_Vh(v);
-  } else {
-    return Q6_Vw_vabs_Vw(v);
-  }
+  return tl_hvx_bitcast<HVX_Vector>(
+      tl_reduce_operand<TL_REDUCE_ABSMAX, S>(tl_hvx_bitcast<tl_hvx_reg<S>>(v)));
 }
 
 // Sum every four adjacent unsigned bytes into a word.
@@ -208,10 +199,21 @@ TL_DEVICE HVX_Vector tl_reduce_accumulate_bytes(HVX_Vector acc, HVX_Vector v) {
   return Q6_Vuw_vrmpyacc_VuwVubRub(acc, v, 0x01010101);
 }
 
+// Both unsigned bytes and byte magnitudes are in [0, 255].
+template <int K, typename S>
+constexpr bool tl_reduce_byte_sum =
+    sizeof(S) == 1 &&
+    (K == TL_REDUCE_ABSSUM || (K == TL_REDUCE_SUM && std::is_unsigned_v<S>));
+
+// A signed byte magnitude can stay in byte lanes through the maximum.
+// Unsigned maxima already have suitable operands in the ordinary max tree.
+template <int K, typename S>
+constexpr bool tl_reduce_signed_byte_max =
+    K == TL_REDUCE_ABSMAX && std::is_same_v<S, int8_t>;
+
 template <int K, typename A, typename S>
 constexpr bool tl_reduce_byte_sum_to_words =
-    K == TL_REDUCE_ABSSUM && std::is_same_v<A, uint32_t> &&
-    std::is_same_v<S, int8_t>;
+    tl_reduce_byte_sum<K, S> && std::is_same_v<A, uint32_t>;
 
 // Output byte i samples input byte i * Stride modulo 128. The path back
 // through vrdelta sets the high index bits first, while the low bits
@@ -296,15 +298,8 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
     } else {
       __builtin_memcpy(&x, src, sizeof(x));
     }
-    tl_hvx_vec<A, E> y;
-    if constexpr (sizeof(S) == 1 && std::is_same_v<A, float>) {
-      // Widen bytes to words and convert one HVX register at a time. A
-      // 128-lane byte-to-float cast is costly for Hexagon instruction
-      // selection.
-      y = vec_type<A, E>(vec_type<S, E>(x)).v;
-    } else {
-      y = __builtin_convertvector(x, tl_hvx_vec<A, E>);
-    }
+    // Use the same target-aware lane conversion as an explicit vector cast.
+    const auto y = vec_type<A, E>(vec_type<SourceLane, E>(x)).v;
     tl_hvx_reg<A> acc;
     __builtin_memcpy(&acc, &y, 128);
     acc = tl_reduce_operand<K, A>(acc);
@@ -340,6 +335,21 @@ TL_DEVICE HVX_Vector tl_reduce_load_padded(const void *p, int bytes,
 // take a value that leaves the result unchanged.
 template <int K, typename A, typename S, bool Aligned>
 TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
+#if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
+    __HVX_LENGTH__ == 128
+  // The only live half converts directly to an unsigned lane. Its natural
+  // alignment keeps the element in one source register.
+  if constexpr (std::is_same_v<S, half> && std::is_unsigned_v<A> &&
+                tl_reduce_is_abs<K>) {
+    if (rem == 1) {
+      HVX_Vector v = tl_hvx_load_window<sizeof(S), true>(p);
+      v = tl_hvx_trunc_half_magnitude(v);
+      constexpr int bytes = sizeof(A) < sizeof(S) ? sizeof(A) : sizeof(S);
+      return tl_hvx_bitcast<tl_hvx_reg<A>>(
+          Q6_V_vmux_QVV(Q6_Q_vsetq2_R(bytes), v, Q6_V_vzero()));
+    }
+  }
+#endif
   // In the abs reductions, 0 (whose absolute value is the identity).
   tl_hvx_reg<S> pad;
   if constexpr (tl_reduce_is_abs<K>) {
@@ -352,9 +362,9 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
   } else {
     pad = tl_reduce_identity<K, S>();
   }
-  constexpr bool aligned_byte_abs = Aligned && tl_reduce_is_abs<K> &&
-                                    std::is_unsigned_v<A> &&
-                                    std::is_same_v<S, int8_t>;
+  constexpr bool aligned_bytes =
+      Aligned && std::is_unsigned_v<A> &&
+      (tl_reduce_byte_sum<K, S> || tl_reduce_signed_byte_max<K, S>);
   const HVX_Vector pad_bits = tl_hvx_bitcast<HVX_Vector>(pad);
   HVX_Vector x[tl_reduce_step_regs<A, S>];
 #pragma clang loop unroll(full)
@@ -363,7 +373,7 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
     x[r] = pad_bits;
     if (valid > 0) {
       int n = valid < tl_hvx_lanes<S> ? valid : tl_hvx_lanes<S>;
-      x[r] = tl_reduce_load_padded<aligned_byte_abs>(
+      x[r] = tl_reduce_load_padded<aligned_bytes>(
           p + r * tl_hvx_lanes<S>, n * static_cast<int>(sizeof(S)), pad_bits);
     }
   }
@@ -539,8 +549,7 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_row(const S *row, int cols) {
 // Interleaving rows lets the last column folds use single-register rotates.
 template <int K, typename A, typename S>
 constexpr bool tl_reduce_interleave_rows =
-    (K == TL_REDUCE_ABSMAX && std::is_same_v<A, uint8_t> &&
-     std::is_same_v<S, int8_t>) ||
+    (tl_reduce_signed_byte_max<K, S> && std::is_same_v<A, uint8_t>) ||
     tl_reduce_byte_sum_to_words<K, A, S>;
 
 // Combine two sets of rows, halving the number of lanes per row.
@@ -651,14 +660,13 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_block(const S *src, int src_stride, int cols,
 #pragma clang loop unroll(full)
     for (int offset = 64; offset >= group_bytes; offset /= 2) {
       const HVX_Vector shifted = Q6_V_vror_VR(values, offset);
-      if constexpr (K == TL_REDUCE_ABSMAX)
+      if constexpr (tl_reduce_signed_byte_max<K, S>)
         values = Q6_Vub_vmax_VubVub(values, shifted);
       else
         values = Q6_Vw_vadd_VwVw(values, shifted);
     }
     return tl_hvx_bitcast<tl_hvx_reg<A>>(values);
-  } else if constexpr (K == TL_REDUCE_ABSSUM && std::is_same_v<S, int8_t> &&
-                       std::is_same_v<A, uint8_t> &&
+  } else if constexpr (tl_reduce_byte_sum<K, S> && std::is_same_v<A, uint8_t> &&
                        N <= tl_hvx_lanes<uint32_t>) {
     constexpr int bytes_per_row = tl_hvx_lanes<A> / N;
     return tl_hvx_bitcast<tl_hvx_reg<A>>(
@@ -698,9 +706,10 @@ TL_DEVICE void tl_reduce_store(D *dst, int dst_stride, tl_hvx_reg<A> v, int n,
   constexpr bool single_register_cast =
       sizeof(A) == sizeof(D) ||
       (sizeof(D) == 2 && (sizeof(A) == 1 || sizeof(A) == 4));
-  if constexpr (tl_reduce_is_abs<K> && std::is_unsigned_v<A> &&
-                std::is_unsigned_v<D> && sizeof(D) <= 2 &&
-                single_register_cast) {
+  if constexpr ((tl_reduce_is_abs<K> || K == TL_REDUCE_SUM ||
+                 K == TL_REDUCE_MAX) &&
+                std::is_unsigned_v<A> && std::is_unsigned_v<D> &&
+                sizeof(D) <= 2 && single_register_cast) {
     if (clear && bytes > 0 && bytes <= 128 && tl_hvx_block_offset(dst) == 0) {
       // The result fits in the low bytes of one aligned block. Convert
       // just that block and write its prefix with a single predicate.
@@ -753,16 +762,22 @@ template <int K, typename A, bool Aligned, typename D, typename S>
 TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
                                   int src_stride, int dst_stride, bool clear) {
   // Byte magnitudes fit in uint8_t. Widen the final maxima at the store.
-  constexpr bool narrow_max =
-      K == TL_REDUCE_ABSMAX && std::is_same_v<S, int8_t> &&
-      std::is_unsigned_v<A> && std::is_same_v<A, D> && sizeof(A) > sizeof(S);
-  // Word partial sums from vrmpy can accumulate directly. Truncating at
-  // the store is equivalent to accumulating modulo the destination width.
-  constexpr bool widen_sum =
-      K == TL_REDUCE_ABSSUM && std::is_same_v<S, int8_t> &&
-      std::is_same_v<A, uint16_t> && std::is_same_v<A, D>;
-  using Acc = std::conditional_t<narrow_max, uint8_t,
-                                 std::conditional_t<widen_sum, uint32_t, A>>;
+  constexpr bool narrow_max = tl_reduce_signed_byte_max<K, S> &&
+                              std::is_unsigned_v<A> && std::is_same_v<A, D> &&
+                              sizeof(A) > sizeof(S);
+  // A byte result only needs the low byte of each sum. Wider integer
+  // results use vrmpy's word lanes and truncate once at the store.
+  using ByteSum = std::conditional_t<sizeof(A) == 1, uint8_t, uint32_t>;
+  // Half magnitudes convert in halfword lanes. Keep them there for the
+  // reduction and narrow an eight-bit result once at the store.
+  constexpr bool half_byte_result = tl_reduce_is_abs<K> &&
+                                    std::is_same_v<S, half> &&
+                                    std::is_same_v<A, uint8_t>;
+  using Lane = std::conditional_t<half_byte_result, uint16_t,
+                                  std::conditional_t<narrow_max, uint8_t, A>>;
+  using Acc =
+      std::conditional_t<tl_reduce_byte_sum<K, S> && std::is_integral_v<A>,
+                         ByteSum, Lane>;
   constexpr int L = tl_hvx_lanes<Acc>;
   int blocks = rows / L;
   for (int b = 0; b < blocks; ++b) {
@@ -776,5 +791,67 @@ TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
         src + blocks * L * src_stride, src_stride, cols, n);
     tl_reduce_store<K, Acc>(dst + blocks * L * dst_stride, dst_stride, v, n,
                             clear);
+  }
+}
+
+// Gather the selected lanes of one aligned scalar register pair. Convert each
+// magnitude to the accumulator width before the horizontal reduction.
+template <int K, typename A, int Stride, typename S>
+TL_DEVICE A tl_reduce_strided_word(const S *p,
+                                   int bytes = 8 - (Stride - 1) * sizeof(S)) {
+  uint64_t word = 0;
+  __builtin_memcpy(&word, __builtin_assume_aligned(p, 8), bytes);
+  if constexpr (tl_reduce_is_abs<K> && std::is_signed_v<S>) {
+    if constexpr (sizeof(S) == 1)
+      word = Q6_P_vabsdiffb_PP(word, 0);
+    else
+      word = Q6_P_vabsdiffh_PP(word, 0);
+  }
+  if constexpr (sizeof(S) * Stride == 4) {
+    using U = std::make_unsigned_t<S>;
+    return tl_reduce_combine<K>(A(U(word)), A(U(word >> 32)));
+  } else {
+    // Each selected byte now occupies one nonnegative halfword.
+    word &= 0x00ff00ff00ff00ffULL;
+    if constexpr (K == TL_REDUCE_SUM || K == TL_REDUCE_ABSSUM)
+      return Q6_R_vraddh_PP(word, 0);
+    else
+      return static_cast<uint16_t>(Q6_P_vrmaxh_PR(0, word, 0));
+  }
+}
+
+template <int K, typename A, int Stride, typename D, typename S>
+TL_DEVICE void tl_reduce_strided_rows(D *dst, const S *src, int rows, int cols,
+                                      int src_stride, int dst_stride,
+                                      bool clear) {
+  constexpr int group = 8 / (sizeof(S) * Stride);
+  using U = std::make_unsigned_t<S>;
+  auto reduce_row = [&](int r, int groups) __attribute__((always_inline)) {
+    const S *row = src + static_cast<int64_t>(r) * src_stride;
+    A value = 0;
+    int c = 0;
+    for (int g = 0; g < groups; ++g, c += group) {
+      A part = tl_reduce_strided_word<K, A, Stride>(
+          row + static_cast<int64_t>(c) * Stride, 8);
+      value = tl_reduce_combine<K>(value, part);
+    }
+    for (; c < cols; ++c) {
+      S x = row[static_cast<int64_t>(c) * Stride];
+      A v = static_cast<U>(tl_reduce_operand<K, S>(x));
+      value = tl_reduce_combine<K>(value, v);
+    }
+    D &out = dst[static_cast<int64_t>(r) * dst_stride];
+    out = static_cast<D>(
+        clear ? value : tl_reduce_combine<K>(static_cast<A>(out), value));
+  };
+  if (rows > 0) {
+    // A following row can cover the gap after the last logical element.
+    // Leave that group to the scalar loop at the end of the known span.
+    int bounded = cols > 0 ? (cols - 1) / group : 0;
+    int whole = src_stride >= static_cast<int64_t>(cols) * Stride ? cols / group
+                                                                  : bounded;
+    for (int r = 0; r + 1 < rows; ++r)
+      reduce_row(r, whole);
+    reduce_row(rows - 1, bounded);
   }
 }

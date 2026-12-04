@@ -191,13 +191,26 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
       typedef uint16_t words __attribute__((ext_vector_type(N)));
       words bits;
       __builtin_memcpy(&bits, &o.v, sizeof(bits));
-      words exponent = (bits >> 10) & words(31);
-      words shift = words(30) - exponent;
-      shift = shift > words(15) ? words(15) : shift;
-      // (1024 + fraction) * 2^(exponent - 25), with a fixed left shift
-      // keeping all finite half magnitudes in one unsigned 16-bit lane.
-      words magnitude = (((bits & words(1023)) << 5) | words(0x8000)) >> shift;
-      magnitude = exponent < words(15) ? words(0) : magnitude;
+      words magnitude;
+      if constexpr (N % 64 == 0) {
+#pragma clang loop unroll(full)
+        for (int i = 0; i < N / 64; ++i) {
+          HVX_Vector part;
+          __builtin_memcpy(
+              &part, reinterpret_cast<const char *>(&bits) + i * 128, 128);
+          part = tl_hvx_trunc_half_magnitude(part);
+          __builtin_memcpy(reinterpret_cast<char *>(&magnitude) + i * 128,
+                           &part, 128);
+        }
+      } else {
+        words exponent = (bits >> 10) & words(31);
+        words shift = words(30) - exponent;
+        shift = shift > words(15) ? words(15) : shift;
+        // (1024 + fraction) * 2^(exponent - 25), with a fixed left shift
+        // keeping all finite half magnitudes in one unsigned 16-bit lane.
+        magnitude = (((bits & words(1023)) << 5) | words(0x8000)) >> shift;
+        magnitude = exponent < words(15) ? words(0) : magnitude;
+      }
       words sign = bits >> 15;
       if constexpr (sizeof(T) <= 2) {
         words value = (magnitude ^ (words(0) - sign)) + sign;

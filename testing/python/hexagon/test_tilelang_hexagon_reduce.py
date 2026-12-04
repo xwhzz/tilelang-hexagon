@@ -71,14 +71,17 @@ def test_rows_of_any_length_use_the_same_call():
     )
 
 
-def _strided_row_reduction(op, dtype, column_stride):
+def _strided_row_reduction(op, dtype, column_stride, dst_dtype="float32", rows=2):
+    pitch = max(8, 4 * column_stride)
+    width = 3 * column_stride + 1 if rows == 1 else pitch
+
     @T.prim_func
-    def kernel(a: T.Tensor((2, 8), dtype), out: T.Tensor((2,), "float32")):
+    def kernel(a: T.Tensor((rows, width), dtype), out: T.Tensor((rows,), dst_dtype)):
         with T.Kernel(1):
-            storage = T.alloc_shared((2, 8), dtype)
+            storage = T.alloc_shared((rows, width), dtype)
             T.copy(a, storage)
-            src = T.StridedTensor((2, 4), (8, column_stride), dtype, data=storage.data)
-            dst = T.alloc_shared((2,), "float32")
+            src = T.StridedTensor((rows, 4), (pitch, column_stride), dtype, data=storage.data)
+            dst = T.alloc_shared((rows,), dst_dtype)
             getattr(T, f"reduce_{op}")(src, dst, dim=1)
             T.copy(dst, out)
 
@@ -486,19 +489,98 @@ def test_int32_reduces_into_int8(op):
 
 
 @DEVICE
-def test_float_absmax_into_uint8():
+@pytest.mark.parametrize("src", ["float16", "float32"])
+def test_float_absmax_into_uint8(src):
     import torch
 
-    values = torch.zeros((4, 128), dtype=torch.float32)
-    # Put each row's maximum magnitude in a different source register.
+    dtype = getattr(torch, src)
+    values = torch.zeros((4, 128), dtype=dtype)
+    # Spread maxima across the input registers and exercise truncation.
     rows = torch.arange(4)
-    values[rows, rows * 32] = torch.tensor([-4.0, -5.0, -6.0, -7.0])
-    kernel = tilelang.compile(_make("absmax", (4, 128), 1, "float32", "uint8"), out_idx=[2], target="hexagon")
+    values[rows, rows * 32] = torch.tensor([-4.75, -5.75, -6.75, -7.75], dtype=dtype)
+    kernel = tilelang.compile(_make("absmax", (4, 128), 1, src, "uint8"), out_idx=[2], target="hexagon")
     try:
         expected = torch.tensor([4, 5, 6, 7], dtype=torch.uint8)
         torch.testing.assert_close(kernel(values, torch.zeros(4, dtype=torch.uint8)), expected, rtol=0, atol=0)
     finally:
         kernel.adapter.close()
+
+
+@DEVICE
+@pytest.mark.parametrize(
+    ("op", "src", "dst"),
+    [("absmax", "int8", "uint8"), ("abssum", "int8", "uint32"), ("absmax", "int32", "uint32"), ("abssum", "uint8", "int8")],
+)
+def test_outer_abs_reduction_preserves_source_magnitude(op, src, dst):
+    import torch
+
+    # 129 outputs exercise both a vector block and its scalar tail.
+    x = (torch.arange(4 * 129).reshape(4, 129) * 23 - 64).to(getattr(torch, src))
+    x[0, ::2] = torch.iinfo(x.dtype).min
+    seed = (torch.arange(129) * 7).to(getattr(torch, dst))
+    clear = op == "abssum"
+    kernel = tilelang.compile(_make(op, x.shape, 0, src, dst, clear), out_idx=2, target="hexagon")
+    try:
+        expected = _reference(torch, x.long(), op, 0)
+        if not clear:
+            expected = torch.maximum(expected, seed.long())
+        torch.testing.assert_close(kernel(x, seed), expected.to(seed.dtype))
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+@pytest.mark.parametrize(
+    ("op", "src", "dst", "stride", "rows"),
+    [
+        ("absmax", "int8", "uint8", 2, 1),
+        ("absmax", "int8", "uint8", 2, 2),
+        ("abssum", "float32", "uint8", 2, 2),
+        ("abssum", "int16", "uint32", 2, 2),
+        ("abssum", "uint8", "int16", 4, 2),
+    ],
+)
+def test_strided_magnitudes(op, src, dst, stride, rows):
+    import torch
+
+    dtype = getattr(torch, src)
+    # The one-row allocation ends exactly at its last selected element.
+    width = 3 * stride + 1 if rows == 1 else 4 * stride
+    x = torch.full((rows, width), 99, dtype=dtype)
+    values = [[-4.5, 1, -2, 3], [1, -128, 0, 3]] if src != "uint8" else [[255, 1, 250, 3], [0, 2, 0, 4]]
+    if src == "int16":
+        values[1][1] = -32768
+    x[:, ::stride] = torch.tensor(values[:rows], dtype=dtype)
+    kernel = tilelang.compile(_strided_row_reduction(op, src, stride, dst, rows), out_idx=1, target="hexagon")
+    try:
+        expected = _reference(torch, x[:, ::stride].int(), op, 1)
+        torch.testing.assert_close(kernel(x), expected.to(getattr(torch, dst)))
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+def test_crouton_magnitudes_into_integer_accumulator():
+    import torch
+
+    from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
+
+    @T.prim_func
+    def kernel(a: T.Tensor((32, 32), "float16"), out: T.Tensor((32,), "uint8")):
+        with T.Kernel(1):
+            src = T.alloc_shared((32, 32), "float16")
+            dst = T.alloc_shared((32,), "uint8")
+            T.annotate_layout({src: make_hmx_output_layout(src)})
+            T.copy(a, src)
+            T.reduce_absmax(src, dst, dim=1)
+            T.copy(dst, out)
+
+    x = (torch.arange(1024).reshape(32, 32) % 193 - 96).half()
+    compiled = tilelang.compile(kernel, out_idx=1, target="hexagon")
+    try:
+        torch.testing.assert_close(compiled(x), x.abs().amax(dim=1).to(torch.uint8))
+    finally:
+        compiled.adapter.close()
 
 
 @DEVICE
@@ -587,6 +669,25 @@ def test_signed_byte_minimum_value_abs_reductions_into_uint16(op, rows):
         torch.testing.assert_close(result, magnitudes, rtol=0, atol=0)
     finally:
         compiled.adapter.close()
+
+
+@DEVICE
+@pytest.mark.parametrize(("op", "dst"), [("sum", "int32"), ("abssum", "int8"), ("max", "uint8"), ("absmax", "uint8"), ("sum", "uint8")])
+def test_unsigned_byte_rows(op, dst):
+    import torch
+
+    # Cross a full output block and a partial input register; include bytes above 127.
+    x = ((torch.arange(129 * 131).reshape(129, 131) * 17) % 251).to(torch.uint8)
+    seed = (torch.arange(129) * 11).to(getattr(torch, dst))
+    clear = op == "abssum"
+    kernel = tilelang.compile(_make(op, x.shape, 1, "uint8", dst, clear), out_idx=2, target="hexagon")
+    try:
+        expected = _reference(torch, x.int(), op, 1)
+        if not clear:
+            expected = _combine(torch, op, seed.int(), expected)
+        torch.testing.assert_close(kernel(x, seed), expected.to(seed.dtype))
+    finally:
+        kernel.adapter.close()
 
 
 @DEVICE

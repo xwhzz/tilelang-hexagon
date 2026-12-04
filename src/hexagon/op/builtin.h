@@ -120,6 +120,9 @@ TVM_DLL const Op &hexagon_try_div_map();
 // whether every row starts on a 128-byte boundary; the codegen prints the three
 // as template arguments.
 TVM_DLL const Op &hexagon_reduce_rows();
+// For aligned integer rows, the third template argument is the column stride.
+TVM_DLL const Op &hexagon_reduce_strided_word();
+TVM_DLL const Op &hexagon_reduce_strided_rows();
 
 // tl_crouton_reduce<kind, acc, rows, column_tiles>(dst, crouton, row_tiles,
 // col_tiles, dst_stride, clear) (crouton.h): reduces a Crouton matrix along
