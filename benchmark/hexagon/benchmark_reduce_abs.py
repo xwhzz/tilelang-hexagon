@@ -1,7 +1,7 @@
 """Device timing for signed-byte absolute row reductions.
 
 Run explicitly with
-TL_HEXAGON_DEVICE_TEST=1 python -m pytest testing/python/hexagon/benchmark_tilelang_hexagon_reduce_abs.py -s -q
+devlock phone python benchmark/hexagon/benchmark_reduce_abs.py
 
 Set TL_HEXAGON_REDUCE_BENCH_CYCLES=1 to measure repeated reductions on the DSP.
 """
@@ -9,16 +9,12 @@ Set TL_HEXAGON_REDUCE_BENCH_CYCLES=1 to measure repeated reductions on the DSP.
 import os
 from statistics import median
 
-import pytest
+import torch
 
 import tilelang
 from tilelang.hexagon import language as T
 
 
-DEVICE = pytest.mark.skipif(
-    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1",
-    reason="requires a configured Hexagon device and SDK",
-)
 _CYCLE_REPEATS = 1024
 
 
@@ -53,13 +49,7 @@ def _make_kernel(op, dst_dtype, measure_cycles=False):
     return kernel
 
 
-@DEVICE
-@pytest.mark.parametrize("op", ["absmax", "abssum"])
-@pytest.mark.parametrize("dst_dtype", ["uint8", "uint16"])
-def test_signed_byte_abs_reduction_latency(op, dst_dtype):
-    import torch
-
-    measure_cycles = os.environ.get("TL_HEXAGON_REDUCE_BENCH_CYCLES") == "1"
+def benchmark(op, dst_dtype, measure_cycles):
     values = torch.zeros((4, 128), dtype=torch.int8)
     values[:, :4] = torch.tensor([4, 1, 2, 3], dtype=torch.int8)
     expected_value = 4 if op == "absmax" else 10
@@ -88,3 +78,10 @@ def test_signed_byte_abs_reduction_latency(op, dst_dtype):
             print(f"int8 -> {dst_dtype} {op}: median {median(samples):.6f} ms/device call")
     finally:
         kernel.adapter.close()
+
+
+if __name__ == "__main__":
+    measure_cycles = os.environ.get("TL_HEXAGON_REDUCE_BENCH_CYCLES") == "1"
+    for dst_dtype in ("uint8", "uint16"):
+        for op in ("absmax", "abssum"):
+            benchmark(op, dst_dtype, measure_cycles)

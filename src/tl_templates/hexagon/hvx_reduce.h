@@ -13,7 +13,6 @@
 #include <tl_templates/hexagon/hvx_convert.h>
 #include <tl_templates/hexagon/hvx_lanes.h>
 
-#include <array>
 #include <limits>
 #include <type_traits>
 
@@ -220,13 +219,16 @@ constexpr bool tl_reduce_byte_sum_to_words =
 template <int Stride>
 TL_DEVICE HVX_Vector tl_reduce_gather_bytes(HVX_Vector v) {
   static_assert(Stride == 4 || Stride == 8, "gather low bytes of word sums");
-  alignas(128) static constexpr auto control = [] {
-    std::array<uint8_t, 128> lanes{};
+  struct Control {
+    uint8_t lanes[128];
+  };
+  alignas(128) static constexpr Control control = [] {
+    Control result{};
     for (int i = 0; i < 128; ++i)
-      lanes[i] = static_cast<uint8_t>(i ^ ((i * Stride) & 127));
-    return lanes;
+      result.lanes[i] = static_cast<uint8_t>(i ^ ((i * Stride) & 127));
+    return result;
   }();
-  const HVX_Vector mask = tl_hvx_load<true>(control.data());
+  const HVX_Vector mask = tl_hvx_load<true>(control.lanes);
   return Q6_V_vrdelta_VV(v, mask);
 }
 
