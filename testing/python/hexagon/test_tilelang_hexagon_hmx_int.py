@@ -307,7 +307,7 @@ def test_exact_integer_hmx(shape, mode, workers, paired):
         b[:, 32], b[:, 33] = 127, -128
     kernel = tilelang.compile(_gemm(*shape, mode=mode, workers=workers, paired=paired), out_idx=[2], target="hexagon")
     try:
-        actual = kernel(a, pack_panel(b, 8, paired=paired))
+        actual = kernel(a, pack_panel(b, 8, paired=paired).view(torch.int8))
     finally:
         kernel.adapter.close()
     reference = a.long() @ b.long().transpose(-2, -1)
@@ -446,7 +446,7 @@ def test_strided_paired_dma_bytes():
     b = torch.randint(-128, 128, (2, 192, 128), dtype=torch.int8)
     kernel = tilelang.compile(_paired_dma(), out_idx=[1], target="hexagon")
     try:
-        actual = kernel(pack_panel(b, 8, paired=True))
+        actual = kernel(pack_panel(b, 8, paired=True).view(torch.int8))
     finally:
         kernel.adapter.close()
     assert torch.equal(actual.flatten().view(torch.uint8), pack_panel(b[1, 64:, 32:96], 8, paired=True))

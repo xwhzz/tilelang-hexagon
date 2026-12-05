@@ -82,15 +82,16 @@ def pack_panel(values: torch.Tensor, bits: int, *, paired: bool = False) -> torc
     """
     if bits not in (4, 8):
         raise ValueError(f"pack_panel packs 4- or 8-bit integers, not {bits}-bit")
+    # A panel with just one column block can already be contiguous. Keep the result independent of the input.
     if paired:
         *lead, rows, cols = values.shape
         _check_paired(rows, cols, bits)
-        panels = _panels(values.to(torch.uint8), 4)
+        panels = _panels(values.to(torch.uint8, copy=True), 4)
         return panels.reshape(*lead, rows // 64, 2, cols // 32, 1024).transpose(-3, -2).reshape(-1)
-    p = _panels(values.to(torch.int64) & ((1 << bits) - 1), 32 // bits).reshape(-1)
+    p = _panels(values.to(torch.uint8, copy=True), 32 // bits).reshape(-1)
     if bits == 4:
-        p = p[0::2] | (p[1::2] << 4)
-    return p.to(torch.uint8)
+        return (p[0::2] & 0xF) | (p[1::2] << 4)
+    return p
 
 
 def unpack_panel(packed: torch.Tensor, shape: Sequence[int], bits: int, signed: bool, *, paired: bool = False) -> torch.Tensor:

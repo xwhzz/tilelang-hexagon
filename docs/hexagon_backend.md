@@ -440,7 +440,12 @@ barrier and does not release resources or drain DMA. See the
   separately from ARM FastRPC time: the ADB or SSH round trip depends on the
   transport and device. Agent replies combine their header and payload to avoid
   a delayed ACK between small writes.
-- **JIT tensor arguments.** Both eager JIT and `tilelang.compile` copy a supplied
+- **JIT tensor arguments.** Pass PyTorch tensors and NumPy arrays with the kernel
+  parameter's dtype. NumPy values use little-endian storage. For a signed `int8`
+  panel, pass `pack_panel(weights, 8).view(torch.int8)`. Packed `int4` and
+  `uint4` inputs take two values per byte. Pass raw bytes to supply a physical
+  buffer directly.
+  Both eager JIT and `tilelang.compile` copy a supplied
   writable PyTorch tensor back into its original view after the kernel succeeds.
   Supply `None` or omit the designated `out_idx` arguments to receive newly
   allocated outputs. Supplying every output returns `None`. Kernels can read the
@@ -484,7 +489,8 @@ barrier and does not release resources or drain DMA. See the
     bytes back and drops them, so a dirty line a kernel left cannot overwrite the
     host's bytes later; before a host read, it writes them back.
   - **Arguments.** Each parameter takes, per call, a `DeviceBuffer`, a tensor (copied
-    inline), or a by-value int32 or float32 scalar. The host converts a Python coefficient
+    inline), or a by-value int32, uint32 or float32 scalar. A uint32 argument accepts Python
+    integers from 0 through 2³² − 1. The host converts a Python coefficient
     to FP32 and sends the resulting bits, including signed zero, in one wire word. Pipeline
     stages accept constant coefficients. `Session.STEP` requires an integer parameter.
   - **Imported C.** By default the Session compiles all kernels in one C++
@@ -507,7 +513,7 @@ barrier and does not release resources or drain DMA. See the
     closes the Session without replaying the list, and the ordinary socket
     timeout is restored after a completed sequence.
     Each Run targets process 0 and supplies every parameter, using resident buffers
-    and int32 or float32 scalars. A Run buffer remains 128-byte aligned and must
+    and int32, uint32 or float32 scalars. A Run buffer remains 128-byte aligned and must
     contain the kernel's full static extent. Copy uses arbitrary byte offsets
     relative to its views, checks cache synchronization in every mapping process, and supports overlap
     via `memmove`. No loop, branch, automatic retry, or model logic is implicit.

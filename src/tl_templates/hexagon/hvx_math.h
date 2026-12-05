@@ -685,6 +685,42 @@ template <HVX_Vector (*F)(HVX_Vector)> TL_DEVICE float tl_hvx_apply(float x) {
   return r;
 }
 
+// A half result in the scalar float interface. Ordinary binary16 results
+// keep ten fraction bits, rounded to nearest with ties to even.
+TL_DEVICE float tl_hvx_round_half(float x) {
+  uint32_t bits = __builtin_bit_cast(uint32_t, x);
+  uint32_t magnitude = bits & 0x7fffffffu;
+  constexpr uint32_t min_normal = 0x38800000u; // 2^-14 in float32
+  constexpr uint32_t overflow = 0x477ff000u;   // 65520, the overflow midpoint
+  if (magnitude - min_normal < overflow - min_normal) {
+    return __builtin_bit_cast(float,
+                              (bits + 0xfffu + ((bits >> 13) & 1u)) & ~0x1fffu);
+  }
+  uint32_t sign = bits & 0x80000000u;
+  if (magnitude < min_normal) {
+    // At 0.5 the fp32 spacing equals the binary16 subnormal spacing, 2^-24.
+    float value = __builtin_bit_cast(float, magnitude);
+    float rounded = (0.5f + value) - 0.5f;
+    return __builtin_bit_cast(float,
+                              sign | __builtin_bit_cast(uint32_t, rounded));
+  }
+  uint32_t upper = magnitude > 0x7f800000u ? (magnitude & ~0x1fffu) | 0x400000u
+                                           : 0x7f800000u;
+  return __builtin_bit_cast(float, sign | upper);
+}
+
+template <HVX_Vector (*F)(HVX_Vector)>
+TL_DEVICE float tl_hvx_apply(const half &x) {
+  if constexpr (F == tl_hvx_exp_vsf) {
+    // Splat the stored half before widening it. Both outputs of the lane
+    // conversion are identical, so only one register runs the exponential.
+    uint16_t bits = __builtin_bit_cast(uint16_t, x);
+    HVX_Vector in = Q6_V_lo_W(tl_hvx_convert_hf_to_sf(Q6_Vh_vsplat_R(bits)));
+    return __builtin_bit_cast(float, Q6_R_vextract_VR(F(in), 0));
+  }
+  return tl_hvx_apply<F>(static_cast<float>(x));
+}
+
 // An fp16 register kernel on every register of an fp16 vector, and on a
 // splat of an fp16 scalar, so that a scalar's result is a lane's.
 template <HVX_Vector (*F)(HVX_Vector), int N>
@@ -720,10 +756,8 @@ TL_DEVICE float tl_hvx_apply_hf(const half &x) {
     return tl_hvx_apply<kernel>(x);                                            \
   }                                                                            \
   TL_DEVICE float tl_hvx_##name(float x) { return tl_hvx_apply<kernel>(x); }   \
-  /* __fp16 is storage-only: the result is the fp32 value, rounded once by */  \
-  /* the store, as scalar fp16 arithmetic is computed in fp32 anyway. */       \
   TL_DEVICE float tl_hvx_##name(const half &x) {                               \
-    return tl_hvx_apply<kernel>((float)x);                                     \
+    return tl_hvx_apply<kernel>(x);                                            \
   }
 
 TL_HVX_MATH(exp, tl_hvx_exp_vsf)

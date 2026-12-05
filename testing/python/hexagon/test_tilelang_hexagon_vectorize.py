@@ -288,7 +288,8 @@ def test_math_vectorizes_to_hvx_functions(fn, dtype, vector):
 
     source = _source(math)
     assert f"{MATH[fn]}(*({vector}*)(A + " in source
-    assert f"{MATH[fn]}(A[" in source
+    scalar_arg = "static_cast<half>(A[" if (fn, dtype) == ("exp", "float16") else "A["
+    assert f"{MATH[fn]}({scalar_arg}" in source
     # No libm call, scalar or vector.
     for libm in ("expf", "exp2f", "logf", "log2f", "sqrtf", "tanhf", "erff", "fabsf"):
         assert f"{libm}(" not in source

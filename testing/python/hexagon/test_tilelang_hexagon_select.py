@@ -139,3 +139,58 @@ def test_masked_maps_match_torch(kind, dtype):
         torch.testing.assert_close(kernel(a), _reference(kind, a), rtol=0, atol=atol)
     finally:
         kernel.adapter.close()
+
+
+@DEVICE
+def test_positive_gate_matches_relu():
+    import torch
+
+    @T.prim_func
+    def gate(x: T.Tensor((32,), "float32"), y: T.Tensor((32,), "float32")):
+        with T.Kernel(1):
+            for i in T.Parallel(32):
+                y[i] = x[i] * T.Cast("float32", x[i] > 0)
+
+    x = torch.tensor([-2.0, 0.0, 0.5, 1.5], dtype=torch.float32).repeat(8)
+    kernel = tilelang.compile(gate, out_idx=[1], target="hexagon")
+    try:
+        torch.testing.assert_close(kernel(x), torch.relu(x), rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+def test_vector_predicate_cast_to_int32():
+    import torch
+
+    @T.prim_func
+    def predicate_cast(x: T.Tensor((32,), "float32"), y: T.Tensor((32,), "int32")):
+        with T.Kernel(1):
+            for i in T.Parallel(32):
+                y[i] = T.Cast("int32", x[i] > 0)
+
+    x = torch.tensor([-2.0, 0.0, 0.5, 1.5], dtype=torch.float32).repeat(8)
+    expected = torch.tensor([0, 0, 1, 1], dtype=torch.int32).repeat(8)
+    kernel = tilelang.compile(predicate_cast, out_idx=[1], target="hexagon")
+    try:
+        torch.testing.assert_close(kernel(x), expected, rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+def test_numeric_vector_cast_preserves_negative_values():
+    import torch
+
+    @T.prim_func
+    def numeric_cast(x: T.Tensor((32,), "int32"), y: T.Tensor((32,), "float32")):
+        with T.Kernel(1):
+            for i in T.Parallel(32):
+                y[i] = T.Cast("float32", x[i])
+
+    x = torch.tensor([-1, 0, 1, -7], dtype=torch.int32).repeat(8)
+    kernel = tilelang.compile(numeric_cast, out_idx=[1], target="hexagon")
+    try:
+        torch.testing.assert_close(kernel(x), x.to(torch.float32), rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()

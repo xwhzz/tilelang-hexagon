@@ -91,7 +91,8 @@ or a region starting halfway through a pair, uses ordinary panels. A buffer
 annotated as paired must be used on whole pairs.
 
 For DDR weights, annotate B with `make_hvx_panel_layout(B, paired=True)`
-and pass `pack_panel(weights, 8, paired=True)` at the call site. Use the
+and pass `pack_panel(weights, 8, paired=True)` at the call site, viewed as
+`torch.int8` (`.view(torch.int8)`) for a signed `int8` B. Use the
 default `paired=False` in both helpers for ordinary HMX or HVX panels.
 A copy from annotated DDR weights carries that layout into unannotated
 VTCM staging. DMA moves one or more complete pairs and can slice K on

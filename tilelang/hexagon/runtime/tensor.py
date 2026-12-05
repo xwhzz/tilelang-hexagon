@@ -1,5 +1,6 @@
 """Host-side packing of dense Hexagon kernel buffers in their declared storage order."""
 
+from functools import cache
 from math import prod
 
 import numpy as np
@@ -28,15 +29,11 @@ def storage_layout(param) -> tuple[int, tuple[int, ...] | None]:
     return extent, tuple(axes) if active != sorted(active) else ()
 
 
-def _contiguous_storage(data):
-    if isinstance(data, (bytes, bytearray, memoryview)):
-        return data
-    if isinstance(data, torch.Tensor):
-        data = data.detach().to("cpu").contiguous()
-        if data.dtype == torch.bfloat16:
-            data = data.view(torch.int16)
-        return data.numpy()
-    return np.ascontiguousarray(data)
+def _torch_array(data):
+    data = data.detach().cpu()
+    if data.dtype == torch.bfloat16:
+        data = data.view(torch.int16)
+    return data.numpy()
 
 
 def byte_buffer(data) -> bytes | memoryview:
@@ -45,20 +42,40 @@ def byte_buffer(data) -> bytes | memoryview:
         return data
     if isinstance(data, memoryview) and not data.c_contiguous:
         return data.tobytes()
-    return memoryview(np.frombuffer(_contiguous_storage(data), dtype=np.uint8))
+    if isinstance(data, torch.Tensor):
+        data = _torch_array(data)
+    if not isinstance(data, (memoryview, bytearray)):
+        data = np.ascontiguousarray(data)
+    return memoryview(np.frombuffer(data, dtype=np.uint8))
+
+
+@cache
+def _input_dtypes(dtype):
+    return getattr(torch, dtype), np.dtype(dtype).newbyteorder("<")
 
 
 def pack_buffer(data, param, plan, kernel_name) -> bytes:
     """Pack logical elements in storage order. Raw and sub-byte buffers are already packed."""
-    if plan.storage_axes != () and not isinstance(data, (bytes, bytearray, memoryview)) and str(param.dtype) not in ("int4", "uint4"):
-        if plan.storage_axes is None:
-            raise NotImplementedError("pass raw bytes or a resident buffer for non-dense Hexagon inputs")
-        if not isinstance(data, torch.Tensor):
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        raw = bytes(data)
+    else:
+        is_tensor = isinstance(data, torch.Tensor)
+        if not is_tensor:
             data = np.asarray(data)
-        if tuple(data.shape) != tuple(param.shape):
-            raise ValueError(f"expected shape {tuple(param.shape)} for strided input, got {tuple(data.shape)}")
-        data = data.permute(plan.storage_axes) if isinstance(data, torch.Tensor) else data.transpose(plan.storage_axes)
-    raw = bytes(_contiguous_storage(data))
+        dtype = str(param.dtype)
+        if dtype not in ("int4", "uint4"):
+            torch_dtype, numpy_dtype = _input_dtypes(dtype)
+            expected = torch_dtype if is_tensor else numpy_dtype
+            if data.dtype != expected:
+                raise ValueError(f"argument {plan.index} of {kernel_name} expects dtype {expected}, got {data.dtype}")
+            if plan.storage_axes is None:
+                raise NotImplementedError("pass raw bytes or a resident buffer for non-dense Hexagon inputs")
+            if plan.storage_axes:
+                if tuple(data.shape) != tuple(param.shape):
+                    raise ValueError(f"expected shape {tuple(param.shape)} for strided input, got {tuple(data.shape)}")
+                data = data.permute(plan.storage_axes) if is_tensor else data.transpose(plan.storage_axes)
+        array = _torch_array(data) if is_tensor else data
+        raw = array.tobytes()
     if len(raw) != plan.nbytes:
         raise ValueError(f"argument {plan.index} of {kernel_name} has {len(raw)} bytes, the kernel takes {plan.nbytes}")
     return raw
@@ -91,8 +108,10 @@ def check_writeback(params, plans, args, index):
     packed = str(param.dtype) in ("int4", "uint4")
     dtype = torch.uint8 if packed else getattr(torch, str(param.dtype))
     shape_ok = value.numel() == plan.nbytes if packed else tuple(value.shape) == tuple(param.shape)
-    if not shape_ok or value.dtype != dtype:
-        raise ValueError(f"writable Hexagon argument {index} has incompatible shape or dtype")
+    if value.dtype != dtype:
+        raise ValueError(f"writable Hexagon argument {index} expects dtype {dtype}, got {value.dtype}")
+    if not shape_ok:
+        raise ValueError(f"writable Hexagon argument {index} has incompatible shape {tuple(value.shape)}")
     # Distinct logical elements must have distinct destinations. This proof
     # covers transposes and ordinary strided slices, including ones with gaps.
     if value.numel():
