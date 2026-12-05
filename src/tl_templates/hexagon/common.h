@@ -6,6 +6,9 @@
 // vocabulary the codegen emits.  HMX/HVX/VTCM helpers (which pull in SDK and
 // intrinsic headers) live in sibling headers included on demand by kernels that
 // use those features.
+#ifdef __HVX__
+#include <hexagon_types.h>
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -181,12 +184,50 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
       typedef int32_t wide_t __attribute__((ext_vector_type(N)));
       wide_t w = __builtin_convertvector(o.v, wide_t);
       tl_vec_vconv_sf_w<N>(&v, &w);
+#if defined(__HVX__) && __HVX_ARCH__ >= 73 && __HVX_LENGTH__ == 128
+    } else if constexpr (((std::is_same_v<U, float> &&
+                           std::is_same_v<T, int32_t>) ||
+                          (std::is_same_v<U, half> &&
+                           std::is_same_v<T, int16_t>) ||
+                          (std::is_same_v<U, int16_t> &&
+                           std::is_same_v<T, half>)) &&
+                         N * sizeof(T) % 128 == 0) {
+      // Signed floating-to-integer vconv truncates toward zero. The reverse
+      // halfword conversion rounds to nearest even.
+#pragma clang loop unroll(full)
+      for (int i = 0; i < N * sizeof(T) / 128; ++i) {
+        HVX_Vector in;
+        __builtin_memcpy(&in, reinterpret_cast<const char *>(&o.v) + 128 * i,
+                         128);
+        HVX_Vector out;
+        if constexpr (std::is_same_v<U, float>)
+          out = Q6_Vw_equals_Vsf(in);
+        else if constexpr (std::is_same_v<T, int16_t>)
+          out = Q6_Vh_equals_Vhf(in);
+        else
+          out = Q6_Vhf_equals_Vh(in);
+        __builtin_memcpy(reinterpret_cast<char *>(&v) + 128 * i, &out, 128);
+      }
+    } else if constexpr (std::is_same_v<U, float> &&
+                         std::is_same_v<T, int16_t> && N % 64 == 0) {
+      // Truncate two registers of fp32 to int32 words and keep their low
+      // halfwords: the value of every fp32 whose truncation fits int16.
+#pragma clang loop unroll(full)
+      for (int i = 0; i < N / 64; ++i) {
+        HVX_Vector in[2];
+        __builtin_memcpy(in, reinterpret_cast<const char *>(&o.v) + 256 * i,
+                         256);
+        HVX_Vector out =
+            Q6_Vh_vpacke_VwVw(Q6_Vw_equals_Vsf(in[1]), Q6_Vw_equals_Vsf(in[0]));
+        __builtin_memcpy(reinterpret_cast<char *>(&v) + 128 * i, &out, 128);
+      }
+#endif
 #if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
     __HVX_LENGTH__ == 128
     } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> &&
                          std::is_same_v<U, half>) {
-      // A C/TIR cast truncates; IEEE half-to-integer instructions round.
-      // Decode the half magnitude in 16-bit lanes, widening only the integer
+      // For other integer types and widths the generic IEEE conversion can
+      // round. Decode the half magnitude in 16-bit lanes and widen the integer
       // result. The defined domain is finite values whose truncation fits T.
       typedef uint16_t words __attribute__((ext_vector_type(N)));
       words bits;
@@ -250,7 +291,27 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
   }
   TL_VEC_BINOP(+)
   TL_VEC_BINOP(-)
-  TL_VEC_BINOP(*)
+  TL_HEXAGON_VECTOR_INLINE vec_type operator*(const vec_type &o) const {
+#if defined(__HVX__) && __HVX_LENGTH__ == 128
+    // Lane-wise 16-bit products retain the low half. The native vector
+    // operator widens to words and shuffles the halves back into order.
+    if constexpr (std::is_integral_v<T> && sizeof(T) == 2 && N % 64 == 0) {
+      vec_type out;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < N / 64; ++i) {
+        HVX_Vector a, b;
+        __builtin_memcpy(&a, reinterpret_cast<const char *>(&v) + i * 128, 128);
+        __builtin_memcpy(&b, reinterpret_cast<const char *>(&o.v) + i * 128,
+                         128);
+        HVX_Vector product = Q6_Vh_vmpyi_VhVh(a, b);
+        __builtin_memcpy(reinterpret_cast<char *>(&out.v) + i * 128, &product,
+                         128);
+      }
+      return out;
+    }
+#endif
+    return vec_type(v * o.v);
+  }
   TL_VEC_BINOP(/)
   TL_VEC_BINOP(%)
   TL_VEC_BINOP(&)

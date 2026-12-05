@@ -36,6 +36,10 @@ DEFAULT_ARCH = "v79"
 
 # Capabilities measured on hardware, per architecture.
 _MEASURED_CAPABILITIES = {
+    # SA8650P board: HAP grants 8 MiB of VTCM (a cooperative grid's worker
+    # arenas fit 4 x 2 MiB and not 4 x 2.0625 MiB), QuRT reports 4 hardware
+    # threads.
+    "v73": {"vtcm-capacity": 8 << 20},
     # SM8750 (OnePlus 13): HAP grants 8 MiB of VTCM, QuRT reports 6 hardware threads.
     "v79": {"vtcm-capacity": 8 << 20},
 }

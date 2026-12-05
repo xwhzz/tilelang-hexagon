@@ -82,6 +82,98 @@ def gemm(A, K: int, rw, rs, k, C, ones, clear, normal_scales: bool):
     )
 
 
+@T.macro
+def fetch(bf, ai, kvh, kb, max_pos: int):
+    """Block kb of the KV head's keys and values into slot kb % 2, by DMA:
+    clamped, so that the copies are provably in the cache, as a block
+    past it is never used."""
+    at = T.min(kb, max_pos // KEYS - 1) * KEYS
+    T.dma_copy(bf.kv_k[ai, kvh, at : at + KEYS, :], bf.kst[kb % 2, :, :])
+    T.dma_copy(bf.kv_v[ai, kvh, at : at + KEYS, :], bf.vst[kb % 2, :, :])
+
+
+@T.macro
+def flash_stamp(clock, phase: str = ""):
+    if clock is not None:
+        now = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
+        if phase != "":
+            clock.cycles[clock.names.index(phase)] += now - clock.start[2]
+        clock.start[2] = now
+
+
+@T.macro
+def flash_softmax(bf, hq, kb, base, R: int, HD: int, first_block_init: bool = False):
+    """Query head hq's online softmax over key block kb: bf.s's scores (in
+    base 2) into probabilities bf.p, and the running max bf.m, sum bf.ls and
+    output bf.acc_o rescaled."""
+    # Causal: the chunk's own positions are visible to the
+    # rows at or after them.
+    if kb * KEYS + KEYS - 1 > base:
+        for i, j in T.Parallel(R, KEYS):
+            bf.s[i, j] = T.if_then_else(kb * KEYS + j <= base + i, bf.s[i, j], T.float16(NEG16))
+    T.reduce_max(bf.s, bf.rmax, dim=1)
+    for i in T.Parallel(R):
+        if not first_block_init or kb > 0:
+            bf.rmax[i] = T.max(bf.m[hq, i], bf.rmax[i])
+            bf.alpha[i] = T.exp2(bf.m[hq, i] - bf.rmax[i])
+        bf.m[hq, i] = bf.rmax[i]
+        # The maxima of fp16 scores are fp16.
+        bf.mh[i] = T.Cast("float16", bf.rmax[i])
+    for i, j in T.Parallel(R, KEYS):
+        bf.p[i, j] = T.exp2(bf.s[i, j] - bf.mh[i])
+    T.reduce_sum(bf.p, bf.rsum, dim=1)
+    if first_block_init and kb == 0:
+        T.copy(bf.rsum, bf.ls[hq, :])
+    else:
+        for i in T.Parallel(R):
+            bf.ls[hq, i] = bf.ls[hq, i] * bf.alpha[i] + bf.rsum[i]
+        for i, d in T.Parallel(R, HD):
+            bf.acc_o[hq, i, d] = bf.acc_o[hq, i, d] * bf.alpha[i]
+
+
+@T.macro
+def flash_kv_head(
+    bf, ai, kvh, g, base, blocks, R: int, HD: int, group: int, max_pos: int, cooperative: bool, clock=None, first_block_init: bool = False
+):
+    """Online causal attention for one KV head and one tile of query rows."""
+    if not first_block_init:
+        for hq, i, d in T.Parallel(group, R, HD):
+            bf.acc_o[hq, i, d] = T.float32(0)
+        for hq, i in T.Parallel(group, R):
+            bf.m[hq, i] = T.float32(NEG)
+            bf.ls[hq, i] = T.float32(0)
+    fetch(bf, ai, kvh, 0, max_pos)
+    for kb in T.serial(blocks):
+        if kb + 1 < blocks:
+            fetch(bf, ai, kvh, kb + 1, max_pos)
+            flash_stamp(clock)
+            T.dma_wait(2)
+        else:
+            flash_stamp(clock)
+            T.dma_wait()
+        flash_stamp(clock, "attention wait")
+        T.copy(bf.kst[kb % 2, :, :], bf.kblk)
+        T.copy(bf.vst[kb % 2, :, :], bf.vblk)
+        for hq in T.serial(group):
+            flash_stamp(clock)
+            T.gemm(bf.q[g, hq * R : (hq + 1) * R, :], bf.kblk, bf.s, transpose_B=True, clear_accum=True)
+            flash_stamp(clock, "QK GEMM")
+            flash_softmax(bf, hq, kb, base, R, HD, first_block_init)
+            flash_stamp(clock, "softmax")
+            T.gemm(bf.p, bf.vblk, bf.acc_o[hq, :, :], clear_accum=kb == 0 if first_block_init else False)
+            flash_stamp(clock, "PV GEMM")
+        if cooperative:
+            T.sync_grid()
+
+
+@T.macro
+def normalize_flash_head(bf, hq, R: int, HD: int):
+    for i in T.Parallel(R):
+        bf.alpha[i] = T.float32(1) / bf.ls[hq, i]
+    for i, d in T.Parallel(R, HD):
+        bf.acc_o[hq, i, d] = bf.acc_o[hq, i, d] * bf.alpha[i]
+
+
 def make_prefill(
     c: Config,
     shapes: dict,
@@ -232,15 +324,6 @@ def make_prefill(
                 T.copy(bf.hsq, bf.kv_k[ai, kvh, base : base + R, :])
 
     @T.macro
-    def fetch(bf, ai, kvh, kb):
-        """Block kb of the KV head's keys and values into slot kb % 2, by DMA:
-        clamped, so that the copies are provably in the cache, as a block
-        past it is never used."""
-        at = T.min(kb, max_pos // KEYS - 1) * KEYS
-        T.dma_copy(bf.kv_k[ai, kvh, at : at + KEYS, :], bf.kst[kb % 2, :, :])
-        T.dma_copy(bf.kv_v[ai, kvh, at : at + KEYS, :], bf.vst[kb % 2, :, :])
-
-    @T.macro
     def attention(bf, ai, base):
         """The worker's query heads, by KV head: softmax(q K^T) V over the
         cache's positions [0, base + i] for row i, into hid, in base 2 (the
@@ -257,50 +340,9 @@ def make_prefill(
         two slots each, so that their packs read VTCM rather than DDR."""
         for g in T.serial(KVH // NW):
             kvh = bf.w * (KVH // NW) + g
-            for hq, i, d in T.Parallel(group, R, HD):
-                bf.acc_o[hq, i, d] = T.float32(0)
-            for hq, i in T.Parallel(group, R):
-                bf.m[hq, i] = T.float32(NEG)
-                bf.ls[hq, i] = T.float32(0)
-            blocks = T.ceildiv(base + R, KEYS)
-            fetch(bf, ai, kvh, 0)
-            for kb in T.serial(blocks):
-                if kb + 1 < blocks:
-                    fetch(bf, ai, kvh, kb + 1)
-                    T.dma_wait(2)
-                else:
-                    T.dma_wait()
-                T.copy(bf.kst[kb % 2, :, :], bf.kblk)
-                T.copy(bf.vst[kb % 2, :, :], bf.vblk)
-                for hq in T.serial(group):
-                    T.gemm(bf.q[g, hq * R : (hq + 1) * R, :], bf.kblk, bf.s, transpose_B=True, clear_accum=True)
-                    # Causal: the chunk's own positions are visible to the
-                    # rows at or after them.
-                    if kb * KEYS + KEYS - 1 > base:
-                        for i, j in T.Parallel(R, KEYS):
-                            bf.s[i, j] = T.if_then_else(kb * KEYS + j <= base + i, bf.s[i, j], T.float16(NEG16))
-                    T.reduce_max(bf.s, bf.rmax, dim=1)
-                    for i in T.Parallel(R):
-                        bf.rmax[i] = T.max(bf.m[hq, i], bf.rmax[i])
-                        bf.alpha[i] = T.exp2(bf.m[hq, i] - bf.rmax[i])
-                        bf.m[hq, i] = bf.rmax[i]
-                        # The maxima of fp16 scores are fp16.
-                        bf.mh[i] = T.Cast("float16", bf.rmax[i])
-                    for i, j in T.Parallel(R, KEYS):
-                        bf.p[i, j] = T.exp2(bf.s[i, j] - bf.mh[i])
-                    T.reduce_sum(bf.p, bf.rsum, dim=1)
-                    for i in T.Parallel(R):
-                        bf.ls[hq, i] = bf.ls[hq, i] * bf.alpha[i] + bf.rsum[i]
-                    for i, d in T.Parallel(R, HD):
-                        bf.acc_o[hq, i, d] = bf.acc_o[hq, i, d] * bf.alpha[i]
-                    T.gemm(bf.p, bf.vblk, bf.acc_o[hq, :, :], clear_accum=False)
-                if cooperative:
-                    T.sync_grid()
+            flash_kv_head(bf, ai, kvh, g, base, T.ceildiv(base + R, KEYS), R, HD, group, max_pos, cooperative)
             for hq in T.serial(group):
-                for i in T.Parallel(R):
-                    bf.alpha[i] = T.float32(1) / bf.ls[hq, i]
-                for i, d in T.Parallel(R, HD):
-                    bf.acc_o[hq, i, d] = bf.acc_o[hq, i, d] * bf.alpha[i]
+                normalize_flash_head(bf, hq, R, HD)
                 col = (bf.w * (H // NW) + g * group + hq) * HD
                 T.copy(bf.acc_o[hq, :, :], bf.hid[:, col : col + HD])
 

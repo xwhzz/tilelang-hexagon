@@ -30,6 +30,11 @@ constexpr const char *kHexagonCooperative = "hexagon.cooperative";
 // loop unroll_count). Set by InterleaveMaps.
 constexpr const char *kHexagonUnrollCount = "hexagon.unroll_count";
 
+// Print this compute loop nest as a noinline function of its own, with what it
+// uses from outside as parameters (codegen OutlineLoop): it then gets its own
+// register allocation, apart from the rest of a large tile program.
+constexpr const char *kHexagonOutline = "hexagon.outline";
+
 // Unconstrained parallel FP32 division is eligible for grouped register
 // scheduling.
 constexpr const char *kHexagonGroupDiv = "hexagon.group_div";
@@ -40,6 +45,18 @@ constexpr const char *kHexagonDisableSoftwarePipelining =
     "hexagon.disable_software_pipelining";
 
 } // namespace attr
+
+// Whether loop annotations constrain the loop's transforms: any annotation
+// other than a codegen marker (attr::kHexagonOutline), which the transforms
+// keep on the loops they rebuild.
+template <typename Annotations>
+inline bool HasLoopConstraints(const Annotations &annotations) {
+  for (const auto &entry : annotations) {
+    if (entry.first != attr::kHexagonOutline)
+      return true;
+  }
+  return false;
+}
 
 // Hexagon User-DMA. A tile program owns one queue of descriptors, completed in
 // commit groups like cp.async groups: T.dma_copy is submits plus one commit,
@@ -149,6 +166,19 @@ TVM_DLL const Op &hexagon_broadcast_lane();
 TVM_DLL const Op &hexagon_load_replicate();
 // tl_hvx_load_repeat<period, lanes, aligned>(ptr): lane l is ptr[l / period].
 TVM_DLL const Op &hexagon_load_repeat();
+TVM_DLL const Op &hexagon_load_groups();
+// tl_hvx_load_widened_nibbles(ptr, high[, shift]): the int16 values of four
+// nibble columns of each row, shifted left by `shift` (default 0).
+TVM_DLL const Op &hexagon_load_widened_nibbles();
+TVM_DLL const Op &hexagon_high_bytes();
+// tl_hvx_mul_round_high_bytes<byte>(a128, b): the bytes of (a * b + 128) >> 8
+// in int16 arithmetic, from a128 = a * 128 (a in [-128, 255]) and int16 b.
+TVM_DLL const Op &hexagon_mul_round_high_bytes();
+TVM_DLL const Op &hexagon_panel_sum();
+// tl_panel_sum_accumulate(sum, bytes, absolute): sum (int32x32) plus the
+// four-byte row sums of one 128-byte panel register (int8 or uint8), of the
+// magnitudes when absolute; a signed byte x counts as x + 128.
+TVM_DLL const Op &hexagon_panel_sum_accumulate();
 // tl_hvx_load_interleave<2, lanes, aligned>(ptr, stride): lane l is
 // ptr[(l % 2) * stride + l / 2], two runs interleaved; aligned: both runs.
 TVM_DLL const Op &hexagon_load_interleave();
@@ -184,6 +214,13 @@ TVM_DLL const Op &hexagon_crouton_tile_store();
 // tiles and conversion config. `direct`: an overwritten Crouton C takes HMX's
 // tiles without staging. The four flags print as template arguments.
 TVM_DLL const Op &hexagon_hmx_gemm();
+
+// tl_hexagon_hmx_gemm_int<shared, paired>(M, N, K, c, ldc, a, a_row_tile_bytes,
+// b, panel_bytes, clear, stage, config): exact uint8 x int8 into row-major
+// int32.
+TVM_DLL const Op &hexagon_hmx_gemm_int();
+// Column-biased, shifted int16 output from the same integer MAC.
+TVM_DLL const Op &hexagon_hmx_gemm_int_requant();
 
 // tl_hexagon_hmx_gemm_blockscaled<signed, rows, aligned, scaled, shared,
 // normal>(M, N, K, c, ldc, a, a_row_tile, b, panel_bytes, sfb, ld_sfb, gb, sfa,

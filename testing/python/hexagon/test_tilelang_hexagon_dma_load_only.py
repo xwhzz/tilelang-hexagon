@@ -161,13 +161,23 @@ def test_normal_multibuffer_pipeline_keeps_opaque_and_arch_guards(arch, stages):
     [(name, source, params, outputs)] = lower_kernels(
         [(make_load_only_pipeline(stages), [1])], target={"kind": "hexagon", "mcpu": f"hexagon{arch}"}
     )
-    # The parity builtin in the two-stage pipeline is still outside the
-    # existing call whitelist. This capacity extension does not broaden it.
-    policy = "compact_load" if stages == 3 else "async"
-    helper = "compact" if stages == 3 else "async"
-    assert f"tl_hexagon_dma_{policy}_context<{stages}, {stages}>" in source
-    assert f"tl_hexagon_dma_{helper}_wait(tl_dma_async, 0)" in source
-    assert f"tl_hexagon_dma_{helper}_wait(tl_dma_async, {stages - 1})" in source
+    # The two-stage pipeline's buffer parity (`tile & 1`) is an integer bit
+    # operator, which cannot name the DMA context.
+    assert f"tl_hexagon_dma_compact_load_context<{stages}, {stages}>" in source
+    assert "tl_hexagon_dma_compact_wait(tl_dma_async, 0)" in source
+    assert f"tl_hexagon_dma_compact_wait(tl_dma_async, {stages - 1})" in source
+
+
+@pytest.mark.parametrize("op", ["bitwise_and", "bitwise_or", "bitwise_xor", "shift_left", "shift_right", "bitwise_not"])
+@pytest.mark.parametrize("operand", ["integer", "text"])
+def test_integer_bit_operators_keep_the_load_only_proof(op, operand):
+    func, target = _normal()
+    value = I.const(5, "int32") if operand == "integer" else I.StringImm("tl_dma_async")
+    args = [value] if op == "bitwise_not" else [value, I.const(3, "int32")]
+    call = I.call_intrin("int32", f"tirx.{op}", *args)
+    func = _scope(func, lambda body: I.SeqStmt([*body.seq, I.Evaluate(call)]))
+    # C text in an operand could name the context: only integer operands pass.
+    _assert_policy(func, target, operand == "integer")
 
 
 @pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")

@@ -18,6 +18,8 @@ from tvm import IRModule, s_tir, tirx
 from tvm.target import Target
 
 import tilelang
+from tilelang.hexagon.transform.hmx_requant import fuse_hmx_requant
+from tilelang.hexagon.transform.panel_reduce import forward_panel_reductions, fuse_panel_sums, fuse_panel_sums_into_maps
 from tilelang.backend.pass_pipeline.pipeline_utils import (
     LayoutVisual,
     allow_vectorize,
@@ -104,9 +106,12 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.Simplify()(mod)
 
     mod = tilelang.transform.LayoutInference()(mod)
+    mod = forward_panel_reductions(mod)
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)
     LayoutVisual(mod)
+    mod = fuse_hmx_requant(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
+    mod = fuse_panel_sums(mod)
     mod = tilelang.hexagon.transform.MarkDMACacheDirections()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 
@@ -136,6 +141,8 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.Simplify()(mod)
     mod = tirx.transform.RemoveNoOp()(mod)
     mod = s_tir.transform.HoistIfThenElse()(mod)
+    # After HoistIfThenElse, which would lift these conditions out of the grid loop.
+    mod = tilelang.hexagon.transform.UnswitchInvariantSelects()(mod)
     mod = tilelang.hexagon.transform.SelectGuardedLoads()(mod)
     mod = tilelang.hexagon.transform.MaterializeGrid()(mod)
     mod = tilelang.hexagon.transform.PlanDMAQueue()(mod)
@@ -150,6 +157,9 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
     mod = tilelang.hexagon.transform.MarkUnwrittenDMASources()(mod)
 
+    # Small shared buffers the scalar core reads stay out of VTCM, where each
+    # scalar load stalls.
+    mod = tilelang.hexagon.transform.KeepScalarBuffersOnStack()(mod)
     # The shared buffers of a tile program become one VTCM arena. Every buffer
     # starts on a whole HVX vector (128 bytes), HMX operands on the alignment
     # their instruction declares, and a DMA buffer stays live until the wait
@@ -161,7 +171,13 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     )(mod)
     mod = tilelang.hexagon.transform.VerifyVTCMArena()(mod)
     mod = tilelang.hexagon.transform.MarkExclusiveBuffers()(mod)
+    mod = tilelang.hexagon.transform.NarrowLaneCompares()(mod)
+    mod = tilelang.hexagon.transform.MergeBroadcastStrips()(mod)
+    mod = tilelang.hexagon.transform.HoistBroadcastScalars()(mod)
     mod = tilelang.hexagon.transform.InterleaveMaps()(mod)
+    mod = tilelang.hexagon.transform.BatchMapLoads()(mod)
+    # After the map's own scheduling passes, which expect one store a body.
+    mod = fuse_panel_sums_into_maps(mod)
 
     mod = tilelang.transform.MergeIfStmt()(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)

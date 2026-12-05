@@ -1,6 +1,9 @@
 """Hexagon codegen on CodeGenTileLangCBase: source assembly and line directives."""
 
+import os
+from pathlib import Path
 import re
+import subprocess
 
 import pytest
 
@@ -109,3 +112,47 @@ def test_kernels_include_what_they_call_and_declare_what_they_use():
     source = _source(_copy_kernel(dma=False))
     assert "#define TL_HEXAGON_USES_VTCM 1" in source and "TL_HEXAGON_USES_HMX" not in source
     assert "hmx" not in "".join(line for line in source.splitlines() if line.startswith("#include"))
+
+
+def test_variables_do_not_shadow_the_type_names():
+    # Variables named after a type the kernel prints (`half`, `half64`) or a
+    # C++ keyword get a suffix: a variable `half` would shadow the type, and
+    # the next `half x = ...` in its scope would not parse.
+    @T.prim_func
+    def kernel(A: T.Tensor((4, 64), "float16"), B: T.Tensor((4, 64), "float16"), C: T.Tensor((4, 64), "float16")):
+        with T.Kernel(1):
+            for half in T.serial(2):
+                for half64 in T.serial(2):
+                    for new in T.serial(1):
+                        x = T.alloc_local((64,), "float16")
+                        for i in T.serial(64):
+                            x[i] = A[half * 2 + half64 + new, i] * T.float16(2)
+                        for i in T.serial(64):
+                            B[half * 2 + half64, 63 - i] = x[i]
+                        for i in T.Parallel(64):
+                            C[half * 2 + half64, i] = A[half * 2 + half64, i] * T.float16(3)
+
+    arch = "v79"
+    target = tvm.target.Target({"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    with target, tvm.transform.PassContext(opt_level=3):
+        source = str(tilelang.lower(kernel, target=target, enable_host_codegen=False, enable_device_compile=False).kernel_source)
+    for name in ("half", "half64", "new"):
+        assert not re.search(rf"\b{name}\s*(=|<|\+\+)", source), source
+    assert "half x[64]" in source and "(half64)" in source
+    if os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1":
+        return
+    from test_tilelang_hexagon_convert_sim import _tool
+
+    root = Path(__file__).resolve().parents[3]
+    sdk = Path(os.environ["HEXAGON_SDK_ROOT"])
+    includes = [root / "src", sdk / "incs", sdk / "incs/stddef", sdk / "rtos/qurt"]
+    includes.extend(sdk / f"rtos/qurt/compute{arch}/include" / subdir for subdir in ("", "qurt", "posix"))
+    compiled = subprocess.run(
+        [_tool("hexagon-clang++"), f"-m{arch}", "-mhvx", "-mhvx-length=128B", "-std=c++17", "-fsyntax-only", "-x", "c++", "-"]
+        + [argument for directory in includes for argument in ("-I", str(directory))],
+        input=source,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr

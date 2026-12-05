@@ -839,6 +839,96 @@ def test_context_manager_keeps_body_error_if_close_also_fails():
         raise ValueError("body failure")
 
 
+def test_the_skel_and_agent_report_the_dsp_worker_capacity():
+    assert "AEEResult worker_capacity(rout int32 workers);" in session.gen_idl("tl_session_x")
+    plans = fastrpc._plan([], [])
+    dsp = session.gen_dsp("tl_session_x", [("fill_kernel", "int32_t fill_kernel(float* a) { return 0; }", plans)])
+    # The dispatcher includes the capacity header itself, before any kernel.
+    assert dsp.index("#include <tl_templates/hexagon/worker_capacity.h>") < dsp.index("fill_kernel")
+    body = dsp[dsp.index("AEEResult tl_session_x_worker_capacity(") :]
+    assert "*workers = tl_num_workers();" in body[: body.index("}")]
+    agent = session.gen_agent("tl_session_x")
+    handler = agent[agent.index(f"if (op == {session._OP_WORKER_CAPACITY})") :]
+    assert "tl_session_x_worker_capacity(g_handles[0], &workers)" in handler[: handler.index("write_full")]
+    assert session._OP_WORKER_CAPACITY not in {session._OP_PIPELINE, session.sequence.OP_SEQUENCE}
+
+
+@pytest.mark.parametrize("reported", [6, 4, 0])
+def test_a_session_asks_its_worker_capacity_once(reported):
+    sent = []
+    instance = session.Session.__new__(session.Session)
+    instance._closed, instance._holds_device, instance._worker_capacity = False, False, None
+    instance._sock = SimpleNamespace(sendall=sent.append, recv=lambda n: struct.pack("<i", reported)[:n])
+    if reported < 1:
+        instance.close = lambda: None
+        with pytest.raises(RuntimeError, match="did not report its worker capacity"):
+            _ = instance.worker_capacity
+        return
+    assert instance.worker_capacity == reported
+    assert instance.worker_capacity == reported
+    assert sent == [bytes([session._OP_WORKER_CAPACITY])]
+    instance._closed = True  # No agent behind the fake socket to shut down.
+
+
+def test_device_worker_capacity_opens_one_empty_session_per_dsp(monkeypatch):
+    import tilelang.hexagon.runtime.config as config
+
+    opened = []
+
+    class Probe:
+        def __init__(self, kernels, *, target, serial, domain):
+            assert kernels == []
+            opened.append(domain)
+            self.worker_capacity = 4 if domain == 4 else 6
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            opened.append("closed")
+
+    monkeypatch.setattr(session, "Session", Probe)
+    monkeypatch.setattr(session, "_WORKER_CAPACITIES", {})
+    monkeypatch.setattr(config, "device_serial", lambda: "phone")
+    monkeypatch.setattr(config, "domain_id", lambda: 3)
+    assert session.device_worker_capacity("hexagon") == 6
+    assert session.device_worker_capacity("hexagon", domain=3) == 6
+    assert session.device_worker_capacity("hexagon", domain=4) == 4
+    assert opened == [None, "closed", 4, "closed"]
+
+
+@DEVICE
+def test_a_session_reports_its_dsp_worker_capacity(sess):
+    from tilelang.engine.param import KernelParam
+
+    from tilelang.hexagon.target import hexagon_arch
+    from tilelang.backend.target import determine_target
+
+    # The limit worker.h computes, asked independently of it.
+    source = """#include <stdint.h>
+#include <qurt.h>
+int32_t worker_limits(int32_t* out) {
+  qurt_sysenv_max_hthreads_t h = {};
+  out[0] = qurt_sysenv_get_max_hw_threads(&h);
+  out[1] = h.max_hthreads;
+  out[2] = qurt_hvx_get_units();
+  out[3] = QURT_MAX_HTHREAD_LIMIT;
+  return 0;
+}
+"""
+    with session.Session.of_lowered([("worker_limits", source, [KernelParam("int32", [4])], [0])]) as probe:
+        status, hardware, units, limit = probe.kernels[0]().tolist()
+        assert probe.worker_capacity == sess.worker_capacity
+    contexts = (units >> 8) & 255 if units > 0 else 0
+    expected = min(limit, hardware, contexts) if status == 0 and hardware > 0 and contexts > 0 else 1
+    assert sess.worker_capacity == expected
+    assert session.device_worker_capacity() == expected
+    # Measured: the v79 phone's cDSP runs 6 workers, the v73 board's 4.
+    known = {"v79": 6, "v73": 4}.get(hexagon_arch(determine_target("hexagon", return_object=True)))
+    if known is not None:
+        assert expected == known
+
+
 def test_a_pipeline_stage_runs_its_steps_in_turns():
     plans = fastrpc._plan([], [])
     source = session.gen_dsp("tl_session_x", [("fill_kernel", "int32_t fill_kernel(float* a) { return 0; }", plans)])

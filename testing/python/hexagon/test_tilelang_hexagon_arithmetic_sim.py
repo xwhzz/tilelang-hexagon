@@ -856,6 +856,105 @@ def test_half_to_integer_truncates_across_vector_widths(arch, tmp_path):
     assert offset == len(raw)
 
 
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_native_signed_vector_truncation(arch, tmp_path):
+    @T.prim_func
+    def casts(
+        X: T.Tensor((128,), "float32"),
+        H: T.Tensor((128,), "float16"),
+        Y: T.Tensor((128,), "float32"),
+        W: T.Tensor((128,), "int32"),
+        S: T.Tensor((128,), "int16"),
+        D: T.Tensor((128,), "int16"),
+    ):
+        with T.Kernel(1):
+            for j in T.Parallel(128):
+                W[j] = T.cast(X[j], "int32")
+                S[j] = T.cast(H[j], "int16")
+                # fp32 to int16 through the word conversion and its low halves.
+                D[j] = T.cast(Y[j], "int16")
+
+    driver = tmp_path / "casts.cc"
+    driver.write_text(
+        _source(casts, arch)
+        + """
+#include <cstdio>
+alignas(128) static float x[128], y[128];
+alignas(128) static half h[128];
+alignas(128) static int32_t w[128];
+alignas(128) static int16_t s[128], d[128];
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out) return 1;
+  while (fread(x, sizeof x, 1, in) == 1) {
+    if (fread(h, sizeof h, 1, in) != 1 || fread(y, sizeof y, 1, in) != 1 || casts_kernel(x, h, y, w, s, d) ||
+        fwrite(w, sizeof w, 1, out) != 1 || fwrite(s, sizeof s, 1, out) != 1 || fwrite(d, sizeof d, 1, out) != 1) return 2;
+  }
+  return fclose(out);
+}
+"""
+    )
+    exe = tmp_path / "casts"
+    flags = [f"-m{arch}", "-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", "-I", str(Path(__file__).resolve().parents[3] / "src")]
+    subprocess.run([_tool("hexagon-clang++"), *flags, driver, "-o", exe], check=True, timeout=180)
+    disassembly = subprocess.check_output([_tool("hexagon-llvm-objdump"), "-d", exe], text=True)
+    for conversion in (r"v\d+\.w\s*=\s*v\d+\.sf", r"v\d+\.h\s*=\s*v\d+\.hf"):
+        assert re.search(conversion, disassembly)
+    h = _integer_inputs("int16", None).reshape(-1, 128)
+    rng = np.random.default_rng(73)
+    x = (rng.standard_normal(h.shape) * rng.choice([0.5, 127, 1e5], size=h.shape)).astype("float32")
+    x[:, :7] = [-2147483648, 2147483520, -1.5, -0.5, -0.0, 0.5, 1.5]
+    # Values whose truncation fits int16, with the ends of the range.
+    y = rng.uniform(-32768.99, 32767.99, h.shape).astype("float32")
+    y[:, :8] = [-32768.5, 32767.75, -2.5, -0.75, -0.0, 0.75, 2.5, 4064.5]
+    data = tmp_path / "inputs"
+    data.write_bytes(b"".join(a.tobytes() + b.tobytes() + c.tobytes() for a, b, c in zip(x, h, y)))
+    out = tmp_path / "outputs"
+    subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", data, out], cwd=tmp_path, check=True, timeout=180
+    )
+    assert out.read_bytes() == b"".join(
+        a.astype("int32").tobytes() + b.astype("int16").tobytes() + c.astype("int16").tobytes() for a, b, c in zip(x, h, y)
+    )
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
+def test_int16_to_half_rounds_to_nearest_even(arch, tmp_path):
+    @T.prim_func
+    def convert(X: T.Tensor((128,), "int16"), Y: T.Tensor((128,), "float16")):
+        with T.Kernel(1):
+            for i in T.Parallel(128):
+                Y[i] = T.Cast("float16", X[i])
+
+    driver = tmp_path / "convert.cc"
+    driver.write_text(
+        _source(convert, arch)
+        + """
+#include <cstdio>
+int main(int argc, char **argv) {
+  alignas(128) int16_t x[128];
+  alignas(128) half y[128];
+  FILE *out = fopen(argv[1], "wb");
+  if (!out) return 1;
+  for (int start = -32768; start < 32768; start += 128) {
+    for (int i = 0; i < 128; ++i) x[i] = start + i;
+    if (convert_kernel(x, y) || fwrite(y, sizeof y, 1, out) != 1) return 2;
+  }
+  return fclose(out);
+}
+"""
+    )
+    exe, out = tmp_path / "convert", tmp_path / "out"
+    flags = [f"-m{arch}", "-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", "-I", str(Path(__file__).resolve().parents[3] / "src")]
+    subprocess.run([_tool("hexagon-clang++"), *flags, driver, "-o", exe], check=True, timeout=180)
+    asm = subprocess.check_output([_tool("hexagon-llvm-objdump"), "-d", exe], text=True)
+    assert re.search(r"v\d+\.hf\s*=\s*v\d+\.h\b", asm)
+    subprocess.run([_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", out], cwd=tmp_path, check=True, timeout=180)
+    assert out.read_bytes() == np.arange(-32768, 32768, dtype=np.int16).astype(np.float16).tobytes()
+
+
 def test_generated_arithmetic_on_device(tmp_path):
     target = _device_target()
     from tilelang.hexagon.runtime.session import Session

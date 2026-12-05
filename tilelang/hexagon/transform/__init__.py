@@ -2,6 +2,11 @@
 
 from .. import _ffi_api
 from .late_lane_permutation import LateLanePermutation as LateLanePermutation
+from .hoist_broadcast_scalars import HoistBroadcastScalars as HoistBroadcastScalars
+from .batch_map_loads import BatchMapLoads as BatchMapLoads
+from .narrow_lane_compares import NarrowLaneCompares as NarrowLaneCompares
+from .merge_broadcast_strips import MergeBroadcastStrips as MergeBroadcastStrips
+from .stack_scalar_buffers import KeepScalarBuffersOnStack as KeepScalarBuffersOnStack
 
 
 def LowerKernelLaunch():
@@ -171,6 +176,19 @@ def SelectGuardedLoads():
     ``UnrollLoop``.
     """
     return _ffi_api.SelectGuardedLoads()  # type: ignore
+
+
+def UnswitchInvariantSelects():
+    """Unswitch an innermost loop on the scalar condition of a vector select.
+
+    ``for i: S(select(c, a, b))`` becomes ``if c: for i: S(a) else: for i:
+    S(b)`` when ``c`` does not change in the loop. The C codegen prints a
+    select as ``c ? a : b``, which LLVM turns into a branch in the loop when an
+    arm loads, and it does not software-pipeline such a loop. Runs after
+    ``HoistIfThenElse``, which would lift the new conditions out of the grid
+    loop, and before ``MaterializeGrid``.
+    """
+    return _ffi_api.UnswitchInvariantSelects()  # type: ignore
 
 
 def MarkExclusiveBuffers():

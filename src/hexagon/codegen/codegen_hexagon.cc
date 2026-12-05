@@ -20,7 +20,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +34,8 @@ namespace codegen {
 using namespace ffi;
 
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.hexagon_disable_dma_load_only", Bool);
+// Print loops marked hexagon.outline in place, as if unmarked.
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.hexagon_disable_outline", Bool);
 
 namespace {
 
@@ -55,7 +60,7 @@ struct HexagonBuiltin {
   int template_args = 0;
 };
 
-const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
+const std::vector<HexagonBuiltin> &HexagonBuiltins() {
   // Built on first use: the Ops are registered by static initializers in
   // other translation units.
   static const std::vector<HexagonBuiltin> builtins = {
@@ -76,6 +81,18 @@ const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
       {tl::hexagon_tanh(), "tl_hvx_tanh", "hvx_math.h", false},
       {tl::hexagon_sigmoid(), "tl_hvx_sigmoid", "hvx_math.h", false},
       {tl::hexagon_erf(), "tl_hvx_erf", "hvx_math.h", false},
+      {tl::hexagon_load_groups(), "tl_hvx_load_groups", "hvx_lanes.h", false,
+       false, false, -1, 2},
+      {tl::hexagon_load_widened_nibbles(), "tl_hvx_load_widened_nibbles",
+       "hvx_lanes.h", false},
+      {tl::hexagon_high_bytes(), "tl_hvx_high_bytes", "hvx_lanes.h", false,
+       false, false, -1, 1},
+      {tl::hexagon_mul_round_high_bytes(), "tl_hvx_mul_round_high_bytes",
+       "hvx_lanes.h", false, false, false, -1, 1},
+      {tl::hexagon_panel_sum(), "tl_panel_sum", "hvx_reduce.h", false, false,
+       false, -1, 1},
+      {tl::hexagon_panel_sum_accumulate(), "tl_panel_sum_accumulate",
+       "hvx_reduce.h", false},
       {tl::hexagon_fabs(), "tl_hvx_fabs", "hvx_math.h", false},
       {tl::hexagon_exp_fast(), "tl_hvx_exp_fast", "hvx_math.h", false},
       {tl::hexagon_exp2_fast(), "tl_hvx_exp2_fast", "hvx_math.h", false},
@@ -114,6 +131,10 @@ const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
        false, false, false, -1, 4},
       {tl::hexagon_hmx_gemm(), "tl_hexagon_hmx_gemm", "hmx_gemm.h", true, false,
        false, -1, 4},
+      {tl::hexagon_hmx_gemm_int(), "tl_hexagon_hmx_gemm_int", "hmx_gemm_int.h",
+       true, false, false, -1, 2},
+      {tl::hexagon_hmx_gemm_int_requant(), "tl_hexagon_hmx_gemm_int_requant",
+       "hmx_gemm_int.h", true, false, false, -1, 2},
       {tl::hexagon_hmx_gemm_blockscaled(), "tl_hexagon_hmx_gemm_blockscaled",
        "hmx_gemm.h", true, false, false, -1, 6},
       {tl::hexagon_hvx_gemm(), "tl_hvx_gemm", "hvx_gemm.h", false, false, false,
@@ -128,7 +149,11 @@ const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
        "hvx_gemm.h", false, false, false, -1, 10},
       {tl::hexagon_exclusive_pointer(), "tl_exclusive", "common.h", false},
   };
-  for (const auto &builtin : builtins) {
+  return builtins;
+}
+
+const HexagonBuiltin *FindHexagonBuiltin(const CallNode *call) {
+  for (const auto &builtin : HexagonBuiltins()) {
     if (call->op.same_as(builtin.op))
       return &builtin;
   }
@@ -239,6 +264,8 @@ private:
         tl::hexagon_crouton_move_tiles(),
         tl::hexagon_crouton_tile_store(),
         tl::hexagon_hmx_gemm(),
+        tl::hexagon_hmx_gemm_int(),
+        tl::hexagon_hmx_gemm_int_requant(),
         tl::hexagon_hmx_gemm_blockscaled(),
         tl::sync_grid()};
     for (const auto &safe : without_arithmetic) {
@@ -293,11 +320,19 @@ int64_t VtcmArenaBytes(const Stmt &body) {
   return bytes;
 }
 
-bool UsesHMX(const Stmt &body) {
+bool UsesHMX(const Stmt &body, bool *other_bias) {
   bool found = false;
-  tirx::PostOrderVisit(body, [&found](const ffi::ObjectRef &node) {
-    if (const auto *call = node.as<CallNode>())
-      found |= IsHexagonHMXIntrinsic(call);
+  tirx::PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
+    if (const auto *attr = node.as<AttrStmtNode>())
+      *other_bias |= attr->attr_key == tirx::attr::pragma_import_c;
+    if (const auto *call = node.as<CallNode>()) {
+      bool hmx = IsHexagonHMXIntrinsic(call);
+      found |= hmx;
+      *other_bias |= (hmx && !call->op.same_as(tl::hexagon_hmx_gemm_int())) ||
+                     call->op.same_as(builtin::call_extern()) ||
+                     call->op.same_as(builtin::call_pure_extern()) ||
+                     !call->op.as<OpNode>();
+    }
   });
   return found;
 }
@@ -370,8 +405,17 @@ bool IsKnownNonDMAOperation(const CallNode *call) {
     return a.size() == 2 && call->dtype.is_handle() &&
            a[0].dtype().is_handle() && !a[0].as<StringImmNode>() &&
            IsIntegerScalar(a[1]);
-  if (call->op.same_as(builtin::shift_right()))
+  // Integer bit operators print as plain C operators on their operands, like
+  // the arithmetic around them (a parity `tile & 1`, a lane `i & 3`).
+  if (call->op.same_as(builtin::shift_right()) ||
+      call->op.same_as(builtin::shift_left()) ||
+      call->op.same_as(builtin::bitwise_and()) ||
+      call->op.same_as(builtin::bitwise_or()) ||
+      call->op.same_as(builtin::bitwise_xor()))
     return a.size() == 2 && IsIntegerScalar(a[0]) && IsIntegerScalar(a[1]) &&
+           call->dtype == a[0].dtype();
+  if (call->op.same_as(builtin::bitwise_not()))
+    return a.size() == 1 && IsIntegerScalar(a[0]) &&
            call->dtype == a[0].dtype();
   if (call->op.same_as(tl::hexagon_exclusive_pointer()))
     return a.size() == 1 && call->dtype.is_handle() &&
@@ -388,6 +432,12 @@ bool IsKnownNonDMAOperation(const CallNode *call) {
   if (call->op.same_as(tl::hexagon_hmx_gemm())) {
     booleans = 4;
     arity = 16;
+  } else if (call->op.same_as(tl::hexagon_hmx_gemm_int())) {
+    booleans = 2;
+    arity = 14;
+  } else if (call->op.same_as(tl::hexagon_hmx_gemm_int_requant())) {
+    booleans = 2;
+    arity = 15;
   } else if (call->op.same_as(tl::hexagon_crouton_copy())) {
     booleans = 2;
     arity = 12;
@@ -401,8 +451,9 @@ bool IsKnownNonDMAOperation(const CallNode *call) {
     // The remaining arguments are typed runtime operands; a string here
     // would be emitted as raw expression text by the common C emitter.
     for (int i = booleans; i < arity; ++i) {
-      const bool predicate = arity == 16 && i == 13 && a[i].dtype().is_bool() &&
-                             a[i].dtype().is_scalar();
+      const bool predicate =
+          ((arity == 16 && i == 13) || (arity == 14 && i == 11)) &&
+          a[i].dtype().is_bool() && a[i].dtype().is_scalar();
       if (a[i].as<StringImmNode>() ||
           (!a[i].dtype().is_handle() && !IsIntegerScalar(a[i]) && !predicate))
         return false;
@@ -575,6 +626,68 @@ private:
   }
 };
 
+// A loop nest that only computes on memory: no DMA, HMX, cache, sync or
+// external call, no VTCM arena or tile program of its own, nothing that
+// returns a status. Hexagon's vector helpers (hvx_math.h, hvx_lanes.h,
+// hvx_reduce.h, crouton.h, hvx_gemm.h) inline into it.
+bool IsComputeNest(const ForNode *loop) {
+  bool compute = true;
+  PostOrderVisit(GetRef<Stmt>(loop), [&](const ObjectRef &node) {
+    if (const auto *inner = node.as<ForNode>()) {
+      compute &= !IsWorkerLoop(inner);
+    } else if (const auto *attr = node.as<AttrStmtNode>()) {
+      compute &= attr->attr_key != tl::attr::kTileProgramScope &&
+                 attr->attr_key != tirx::attr::pragma_import_c;
+    } else if (const auto *alloc = node.as<AllocBufferNode>()) {
+      std::string scope = GetPtrStorageScope(alloc->buffer->data);
+      compute &= !IsSharedScope(scope) && scope != tl::hexagon::kGridVTCMScope;
+    } else if (node.as<AssertStmtNode>()) {
+      compute = false;
+    } else if (const auto *call = node.as<CallNode>()) {
+      if (const HexagonBuiltin *builtin = FindHexagonBuiltin(call)) {
+        compute &= !builtin->uses_hmx && !builtin->on_dma_queue &&
+                   !builtin->returns_status &&
+                   !call->op.same_as(tl::hexagon_exclusive_pointer());
+      } else if (!call->op.as<OpNode>() || call->op.same_as(tl::sync_grid()) ||
+                 call->op.same_as(tl::hexagon_dma_queue()) ||
+                 SideEffect(GetRef<PrimExpr>(call)) >
+                     CallEffectKind::kReadState) {
+        compute = false;
+      }
+    }
+  });
+  return compute;
+}
+
+// A pointer computed from other pointers and integers alone, which a function
+// can form again from them: no memory read but the address of an element.
+class PointerArithmetic : public tirx::ExprVisitor {
+public:
+  bool Check(const PrimExpr &value) {
+    VisitExpr(value);
+    return pure_;
+  }
+
+private:
+  bool pure_ = true;
+  void VisitExpr_(const BufferLoadNode *op) final { pure_ = false; }
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::address_of())) {
+      const auto *load = op->args[0].as<BufferLoadNode>();
+      if (!load) {
+        pure_ = false;
+        return;
+      }
+      for (const PrimExpr &index : load->indices)
+        VisitExpr(index);
+      return;
+    }
+    pure_ &= op->op.same_as(builtin::handle_add_byte_offset()) ||
+             op->op.same_as(builtin::reinterpret());
+    ExprVisitor::VisitExpr_(op);
+  }
+};
+
 } // namespace
 
 CodeGenTileLangHexagon::CodeGenTileLangHexagon() {}
@@ -587,6 +700,9 @@ void CodeGenTileLangHexagon::CheckManagedCalls(const IRModule &module) {
       break;
     }
   }
+  outline_ = !tvm::transform::PassContext::Current()
+                  ->GetConfig<Bool>("tl.hexagon_disable_outline", Bool(false))
+                  .value();
   dma_load_only_module_ =
       has_only_managed_calls_ &&
       !tvm::transform::PassContext::Current()
@@ -713,11 +829,72 @@ void CodeGenTileLangHexagon::PrintType(DataType t,
   LOG(FATAL) << "Cannot convert type " << t << " to Hexagon C type";
 }
 
+void CodeGenTileLangHexagon::ReserveHexagonNames(const PrimFunc &f) {
+  ReserveKeywordsAsUnique();
+  auto reserve = [this](const char *names) {
+    std::istringstream words(names);
+    for (std::string name; words >> name;)
+      name_supply_->ReserveName(name);
+  };
+  // The kernel is C++: a variable named `new` or `this` does not compile.
+  reserve("alignas alignof and and_eq asm auto bitand bitor bool catch char8_t "
+          "char16_t char32_t class compl concept const consteval constexpr "
+          "constinit const_cast co_await co_return co_yield decltype delete "
+          "dynamic_cast explicit export false friend inline mutable namespace "
+          "new noexcept not not_eq nullptr operator or or_eq private "
+          "protected public reinterpret_cast requires signed sizeof static "
+          "static_assert static_cast template this thread_local throw true "
+          "try typeid typename using virtual volatile wchar_t xor xor_eq");
+  // The types the codegen prints (PrintType) and the templates use: a
+  // variable named `half` shadows the type, and the next `half x = ...` in its
+  // scope does not parse. tl_templates/hexagon/common.h defines `half`, and
+  // `<T>N` for each of these scalar types and lane counts (TL_DEFINE_VEC).
+  static const char *const kVectorScalars[] = {
+      "float",   "half",    "double",   "int8_t",   "int16_t", "int32_t",
+      "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t"};
+  for (const char *scalar : kVectorScalars) {
+    name_supply_->ReserveName(scalar);
+    for (int lanes = 2; lanes <= 128; lanes *= 2)
+      name_supply_->ReserveName(std::string(scalar) + std::to_string(lanes));
+  }
+  reserve("size_t ptrdiff_t intptr_t uintptr_t std vec_type tl_mask_lane "
+          "HVX_Vector HVX_VectorPair HVX_VectorPred HVX_UVector "
+          "HVX_UVectorPair tl_hvx_u32 tl_hvx_uvector tl_hvx_vec tl_hvx_reg "
+          "tl_hvx_lanes tl_hvx_lanes_of tl_if_h128 tl_worker_fn");
+  // The template functions and macros the codegen prints: the builtins', and
+  // those it prints itself.
+  for (const HexagonBuiltin &builtin : HexagonBuiltins())
+    name_supply_->ReserveName(builtin.function);
+  reserve("tl_cooperative_checkpoint tl_cooperative_dma_scope "
+          "tl_cooperative_parallel_for tl_escape tl_exclusive tl_grid_sync "
+          "tl_hexagon_dma_async_context tl_hexagon_dma_compact_commit "
+          "tl_hexagon_dma_compact_load_context tl_hexagon_dma_compact_submit "
+          "tl_hexagon_dma_compact_wait tl_hmx_worker_scope tl_hvx_div "
+          "tl_hvx_round_half "
+          "tl_hvx_vec_loadu tl_hvx_vec_storeu tl_load_nibble tl_parallel_for "
+          "tl_vec_max tl_vec_min tl_vec_opaque tl_vec_ramp tl_vec_select "
+          "tl_vtcm_arena tl_vtcm_shared_high_water tl_vtcm_worker_arenas "
+          "tl_worker_scope TL_OK TL_ERR_VTCM TL_ERR_HMX TL_ERR_DMA "
+          "TL_ERR_GRID TL_ERR_RESOURCE TL_REDUCE_SUM TL_REDUCE_MAX "
+          "TL_REDUCE_MIN");
+  // And the external functions the kernel calls by name.
+  tirx::PostOrderVisit(f->body, [this](const ffi::ObjectRef &node) {
+    const auto *call = node.as<CallNode>();
+    if (call && !call->args.empty() &&
+        (call->op.same_as(builtin::call_extern()) ||
+         call->op.same_as(builtin::call_pure_extern()))) {
+      if (const auto *name = call->args[0].as<StringImmNode>())
+        name_supply_->ReserveName(name->value);
+    }
+  });
+}
+
 void CodeGenTileLangHexagon::AddFunction(const PrimFunc &f) {
-  // Clear previous generated state and reserve keywords.
+  // Clear previous generated state and reserve the names the generated code
+  // relies on.
   this->InitFuncState(f);
   vector_row_exclusions_.clear();
-  ReserveKeywordsAsUnique();
+  ReserveHexagonNames(f);
   arena_bound_ = false;
   // Lay out the global.vtcm buffers from the VTCM base, in order.
   grid_offsets_.clear();
@@ -738,6 +915,10 @@ void CodeGenTileLangHexagon::AddFunction(const PrimFunc &f) {
       << "CodeGenTileLangHexagon: Expect PrimFunc to have the global_symbol "
          "attribute";
   function_names_.push_back(global_symbol.value());
+  function_symbol_ = global_symbol.value();
+  exclusive_vars_.clear();
+  pointer_values_.clear();
+  in_outlined_ = false;
 
   bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias);
   // A worker's lambda takes the arguments' pointers as objects of their own
@@ -833,7 +1014,8 @@ void CodeGenTileLangHexagon::PrintWorkerLoop(const ForNode *op) {
   // DMA queue. Programs that meet at T.sync_grid run coresident, one per
   // worker.
   std::string extent = PrintExpr(op->extent);
-  bool hmx = UsesHMX(op->body);
+  worker_changes_int_bias_ = false;
+  bool hmx = UsesHMX(op->body, &worker_changes_int_bias_);
   bool grid_sync = UsesGridSync(op->body);
   bool cooperative = false;
   if (auto value = op->annotations.Get(tl::attr::kHexagonCooperative))
@@ -886,9 +1068,12 @@ void CodeGenTileLangHexagon::PrintWorkerLoop(const ForNode *op) {
   PrintStmt(op->body);
   PrintIndent();
   stream << "return TL_OK;\n";
-  for (const auto &[var, id] : outer)
+  for (const auto &[var, id] : outer) {
     var_idmap_[var] = id;
+    exclusive_vars_.erase(var);
+  }
   in_worker_ = false;
+  worker_changes_int_bias_ = false;
   in_cooperative_ = false;
   worker_program_ = std::nullopt;
   EndScope(scope);
@@ -919,6 +1104,7 @@ CodeGenTileLangHexagon::BindOuterVars(const ForNode *op) {
       stream << ")tl_exclusive(" << it->second << ");\n";
       PrintIndent();
       stream << "tl_escape(" << id << ");\n";
+      exclusive_vars_.insert(var.get());
     } else {
       stream << " const " << id << " = " << it->second << ";\n";
     }
@@ -980,6 +1166,8 @@ void CodeGenTileLangHexagon::VisitStmt_(const AllocBufferNode *op) {
     PrintType(op->buffer->dtype, stream);
     stream << ' ' << vid << '[' << constant_size
            << "] __attribute__((aligned(128)));\n";
+    if (!op->annotations.count(tirx::attr::kVolatile))
+      exclusive_vars_.insert(op->buffer->data.get());
   }
   RegisterHandleType(op->buffer->data.get(), op->buffer->dtype);
   if (op->annotations.count(tirx::attr::kVolatile))
@@ -989,6 +1177,12 @@ void CodeGenTileLangHexagon::VisitStmt_(const AllocBufferNode *op) {
 void CodeGenTileLangHexagon::VisitStmt_(const BindNode *op) {
   CodeGenC::VisitStmt_(op);
   const auto *call = op->value.as<CallNode>();
+  if (op->var.dtype().is_handle()) {
+    if (call && call->op.same_as(tl::hexagon_exclusive_pointer()))
+      exclusive_vars_.insert(op->var.get());
+    else
+      pointer_values_[op->var.get()] = op->value;
+  }
   if (in_cooperative_ && call &&
       call->op.same_as(tl::hexagon_exclusive_pointer())) {
     // A checkpoint accesses the whole arena through its base. Publish each
@@ -1067,6 +1261,15 @@ void CodeGenTileLangHexagon::VisitExpr_(const CastNode *op,
   if (dtype == DataType::Float(32) &&
       PrintScalarHalfExp(op->value.as<CallNode>(), true, os))
     return;
+  DataType from = op->value.dtype();
+  if (from.bits() == 4 && from.lanes() > 1 && dtype.bits() >= 8) {
+    headers_.insert("hvx_lanes.h");
+    os << "((";
+    PrintType(dtype, os);
+    os << ")tl_hvx_unpack4<" << from.lanes() << ">(" << PrintExpr(op->value)
+       << "))";
+    return;
+  }
   // Comparisons have boolean dtype in TIR. Packed 4-bit vectors use byte
   // storage lanes and are handled by the existing packed data paths.
   if (dtype.is_scalar() || !op->value.dtype().is_bool() ||
@@ -1149,6 +1352,8 @@ void CodeGenTileLangHexagon::VisitExpr_(const CallNode *op,
       os << separator << PrintExpr(op->args[i]);
       separator = ", ";
     }
+    if (worker_changes_int_bias_ && op->op.same_as(tl::hexagon_hmx_gemm_int()))
+      os << ", true";
     os << ")";
     return;
   }
@@ -1296,10 +1501,15 @@ std::string CodeGenTileLangHexagon::SubByteAddress(const BufferNode *buffer,
 
 void CodeGenTileLangHexagon::VisitExpr_(const BufferLoadNode *op,
                                         std::ostream &os) { // NOLINT(*)
-  ICHECK(op->buffer->dtype.bits() != 4 || op->dtype.lanes() > 1)
-      << "Hexagon reads 4-bit buffer `" << op->buffer->name
-      << "` by whole registers: copy it with T.copy and multiply it with "
-         "T.gemm, element by element it is not addressable";
+  if (op->buffer->dtype.bits() == 4 && op->dtype.is_scalar()) {
+    ICHECK_EQ(op->indices.size(), 1U);
+    os << "tl_load_nibble((const ";
+    PrintType(op->buffer->dtype, os);
+    os << "*)" << GetVarID(op->buffer->data.get()) << ", "
+       << PrintExpr(op->indices[0]) << ")";
+    headers_.insert("hvx_lanes.h");
+    return;
+  }
   arith::PVar<PrimExpr> base;
   if (op->dtype.lanes() != op->buffer->dtype.lanes() &&
       !op->predicate.defined() && op->indices.size() == 1 &&
@@ -1315,11 +1525,9 @@ std::string CodeGenTileLangHexagon::GetVecLoad(DataType t,
                                                const BufferNode *buffer,
                                                PrimExpr base) {
   if (VectorAligned(t, base)) {
-    auto row = vector_rows_.find(GetRef<tirx::Buffer>(buffer));
-    if (row != vector_rows_.end())
+    if (const VectorRow *row = FindVectorRow(buffer))
       return CodeGenTileLangCBase::GetVecLoad(
-          t, row->second.buffer.get(),
-          analyzer_.Simplify(base - row->second.offset));
+          t, row->buffer.get(), analyzer_.Simplify(base - row->offset));
     return CodeGenTileLangCBase::GetVecLoad(t, buffer, base);
   }
   std::ostringstream os;
@@ -1339,11 +1547,9 @@ void CodeGenTileLangHexagon::PrintVecStore(const BufferNode *buffer, DataType t,
                                            PrimExpr base,
                                            const std::string &value) {
   if (VectorAligned(t, base)) {
-    auto row = vector_rows_.find(GetRef<tirx::Buffer>(buffer));
-    if (row != vector_rows_.end()) {
+    if (const VectorRow *row = FindVectorRow(buffer)) {
       CodeGenTileLangCBase::PrintVecStore(
-          row->second.buffer.get(), t,
-          analyzer_.Simplify(base - row->second.offset), value);
+          row->buffer.get(), t, analyzer_.Simplify(base - row->offset), value);
     } else {
       CodeGenTileLangCBase::PrintVecStore(buffer, t, base, value);
     }
@@ -1540,16 +1746,204 @@ void CodeGenTileLangHexagon::BindVectorRows(const tirx::For &loop) {
     Var data(candidate.buffer->data->name_hint + "_row", DataType::Handle());
     std::string name = AllocVarID(data.get());
     RegisterHandleType(data.get(), candidate.buffer->dtype);
-    std::string offset = PrintExpr(candidate.offset);
-    PrintIndent();
-    PrintType(candidate.buffer->dtype, stream);
-    stream << "* " << name << " = ((";
-    PrintType(candidate.buffer->dtype, stream);
-    stream << "*)" << GetVarID(candidate.buffer->data.get()) << ") + " << offset
-           << ";\n";
+    PrintRowPointer(candidate.buffer, name, candidate.offset);
     tirx::Buffer row = candidate.buffer;
     row.CopyOnWrite()->data = data;
     vector_rows_.emplace(candidate.buffer, VectorRow{row, candidate.offset});
+  }
+}
+
+const CodeGenTileLangHexagon::VectorRow *
+CodeGenTileLangHexagon::FindVectorRow(const BufferNode *buffer) const {
+  tirx::Buffer key = GetRef<tirx::Buffer>(buffer);
+  if (auto row = vector_rows_.find(key); row != vector_rows_.end())
+    return &row->second;
+  if (auto base = loop_bases_.find(key); base != loop_bases_.end())
+    return &base->second;
+  return nullptr;
+}
+
+// `T* name = ((T*)origin) + offset;`, where the origin is the base an
+// enclosing loop bound for the buffer, if any, else the buffer itself.
+void CodeGenTileLangHexagon::PrintRowPointer(const tirx::Buffer &buffer,
+                                             const std::string &name,
+                                             const PrimExpr &offset) {
+  const VarNode *origin = buffer->data.get();
+  PrimExpr relative = offset;
+  if (auto base = loop_bases_.find(buffer); base != loop_bases_.end()) {
+    origin = base->second.buffer->data.get();
+    relative = analyzer_.Simplify(offset - base->second.offset);
+  }
+  std::string printed = PrintExpr(relative);
+  PrintIndent();
+  PrintType(buffer->dtype, stream);
+  stream << "* " << name << " = ((";
+  PrintType(buffer->dtype, stream);
+  stream << "*)" << GetVarID(origin) << ") + " << printed << ";\n";
+}
+
+// A loop nest forms each address from the part that is invariant in the nest
+// and the row and column indices of its loops. LLVM rewrites these sums of
+// disjoint bits as ORs. For a window, a buffer that the nest reaches at
+// several rows (row, row + 1, ...), it then no longer sees that row r + 1 of
+// one unrolled iteration is row r of the next, so it neither shares those
+// loads nor strength-reduces their addresses: the LFM conv epilogue's 2-row
+// unrolled 3-tap map spent 36 packets per 2 rows on 15 loads and OR/addasl
+// chains, one packet over the software pipeliner's II limit (27).
+// BindVectorRows covers a straight-line loop; this binds, before a loop that
+// contains other loops, the invariant part of each window's aligned vector
+// accesses, once. The constant row offsets stay in the index. A buffer the
+// nest reaches at a single row is left alone: LLVM already strength-reduces
+// it, and a base there only perturbs scheduling.
+void CodeGenTileLangHexagon::BindLoopBases(const tirx::For &loop) {
+  const auto *extent = loop->extent.as<IntImmNode>();
+  if (loop->kind != ForKind::kSerial || !is_zero(loop->min) || !extent ||
+      extent->value <= 0 ||
+      (loop->step.defined() && !is_one(loop->step.value())))
+    return;
+
+  // Every access of the nest runs whenever the loop runs: the base is never
+  // formed for an address that the program would not form.
+  bool eligible = true, nested = false;
+  ffi::Array<Var> vars{loop->loop_var};
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> defined;
+  PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+    if (const auto *inner = node.as<ForNode>()) {
+      const auto *count = inner->extent.as<IntImmNode>();
+      if (!is_zero(inner->min) || !count || count->value <= 0 ||
+          (inner->step.defined() && !is_one(inner->step.value())))
+        eligible = false;
+      nested = true;
+      vars.push_back(inner->loop_var);
+      defined.insert(inner->loop_var);
+    } else if (const auto *attr = node.as<AttrStmtNode>()) {
+      // Only the scope of the nest's local (register) buffers.
+      if (attr->attr_key != tl::attr::kLexicalAllocScope)
+        eligible = false;
+    } else if (node.as<StmtNode>() && !node.as<SeqStmtNode>() &&
+               !node.as<BindNode>() && !node.as<BufferStoreNode>() &&
+               !node.as<AllocBufferNode>() && !node.as<DeclBufferNode>()) {
+      eligible = false;
+    }
+    if (const auto *bind = node.as<BindNode>()) {
+      vars.push_back(bind->var);
+      defined.insert(bind->var);
+    }
+    if (const auto *let = node.as<LetNode>()) {
+      vars.push_back(let->var);
+      defined.insert(let->var);
+    }
+    if (const auto *alloc = node.as<AllocBufferNode>())
+      defined.insert(alloc->buffer->data);
+    if (node.as<SelectNode>() || node.as<AndNode>() || node.as<OrNode>())
+      eligible = false;
+    if (const auto *call = node.as<CallNode>();
+        call &&
+        (call->op.same_as(builtin::if_then_else()) ||
+         SideEffect(GetRef<PrimExpr>(call)) > CallEffectKind::kReadState))
+      eligible = false;
+  });
+  if (!eligible || !nested)
+    return;
+
+  struct Candidate {
+    tirx::Buffer buffer;
+    PrimExpr offset;
+    std::optional<int64_t> first;
+    bool valid = true, several = false;
+  };
+  std::vector<Candidate> candidates;
+  auto access = [&](const tirx::Buffer &buffer, DataType type,
+                    const Array<PrimExpr> &indices, bool predicated) {
+    auto it = std::find_if(
+        candidates.begin(), candidates.end(),
+        [&](const Candidate &c) { return c.buffer.same_as(buffer); });
+    if (it == candidates.end()) {
+      candidates.push_back({buffer, PrimExpr(), std::nullopt, true, false});
+      it = candidates.end() - 1;
+    }
+    if (!it->valid)
+      return;
+    arith::PVar<PrimExpr> base;
+    if (predicated || buffer->shape.size() != 1 || !buffer->strides.empty() ||
+        !is_zero(buffer->elem_offset) || buffer->dtype.lanes() != 1 ||
+        buffer->dtype.bits() < 8 || type.lanes() <= 1 ||
+        type.element_of() != buffer->dtype || IsVolatile(buffer->data.get()) ||
+        vector_row_exclusions_.count(buffer->data) ||
+        defined.count(buffer->data) || vector_rows_.count(buffer) ||
+        indices.size() != 1 ||
+        !arith::ramp(base, 1, type.lanes()).Match(indices[0]) ||
+        !base.Eval().dtype().is_int() || !VectorAligned(type, base.Eval())) {
+      it->valid = false;
+      return;
+    }
+    Array<PrimExpr> linear = arith::DetectLinearEquation(base.Eval(), vars);
+    if (linear.size() != vars.size() + 1) {
+      it->valid = false;
+      return;
+    }
+    // The invariant part without its constant term.
+    PrimExpr offset = analyzer_.Simplify(linear.back());
+    int64_t constant = 0;
+    if (const auto *add = offset.as<AddNode>();
+        add && add->b.as<IntImmNode>()) {
+      constant = add->b.as<IntImmNode>()->value;
+      offset = add->a;
+    } else if (const auto *imm = offset.as<IntImmNode>()) {
+      constant = imm->value;
+      offset = make_zero(offset.dtype());
+    }
+    bool invariant = SideEffect(offset) <= CallEffectKind::kPure &&
+                     !UsesVar(offset, [&](const VarNode *var) {
+                       return defined.count(GetRef<Var>(var)) ||
+                              GetRef<Var>(var).same_as(loop->loop_var);
+                     });
+    PostOrderVisit(offset, [&](const ObjectRef &node) {
+      if (node.as<BufferLoadNode>())
+        invariant = false;
+    });
+    const IntImmNode *delta =
+        it->offset.defined()
+            ? analyzer_.Simplify(offset - it->offset).as<IntImmNode>()
+            : nullptr;
+    if (!invariant || (it->offset.defined() && !delta)) {
+      it->valid = false;
+      return;
+    }
+    if (!it->offset.defined()) {
+      it->offset = offset;
+      it->first = constant;
+    } else if (delta->value + constant != *it->first) {
+      it->several = true;
+    }
+  };
+  PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+    if (const auto *load = node.as<BufferLoadNode>())
+      access(load->buffer, load->dtype, load->indices,
+             load->predicate.defined());
+    if (const auto *store = node.as<BufferStoreNode>())
+      access(store->buffer, store->value.dtype(), store->indices,
+             store->predicate.defined());
+  });
+
+  for (const Candidate &candidate : candidates) {
+    // Only rows of a window: a single row LLVM already strength-reduces.
+    if (!candidate.valid || !candidate.several || is_zero(candidate.offset))
+      continue;
+    // Nothing new when an enclosing loop's base differs only by a constant.
+    if (auto outer = loop_bases_.find(candidate.buffer);
+        outer != loop_bases_.end() &&
+        analyzer_.Simplify(candidate.offset - outer->second.offset)
+            .as<IntImmNode>())
+      continue;
+    Var data(candidate.buffer->data->name_hint + "_base", DataType::Handle());
+    std::string name = AllocVarID(data.get());
+    RegisterHandleType(data.get(), candidate.buffer->dtype);
+    PrintRowPointer(candidate.buffer, name, candidate.offset);
+    tirx::Buffer row = candidate.buffer;
+    row.CopyOnWrite()->data = data;
+    loop_bases_[candidate.buffer] = VectorRow{row, candidate.offset};
+    loop_base_handles_.push_back(data);
   }
 }
 
@@ -1558,10 +1952,15 @@ void CodeGenTileLangHexagon::VisitStmt_(const ForNode *op) {
     PrintWorkerLoop(op);
     return;
   }
+  if (OutlineLoop(op))
+    return;
   auto outer_rows = std::move(vector_rows_);
   vector_rows_.clear();
+  auto outer_bases = loop_bases_;
+  size_t outer_handles = loop_base_handles_.size();
   // Declarations must precede the pragmas, which still apply to this loop.
   BindVectorRows(GetRef<tirx::For>(op));
+  BindLoopBases(GetRef<tirx::For>(op));
   if (auto count = op->annotations.Get(tl::attr::kHexagonUnrollCount)) {
     PrintIndent();
     stream << "#pragma clang loop unroll_count("
@@ -1579,6 +1978,171 @@ void CodeGenTileLangHexagon::VisitStmt_(const ForNode *op) {
     handle_data_type_.erase(row.buffer->data.get());
   }
   vector_rows_ = std::move(outer_rows);
+  for (size_t i = outer_handles; i < loop_base_handles_.size(); ++i) {
+    var_idmap_.erase(loop_base_handles_[i].get());
+    handle_data_type_.erase(loop_base_handles_[i].get());
+  }
+  loop_base_handles_.resize(outer_handles);
+  loop_bases_ = std::move(outer_bases);
+}
+
+// A worker is one lambda: LLVM allocates registers and schedules over all of
+// its phases at once. Loop-invariant splats and tables of one phase, hoisted
+// to the lambda's entry, stay live through the others and are spilled and
+// reloaded inside the hot loops. A compute nest printed as a noinline function
+// of its own gets its own allocation and frame.
+//
+// The function takes what the nest uses from outside as parameters, by value,
+// never through a closure (a uint8 store may alias a closure's fields). A
+// pointer that is an object of its own in the worker (tl_exclusive, a stack
+// array) is a __restrict__ parameter, which states the same. A pointer the
+// worker forms by arithmetic from others is formed again in the function from
+// them, so that it keeps their identity.
+bool CodeGenTileLangHexagon::IsExclusive(const VarNode *var) const {
+  return exclusive_vars_.count(var) ||
+         exclusive_params_.count(GetRef<tirx::Var>(var));
+}
+
+bool CodeGenTileLangHexagon::OutlineLoop(const ForNode *op) {
+  if (!outline_ || in_outlined_ ||
+      !op->annotations.count(tl::attr::kHexagonOutline))
+    return false;
+  ICHECK(IsComputeNest(op))
+      << "Loop `" << op->loop_var << "` is marked " << tl::attr::kHexagonOutline
+      << " but is not a compute nest: it must not issue DMA, HMX, cache, "
+         "synchronization or external calls, nor allocate VTCM";
+  std::vector<const VarNode *> params, formed;
+  std::unordered_set<const VarNode *> seen;
+  bool ok = true;
+  std::function<void(const Var &)> use = [&](const Var &var) {
+    if (!seen.insert(var.get()).second)
+      return;
+    if (!var_idmap_.count(var.get()))
+      return;
+    if (var.dtype().is_handle() && !IsExclusive(var.get())) {
+      auto def = pointer_values_.find(var.get());
+      if (def != pointer_values_.end()) {
+        if (!PointerArithmetic().Check(def->second)) {
+          ok = false;
+          return;
+        }
+        for (const Var &dep : tirx::UndefinedVars(def->second))
+          use(dep);
+        formed.push_back(var.get());
+        return;
+      }
+    }
+    params.push_back(var.get());
+  };
+  for (const Var &var : tirx::UndefinedVars(GetRef<Stmt>(op), {}))
+    use(var);
+  if (!ok) {
+    // A pointer the function could not form again would lose its identity
+    // as a parameter. Print the nest in place.
+    LOG(WARNING) << "Loop `" << op->loop_var << "` is marked "
+                 << tl::attr::kHexagonOutline
+                 << " but uses a pointer loaded from memory; printed in place";
+    return false;
+  }
+
+  std::string name =
+      name_supply_->FreshName(function_symbol_ + "_" + op->loop_var->name_hint);
+  auto print_type = [&](const VarNode *var, std::ostream &os) {
+    auto it = handle_data_type_.find(var);
+    if (var->dtype.is_handle() && it != handle_data_type_.end()) {
+      PrintType(it->second, os);
+      os << '*';
+    } else {
+      PrintType(GetType(GetRef<Var>(var)), os);
+    }
+  };
+  // The call's arguments, printed in the worker. In the function, everything
+  // it takes or forms gets a name of its own: the C printer caches operand
+  // temporaries (SSAGetID) by their text, which must not match the worker's.
+  std::vector<std::string> args;
+  for (const VarNode *var : params) {
+    std::string arg = GetVarID(var);
+    if (var->dtype.is_handle()) {
+      std::ostringstream cast;
+      cast << "(";
+      print_type(var, cast);
+      cast << ")" << arg;
+      arg = cast.str();
+    }
+    args.push_back(arg);
+  }
+  std::vector<std::pair<const VarNode *, std::string>> renamed;
+  auto rename = [&](const VarNode *var) {
+    auto it = var_idmap_.find(var);
+    renamed.emplace_back(var, it->second);
+    it->second = name_supply_->FreshName(it->second);
+  };
+  for (const VarNode *var : params)
+    rename(var);
+  std::ostringstream body;
+  std::swap(body, stream);
+  stream << "static __attribute__((noinline)) ";
+  if (UsesFloatingArithmetic(GetRef<Stmt>(op)))
+    stream << "TL_HEXAGON_IEEE_ARITHMETIC ";
+  stream << "void " << name << "(";
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (i)
+      stream << ", ";
+    print_type(params[i], stream);
+    if (params[i]->dtype.is_handle() && IsExclusive(params[i]))
+      stream << " __restrict__";
+    stream << ' ' << GetVarID(params[i]);
+  }
+  stream << ") {\n";
+  int scope = BeginScope();
+  for (const VarNode *var : formed) {
+    std::string value = PrintExpr(pointer_values_.at(var));
+    rename(var);
+    PrintIndent();
+    print_type(var, stream);
+    stream << ' ' << GetVarID(var) << " = (";
+    print_type(var, stream);
+    stream << ")" << value << ";\n";
+  }
+  auto outer_rows = std::move(vector_rows_);
+  vector_rows_.clear();
+  auto outer_bases = std::move(loop_bases_);
+  loop_bases_.clear();
+  in_outlined_ = true;
+  VisitStmt_(op);
+  in_outlined_ = false;
+  vector_rows_ = std::move(outer_rows);
+  loop_bases_ = std::move(outer_bases);
+  EndScope(scope);
+  stream << "}\n\n";
+  std::swap(body, stream);
+  // The body printed at the worker's depth: move it to the margin.
+  std::istringstream lines(body.str());
+  std::string line;
+  size_t margin = std::string::npos;
+  std::vector<std::string> text;
+  while (std::getline(lines, line)) {
+    text.push_back(line);
+    size_t first = line.find_first_not_of(' ');
+    if (text.size() > 1 && first != std::string::npos && line[0] == ' ')
+      margin = std::min(margin, first);
+  }
+  if (margin == std::string::npos || margin < 2)
+    margin = 2;
+  for (const std::string &l : text)
+    decl_stream << (l.compare(0, margin - 2, std::string(margin - 2, ' ')) == 0
+                        ? l.substr(margin - 2)
+                        : l)
+                << "\n";
+
+  for (const auto &[var, id] : renamed)
+    var_idmap_[var] = id;
+  PrintIndent();
+  stream << name << "(";
+  for (size_t i = 0; i < args.size(); ++i)
+    stream << (i ? ", " : "") << args[i];
+  stream << ");\n";
+  return true;
 }
 
 } // namespace codegen

@@ -30,6 +30,7 @@
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
 #include "cuda/transform/ptx_async_copy_injector.h"
+#include "hexagon/layout/panel.h"
 
 #include "../op/reducer.h"
 #include "arith/ir_mutator_with_analyzer.h"
@@ -155,9 +156,19 @@ static Optional<Fragment> PhysicalOrderLoopLayout(const For &root,
           vars, layout->Forward(store->indices), thread_bounds, analyzer);
       return;
     }
-    Fragment candidate = Fragment(vars, layout->Forward(store->indices),
-                                  make_zero(DataType::Int(32)), IterVar())
-                             ->BindThreadRange(thread_bounds);
+    auto physical = layout->Forward(store->indices);
+    // A byte panel register has two physical axes (32 rows, four bytes).
+    // Keep the storage axes but schedule their product as one vector loop.
+    if (region_order && store->buffer->dtype.bits() == 8 &&
+        layout.as<PanelLayoutNode>()) {
+      size_t last = physical.size() - 1;
+      PrimExpr lane = physical[last - 1] * 4 + physical[last];
+      physical.pop_back();
+      physical.Set(last - 1, lane);
+    }
+    Fragment candidate =
+        Fragment(vars, physical, make_zero(DataType::Int(32)), IterVar())
+            ->BindThreadRange(thread_bounds);
     if (candidate->DetectInjective(false)->errors.empty())
       result = candidate;
   });
@@ -1142,18 +1153,19 @@ private:
       if (buffer_remap_.count(buffer))
         return buffer_remap_[buffer]->data;
     }
-    return var;
+    return var_remap_.Get(var).value_or(var);
   }
 
   Stmt VisitStmt_(const BindNode *op) final {
     PrimExpr value = this->VisitExpr(op->value);
-    bool recorded = false;
+    // A layout can remap an address-bound buffer just like an allocation.
+    // Its pointer definition and uses must share the replacement Var.
+    Var var = var_remap_.Get(op->var).value_or(op->var);
     if (value->IsInstance<BufferLoadNode>()) {
-      bind_var_to_expr_[op->var] = value;
-      recorded = true;
+      bind_var_to_expr_[var] = value;
     }
     if (SideEffect(value) <= CallEffectKind::kPure) {
-      analyzer_->Bind(op->var, value);
+      analyzer_->Bind(var, value);
     } else if (op->var.dtype().is_int() || op->var.dtype().is_uint()) {
       // A value that reads memory is not substituted, but its bounds hold
       // whatever it reads: an index read from a table and clamped to a range
@@ -1164,10 +1176,11 @@ private:
       analyzer_->modular_set.Update(op->var, analyzer_->modular_set(value),
                                     /*allow_override=*/true);
     }
-    if (value.same_as(op->value)) {
+    if (value.same_as(op->value) && var.same_as(op->var)) {
       return GetRef<Stmt>(op);
     } else {
       auto n = this->CopyOnWrite(op);
+      n->var = var;
       n->value = value;
       return Stmt(n);
     }
