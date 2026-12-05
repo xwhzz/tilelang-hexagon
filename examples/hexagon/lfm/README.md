@@ -23,7 +23,9 @@ measured with.
 | `decode.py` | The decode kernel: every token of a generation in one call; and `Decoder`, which holds a bundle's kernels, the fp16 one's over as many DSP processes as its context needs. |
 | `decode_fp16.py` | The fp16 bundle's decode kernel, LFM2's or LFM3's: a token a call, a kernel for each stage of the layers; and the stages' plan. |
 | `prefill_fp16.py` | The fp16 bundle's prefill kernel: a chunk of 256 rows of a prompt a call, on HMX, a kernel for each stage of the layers. |
-| `prefill.py` | The prefill kernel: a prompt in chunks of 128 rows on HMX, in one call. |
+| `prefill_int8.py` | The default prefill of a group-64 Q4 bundle: token batches of a prompt through W8A8 GEMMs on HMX, layer by layer, in one call. |
+| `w8a8.py` | The W8A8 prefill's bundle check (`validate_q4`) and the NumPy reference of its integer maps. |
+| `prefill.py` | The 4-bit prefill kernel (`--no-w8a8`): a prompt in chunks of 128 rows on HMX, in one call. |
 | `text.py` | The checkpoint's tokenizer and chat template, on the host, without transformers. |
 | `generate.py` | Chat on the device: the reply streams as it is generated. |
 | `bench.py` | Prompt processing and token generation on the device, in the style of llama-bench. |
@@ -98,7 +100,16 @@ gives it, the scores of `Decoder.score`.
 
 ## Prefill
 
-`Decoder.prefill` runs a prompt in chunks of 128 rows, all in one kernel call
+On a group-64 Q4 bundle (`quantize.py`'s), the `Decoder` prefills with the
+[token-batch W8A8 kernel](#token-batch-w8a8-prefill) by default, on as many
+workers as the DSP runs at once (`Session.worker_capacity`: 6 on the v79
+phone's cDSP, 4 on the v73 board's). `Decoder(w8a8=False)`, `--no-w8a8` on
+the command line, opts out for the 4-bit prefill below; `w8a8=True`
+(`--w8a8`) requires the W8A8 one and fails on a bundle without it. The fp16
+bundle has its own prefill ([LFM3's prefill](#lfm3s-prefill)), and
+`prefill_rows=None` runs prompts through the decode.
+
+The 4-bit prefill runs a prompt in chunks of 128 rows, all in one kernel call
 (`prefill.py`), on HMX, and `Decoder.generate` prefills the prompt but its last
 token, which the decode's first step runs. The four workers keep the decode's
 shares of every projection, and a chunk's activations stay in VTCM that the
@@ -139,13 +150,14 @@ match the decode's.
 
 ### Token-batch W8A8 prefill
 
-On a group-64 Q4 LFM2 bundle, `generate.py --w8a8` and `bench.py --w8a8`
-select the layer-major integer prefill. It converts each weight panel once
+On a group-64 Q4 LFM2 bundle, the `Decoder`, and so `generate.py` and
+`bench.py`, prefill with the layer-major integer kernel (`prefill_int8.py`)
+by default (`--no-w8a8` opts out). It converts each weight panel once
 per token batch and uses a separate activation scale per row and
 per FFN down-projection slice. The KV cache and convolution history feed
 the same decode kernel. Longer prompts run several batches in one DSP call.
 
-`bench.py --pp 512,1024 --tg 0 --w8a8` times the default six-worker schedule.
+`bench.py --pp 512,1024 --tg 0` times it, on the v79 phone's six workers.
 On v79, alternating with llama.cpp's integer HMX path in the same session
 (two rounds each), it ran pp512 at 12896-13478 t/s (llama.cpp 9365-9418,
 1.38-1.43x) and pp1024 at 13897-13952 t/s (llama.cpp 8999-9007, 1.54-1.55x);
@@ -154,8 +166,10 @@ perplexity of its numerics on the RTN bundle (16 windows) is 16.3278, against
 16.2385 for fp16.
 The default uses 512-row batches for requests shorter than 1,024 tokens. For
 longer requests it uses 1,024 rows when the target VTCM budget permits. Set
-`--prefill-rows` to fix the batch size, or `--workers` to change the worker
-count. `--profile-prefill` prints DSP cycles by batch, layer and phase. It
+`--prefill-rows` to fix the batch size (a multiple of 128). The workers
+default to the DSP's worker capacity, which the session asks the device
+for; `--workers` runs fewer (a cooperative grid of more fails with
+`TL_ERR_GRID`). `--profile-prefill` prints DSP cycles by batch, layer and phase. It
 also breaks down weight submission, DMA waits, weight conversion, fused GEMM,
 epilogues and activation quantization for every worker. For the host reference, use
 `quantize.py --model CHECKPOINT --eval BUNDLE --text CORPUS --windows 16 --w8a8`.
@@ -175,8 +189,8 @@ The tiny-model Q4 regression tests use separate references and comparisons.
 - `test_decode_matches_the_reference` checks greedy tokens and final logits
   against `BundleModel`, with `rtol=1e-3` and an absolute tolerance of
   `1e-3 * max(abs(reference_logits))`.
-- `test_prefill_matches_the_reference` checks valid KV entries and convolution
-  state against the plain `Model` using the bundle's dequantized weights, with
+- `test_prefill_matches_the_reference` checks the 4-bit prefill's
+  (`w8a8=False`) valid KV entries and convolution state against the plain `Model` using the bundle's dequantized weights, with
   `max(abs(actual - reference)) / max(abs(reference)) < 5e-3`, then checks
   continuation tokens against `BundleModel`.
 - The WikiText-2 comparison above scores forced tokens through decode.

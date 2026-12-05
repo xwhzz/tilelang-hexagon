@@ -13,7 +13,9 @@ after D positions of context, a random prompt prefilled outside its timing
 
 The bundle is read on the host for its header and on the device for its
 tensors (push it there once). Without a prefill kernel (`--prefill-rows
-none`), ppN runs the prompt through the decode, a token a step. The fp16
+none`), ppN runs the prompt through the decode, a token a step. A group-64
+Q4 bundle prefills with the token-batch W8A8 kernel on as many workers as
+the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
 auto`), its layers split among them (decode_fp16.plan_stages).
 """
@@ -27,7 +29,16 @@ import time
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decode import Decoder  # noqa: E402
+from decode import Decoder, add_prefill_arguments, prefill_options  # noqa: E402
+
+
+def prefill_name(decoder) -> str:
+    """Which prefill the decoder runs, for the report."""
+    if not decoder.prefill_rows:
+        return "none (the decode, a token a step)"
+    if decoder.w8a8:
+        return f"W8A8, {decoder.prefill_workers} workers"
+    return "fp16" if decoder.fp16 else "4-bit"
 
 
 def main():
@@ -42,8 +53,7 @@ def main():
     p.add_argument("--max-pos", type=int, default=4096, help="the KV cache's positions (Decoder's max_pos)")
     p.add_argument("--depth", type=int, default=0, help="positions of context before each test, prefilled untimed")
     p.add_argument("--processes", default="auto", help="the DSP processes of the fp16 bundle (Decoder's processes)")
-    p.add_argument("--w8a8", action="store_true", help="token-batch W8A8 prefill on a Q4 bundle")
-    p.add_argument("--workers", type=int, default=6, help="W8A8 prefill workers")
+    add_prefill_arguments(p)
     p.add_argument("--profile-prefill", action="store_true", help="report cycles per W8A8 phase")
     args = p.parse_args()
     pp = [int(v) for v in args.pp.split(",") if int(v or 0)]
@@ -59,12 +69,14 @@ def main():
         max_tokens=args.max_pos,
         prefill_rows=rows,
         processes=processes,
-        w8a8=args.w8a8,
-        prefill_workers=args.workers,
         profile_prefill=args.profile_prefill,
+        **prefill_options(args),
     )
     stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
-    print(f"session ready in {time.time() - t0:.0f} s" + (f"; the layers' stages: {stages}" if stages else ""))
+    print(
+        f"session ready in {time.time() - t0:.0f} s; prefill: {prefill_name(decoder)}"
+        + (f"; the layers' stages: {stages}" if stages else "")
+    )
     torch.manual_seed(0)
     depth = args.depth
     prompt = torch.randint(1000, decoder.c.vocab, (depth + max(pp + [1]),)).tolist()
