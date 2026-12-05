@@ -226,3 +226,8 @@ int seq_test_pipeline(remote_handle64 h, int32_t kernel, const int32_t *args,
   __atomic_add_fetch(&pipeline_calls, 1, __ATOMIC_SEQ_CST);
   return steps == 0 ? AEE_SUCCESS : AEE_EBADPARM;
 }
+int seq_test_worker_capacity(remote_handle64 h, int32_t *workers) {
+  (void)h;
+  *workers = 1;
+  return AEE_SUCCESS;
+}
