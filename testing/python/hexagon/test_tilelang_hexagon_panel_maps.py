@@ -280,7 +280,7 @@ def test_panel_sum_device(paired, absolute, dtype):
     weights = weights.to(getattr(torch, dtype))
     initial = torch.arange(64, dtype=torch.int32)
     try:
-        got = kernel(pack_panel(weights, 8, paired=paired), initial)
+        got = kernel(pack_panel(weights, 8, paired=paired).view(weights.dtype), initial)
         want = weights.int().abs().sum(1) if absolute else weights.int().sum(1) + initial
         assert torch.equal(got, want)
     finally:

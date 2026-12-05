@@ -8,6 +8,7 @@ import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -273,6 +274,35 @@ def test_bundle_checks_streamed_byte_count(tmp_path, length):
         bundle.write(tmp_path / "invalid.bundle", {}, {"weights": (chunks, "uint8", (5,), "row_major")}, {})
 
 
+def test_bundle_rejects_short_reads_before_writing_weights(tmp_path):
+    path = tmp_path / "weights.bundle"
+    values = torch.arange(8, dtype=torch.float16).reshape(2, 4)
+    tensor = (values, "float16", (2, 4), "row_major")
+    header = bundle.write(path, {}, {"first": tensor, "second": tensor}, {})
+    start = header["data_offset"] + header["tensors"]["second"]["offset"]
+    with path.open("r+b") as f:
+        f.truncate(start + 8)
+
+    first, second = Mock(), Mock()
+    session = Mock()
+    session.buffer.side_effect = [first, second]
+    with pytest.raises(ValueError, match=r"second: expected 16 bytes .*read 8"):
+        bundle.load(session, path)
+    first.write.assert_called_once_with(values.numpy().tobytes())
+    second.write.assert_not_called()
+    first.free.assert_called_once_with()
+    second.free.assert_called_once_with()
+    with pytest.raises(ValueError, match=r"second: expected 16 bytes .*read 8"):
+        bundle.read_tensor(path, header, "second")
+
+    dst = Mock()
+    with pytest.raises(ValueError, match=r"second: expected 8 bytes .*read 0"):
+        bundle.load_part(dst, path, header, "second", start=1, count=1)
+    dst.write.assert_not_called()
+    bundle.load_part(dst, path, header, "second", start=0, count=1)
+    dst.write.assert_called_once_with(values[0].numpy().tobytes())
+
+
 # The whole-model lowering tests pair each architecture with one of the
 # cooperative settings rather than taking the full cross: their assertions
 # depend on `cooperative` only, and the arch-specific lowering is checked by
@@ -370,7 +400,7 @@ def test_stream_bounds_token_storage_without_repeating_positions(rows, capacity,
             self.consumed.extend(ids)
             self.calls.append("prefill")
 
-        def run(self, ids, pos0, n, n_forced, temperature, seed):
+        def _decode(self, ids, pos0, n, n_forced, temperature, seed):
             assert pos0 == len(self.consumed) and n + 1 <= capacity
             assert n_forced == len(ids) and (temperature, seed) == (0.7, 21)
             out = list(ids)
@@ -379,7 +409,10 @@ def test_stream_bounds_token_storage_without_repeating_positions(rows, capacity,
                 if step + 1 >= n_forced:
                     out.append((out[step] + pos0 + step + seed) % 101)
             self.calls.append("decode")
-            return out, None
+            self.output = out
+
+        def _read_tokens(self, first, count):
+            return self.output[first : first + count]
 
     decoder = Calls.__new__(Calls)
     decoder.prefill_rows, decoder.max_tokens, decoder.max_pos, decoder.fp16 = rows, capacity, n_prompt + n_new - 1, fp16
@@ -393,6 +426,42 @@ def test_stream_bounds_token_storage_without_repeating_positions(rows, capacity,
     if not rows and n_prompt + n_new <= capacity:
         assert decoder.calls == ["decode"]
     assert decoder.generate(prompt, n_new, 0.7, 21) == expected
+
+
+def test_decode_reads_only_the_requested_outputs():
+    from unittest.mock import Mock, call
+
+    decoder = Decoder.__new__(Decoder)
+    decoder.max_tokens, decoder.max_pos, decoder.prefill_rows = 4, 64, None
+    decoder.reset, decoder._decode = Mock(), Mock()
+    decoder.tokens, decoder.logits, decoder.scores = Mock(), Mock(), Mock()
+    tokens = torch.tensor([5, 7, 11, 13], dtype=torch.int32).numpy().tobytes()
+    decoder.tokens.read.side_effect = lambda size, offset: tokens[offset : offset + size]
+    decoder.logits.read.return_value = torch.tensor([0.5]).numpy().tobytes()
+    decoder.scores.read.return_value = torch.tensor([-0.25, -0.75]).numpy().tobytes()
+
+    out, logits = decoder.run([5, 7], 0, 3, 2)
+    assert out == [5, 7, 11, 13] and logits.tolist() == [0.5]
+    decoder.logits.read.assert_called_once_with()
+    decoder.tokens.read.assert_called_once_with(16, offset=0)
+    decoder.tokens.read.reset_mock()
+    decoder.logits.read.reset_mock()
+
+    assert decoder.score([5, 7, 11]) == [-0.25, -0.75]
+    decoder.scores.read.assert_called_once_with(8)
+    decoder.tokens.read.assert_not_called()
+
+    # The first call consumes a fully forced prompt window. The two calls
+    # producing tokens need only their new suffixes, even across a yield.
+    stream = decoder.stream([2, 3, 5, 7, 11], 3, chunk=2)
+    part = next(stream)
+    assert part == [11, 13]
+    part.clear()
+    assert next(stream) == [7]
+    assert decoder.tokens.read.call_args_list == [call(8, offset=8), call(4, offset=4)]
+    assert decoder._decode.call_args.args[0] == [13]
+    decoder.logits.read.assert_not_called()
+    decoder.scores.read.assert_called_once_with(8)
 
 
 def test_generation_rejects_impossible_requests_before_mutating_state():
@@ -439,23 +508,32 @@ def test_generation_with_short_token_buffer_matches_single_steps(model, tiny_bun
 
 
 @DEVICE
-def test_sampling_highest_bin():
+def test_sampling_seed_bits_and_highest_bin():
     # At seed 26, position 0, the hash of vocabulary index 118408 ends
     # in the highest bin. Its fp32 midpoint rounds to 1 before clamping.
     @T.prim_func
-    def sample(scores: T.Tensor((1, 32), "float32")):
+    def sample(scores: T.Tensor((1, 32), "float32"), seed: T.int32):
         with T.Kernel(1):
             hx = T.alloc_shared((1, 32), "uint32")
             hy = T.alloc_shared((1, 32), "uint32")
-            add_gumbel(scores, T.float32(1), 26, 0, 118400, hx, hy)
+            add_gumbel(scores, T.float32(1), seed, 0, 118400, hx, hy)
 
     kernel = tilelang.compile(sample, target="hexagon")
     try:
-        scores = torch.zeros((1, 32))
-        kernel(scores)
+
+        def noise(seed):
+            scores = torch.zeros((1, 32))
+            kernel(scores, seed)
+            return scores
+
+        scores = noise(26)
         assert scores.isfinite().all()
         expected = -torch.log(-torch.log(torch.tensor(1.0 - 2.0**-24)))
         torch.testing.assert_close(scores[0, 8], expected)
+        for bit in range(16, 24):
+            assert not torch.equal(noise(26 | (1 << bit)), scores)
+        maximum = (1 << 24) - 1
+        assert torch.equal(noise(maximum), noise(maximum))
     finally:
         kernel.adapter.close()
 
@@ -472,6 +550,7 @@ def test_decode_samples_at_a_temperature(tiny_bundle):
         a = decoder.generate(prompt, 12, temperature=1.0, seed=1)
         assert decoder.generate(prompt, 12, temperature=1.0, seed=1) == a
         assert decoder.generate(prompt, 12, temperature=1.0, seed=2) != a
+        assert decoder.generate(prompt, 12, temperature=1.0, seed=1 + (1 << 16)) != a
         # A stream of decode calls gives the tokens of one call.
         assert [t for part in decoder.stream(prompt, 12, temperature=1.0, seed=1, chunk=5) for t in part] == a
     finally:
@@ -818,7 +897,7 @@ def test_chat_reuses_only_consumed_state(rows):
             self.calls.append((pos0, len(tokens)))
             self.state.extend(tokens)
 
-        def run(self, tokens, pos0, n, n_forced, temperature=0.0, seed=0):
+        def _decode(self, tokens, pos0, n, n_forced, temperature=0.0, seed=0):
             assert pos0 == len(self.state) and n + 1 <= self.max_tokens
             self._chat_tokens = None
             self.calls.append((pos0, n))
@@ -827,7 +906,10 @@ def test_chat_reuses_only_consumed_state(rows):
                 self.state.append(result[i])
                 if i + 1 >= n_forced:
                     result.append((sum(self.state) + len(self.state)) % 101)
-            return result, None
+            self.output = result
+
+        def _read_tokens(self, first, count):
+            return self.output[first : first + count]
 
     d = TrackingDecoder()
     prompt = [2, 5, 7, 11]

@@ -107,6 +107,10 @@ const std::vector<HexagonBuiltin> &HexagonBuiltins() {
       {tl::hexagon_try_div_map(), "tl_hvx_try_div_map", "hvx_math.h", false},
       {tl::hexagon_reduce_rows(), "tl_hvx_reduce_rows", "hvx_reduce.h", false,
        false, false, -1, 3},
+      {tl::hexagon_reduce_strided_word(), "tl_reduce_strided_word",
+       "hvx_reduce.h", false, false, false, -1, 3},
+      {tl::hexagon_reduce_strided_rows(), "tl_reduce_strided_rows",
+       "hvx_reduce.h", false, false, false, -1, 3},
       {tl::hexagon_crouton_reduce(), "tl_crouton_reduce", "crouton.h", false,
        false, false, -1, 4},
       {tl::hexagon_load_lanes(), "tl_hvx_load_lanes", "hvx_lanes.h", false,
@@ -866,6 +870,7 @@ void CodeGenTileLangHexagon::ReserveHexagonNames(const PrimFunc &f) {
           "tl_hexagon_dma_async_context tl_hexagon_dma_compact_commit "
           "tl_hexagon_dma_compact_load_context tl_hexagon_dma_compact_submit "
           "tl_hexagon_dma_compact_wait tl_hmx_worker_scope tl_hvx_div "
+          "tl_hvx_round_half "
           "tl_hvx_vec_loadu tl_hvx_vec_storeu tl_load_nibble tl_parallel_for "
           "tl_vec_max tl_vec_min tl_vec_opaque tl_vec_ramp tl_vec_select "
           "tl_vtcm_arena tl_vtcm_shared_high_water tl_vtcm_worker_arenas "
@@ -1187,19 +1192,6 @@ void CodeGenTileLangHexagon::VisitStmt_(const BindNode *op) {
   }
 }
 
-void CodeGenTileLangHexagon::VisitExpr_(const CastNode *op, std::ostream &os) {
-  DataType from = op->value.dtype();
-  if (from.bits() == 4 && from.lanes() > 1 && op->dtype.bits() >= 8) {
-    headers_.insert("hvx_lanes.h");
-    os << "((";
-    PrintType(op->dtype, os);
-    os << ")tl_hvx_unpack4<" << from.lanes() << ">(" << PrintExpr(op->value)
-       << "))";
-    return;
-  }
-  CodeGenC::VisitExpr_(op, os);
-}
-
 void CodeGenTileLangHexagon::VisitExpr_(const FloatImmNode *op,
                                         std::ostream &os) { // NOLINT(*)
   if (op->dtype == DataType::Float(32) && std::isfinite(op->value)) {
@@ -1246,8 +1238,64 @@ void CodeGenTileLangHexagon::VisitExpr_(const BroadcastNode *op,
   os << ")(" << v << "))";
 }
 
+// The scalar half exp helper returns float because the SDK's __fp16 is a
+// storage type. Restore the operand and result types at the call boundary.
+// A direct widening can keep the rounded value in an fp32 register.
+bool CodeGenTileLangHexagon::PrintScalarHalfExp(const CallNode *op, bool widen,
+                                                std::ostream &os) {
+  if (!op || !op->op.same_as(tl::hexagon_exp()) ||
+      op->dtype != DataType::Float(16))
+    return false;
+  const HexagonBuiltin &builtin = *FindHexagonBuiltin(op);
+  headers_.insert(builtin.header);
+  ICHECK_EQ(op->args.size(), 1U);
+  os << (widen ? "tl_hvx_round_half(" : "static_cast<half>(")
+     << builtin.function << "(static_cast<half>(" << PrintExpr(op->args[0])
+     << ")))";
+  return true;
+}
+
+void CodeGenTileLangHexagon::VisitExpr_(const CastNode *op,
+                                        std::ostream &os) { // NOLINT(*)
+  DataType dtype = op->dtype;
+  if (dtype == DataType::Float(32) &&
+      PrintScalarHalfExp(op->value.as<CallNode>(), true, os))
+    return;
+  DataType from = op->value.dtype();
+  if (from.bits() == 4 && from.lanes() > 1 && dtype.bits() >= 8) {
+    headers_.insert("hvx_lanes.h");
+    os << "((";
+    PrintType(dtype, os);
+    os << ")tl_hvx_unpack4<" << from.lanes() << ">(" << PrintExpr(op->value)
+       << "))";
+    return;
+  }
+  // Comparisons have boolean dtype in TIR. Packed 4-bit vectors use byte
+  // storage lanes and are handled by the existing packed data paths.
+  if (dtype.is_scalar() || !op->value.dtype().is_bool() ||
+      !(dtype.is_float() || dtype.is_int() || dtype.is_uint()) ||
+      dtype.bits() == 4) {
+    CodeGenC::VisitExpr_(op, os);
+    return;
+  }
+
+  std::string predicate = PrintExpr(op->value);
+  DataType int_type = DataType::Int(32);
+
+  // A true comparison lane is an all-bits-set mask. Use it to select typed
+  // values so it never enters the numeric vector conversion as -1.
+  DataType element_type = dtype.element_of();
+  os << "tl_vec_select(" << predicate << ", "
+     << CastFromTo(CastFromTo("1", int_type, element_type), element_type, dtype)
+     << ", "
+     << CastFromTo(CastFromTo("0", int_type, element_type), element_type, dtype)
+     << ")";
+}
+
 void CodeGenTileLangHexagon::VisitExpr_(const CallNode *op,
                                         std::ostream &os) { // NOLINT(*)
+  if (PrintScalarHalfExp(op, false, os))
+    return;
   if (op->op.same_as(builtin::address_of())) {
     const auto *load = op->args[0].as<BufferLoadNode>();
     if (load && load->buffer->dtype.bits() == 4) {

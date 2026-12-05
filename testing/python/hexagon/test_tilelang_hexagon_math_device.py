@@ -87,6 +87,30 @@ def test_math_matches_torch(fn, dtype):
     assert not near_zero.any() or absolute[near_zero].max().item() <= 1e-5
 
 
+@pytest.mark.parametrize("lanes", [1, 64])
+def test_fp16_exp_rounds_at_each_call(lanes):
+    import torch
+
+    @T.prim_func
+    def evaluate(x: T.Tensor((lanes,), "float16"), y: T.Tensor((4, lanes), "float32")):
+        with T.Kernel(1):
+            for i in T.Parallel(lanes):
+                y[0, i] = T.Cast("float32", T.exp(x[i]))
+                y[1, i] = T.Cast("float32", T.exp(x[i]) - T.float16(1))
+                y[2, i] = T.Cast("float32", T.exp(T.exp(x[i])))
+                y[3, i] = T.Cast("float32", T.exp(x[i] + T.float16(2**-10)))
+
+    kernel = tilelang.compile(evaluate, out_idx=1, target="hexagon")
+    try:
+        for value in (0.0, 2**-12, 1.0, 2.75, 11.5):
+            x = torch.full((lanes,), value, dtype=torch.float16)
+            exp = x.exp()
+            expected = torch.stack([exp, exp - 1, exp.exp(), (x + 2**-10).exp()]).float()
+            torch.testing.assert_close(kernel(x), expected, atol=0, rtol=0)
+    finally:
+        kernel.adapter.close()
+
+
 @pytest.mark.parametrize("fn", ["exp", "exp2"])
 @pytest.mark.parametrize("lanes", [1, 32])
 def test_fp32_exponent_upper_range(fn, lanes):

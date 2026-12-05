@@ -89,6 +89,20 @@ def test_pack_panel_puts_a_lane_in_a_word():
     assert packed[4:8].tolist() == [0x21, 0x43, 0x65, 0x87]
 
 
+@pytest.mark.parametrize("bits", [4, 8])
+def test_pack_panel_keeps_low_bits_of_strided_weights(bits):
+    values = (torch.arange(2 * 16 * 64, dtype=torch.int16) - 1025).reshape(2, 16, 64).transpose(1, 2)
+    packed = pack_panel(values, bits)
+    torch.testing.assert_close(unpack_panel(packed, values.shape, bits, signed=False), values.long() & ((1 << bits) - 1))
+
+
+def test_pack_panel_owns_uint8_storage():
+    values = torch.ones((32, 4), dtype=torch.uint8)
+    packed = pack_panel(values, 8)
+    values.zero_()
+    assert packed.tolist() == [1] * 128
+
+
 def test_panel_copy_moves_whole_panels_by_dma():
     source = _lower(_gemm(1, 128, 256, "int16", "uint4", True)).kernel_source
     # 128 x 256 4-bit elements, contiguous on both sides: one 16 KB transfer.
@@ -136,6 +150,11 @@ CASES = [
 ]
 
 
+def _panel_input(values, dtype):
+    packed = pack_panel(values, BITS[dtype])
+    return packed.view(torch.int8) if dtype == "int8" else packed
+
+
 @DEVICE
 @pytest.mark.parametrize("a_dtype,b_dtype", CASES)
 @pytest.mark.parametrize("M,N,K", [(1, 160, 1040), (3, 96, 136)])
@@ -146,7 +165,7 @@ def test_integer_gemms_match_torch(a_dtype, b_dtype, M, N, K):
         a, b = _random((M, K), a_dtype), _random((N, K), b_dtype)
         c = kernel(
             a.to(torch.int16 if a_dtype == "int16" else torch.int8 if a_dtype == "int8" else torch.uint8),
-            pack_panel(b, BITS[b_dtype]),
+            _panel_input(b, b_dtype),
             torch.zeros(M, N, dtype=torch.int32),
         )
         assert torch.equal(c.to(torch.int64), a @ b.t())
@@ -496,7 +515,7 @@ def test_blockscaled_gemms_match_torch(b_dtype, M, N, K, G, GA, split):
         sa = torch.rand(M, K // GA) * 1e-3
         sb = (torch.rand(K // G, N) * 1e-2).half()
         c0 = torch.randn(M, N)
-        c = kernel(a.to(torch.int16), sa, pack_panel(b, BITS[b_dtype]), sb, c0)
+        c = kernel(a.to(torch.int16), sa, _panel_input(b, b_dtype), sb, c0)
         g = min(G, GA)
         dots = (a.double().view(M, 1, K // g, g) * b.double().view(1, N, K // g, g)).sum(-1)  # [M, N, groups]
         fa = sa.double().repeat_interleave(GA // g, dim=1)[:, None]  # [M, 1, groups]
@@ -559,7 +578,7 @@ def test_blockscaled_wide_groups_preserve_integer_dots(dtype, ga, gb, clear, n):
         expected += c0
     kernel = tilelang.compile(_blockscaled(m, n, k, gb, "int16", dtype, clear, ga), out_idx=[5], target="hexagon")
     try:
-        torch.testing.assert_close(kernel(a, sa, pack_panel(w, bits), sb, c0), expected, rtol=0, atol=0)
+        torch.testing.assert_close(kernel(a, sa, _panel_input(w, dtype), sb, c0), expected, rtol=0, atol=0)
     finally:
         kernel.adapter.close()
 

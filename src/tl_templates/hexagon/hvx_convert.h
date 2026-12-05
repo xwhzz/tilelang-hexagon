@@ -7,6 +7,19 @@
 #define TL_DEVICE static inline __attribute__((always_inline))
 #endif
 
+// Truncate the magnitude of a finite IEEE half in each lane. The 11-bit
+// significand is positive, so a negative shift count discards the fraction.
+TL_DEVICE HVX_Vector tl_hvx_trunc_half_magnitude(HVX_Vector bits) {
+  HVX_Vector sig = Q6_V_vor_VV(Q6_V_vand_VV(bits, Q6_Vh_vsplat_R(1023)),
+                               Q6_Vh_vsplat_R(1024));
+  HVX_Vector exponent =
+      Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(bits, 10), Q6_Vh_vsplat_R(31));
+  // The instruction uses a signed five-bit shift. Smaller exponents
+  // represent magnitudes below one, all of which truncate to zero.
+  HVX_Vector shift = Q6_Vh_vsub_VhVh(exponent, Q6_Vh_vsplat_R(25));
+  return Q6_Vh_vasl_VhVh(sig, Q6_Vh_vmax_VhVh(shift, Q6_Vh_vsplat_R(-15)));
+}
+
 // v73/v75 Qfloat conversions do not implement IEEE casts: multiplying a half
 // by 1.0 changes finite values and treats Inf/NaN as finite. Scoped native
 // IEEE operations widen exactly and narrow with round-to-nearest, ties-to-even,

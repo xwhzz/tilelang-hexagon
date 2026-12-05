@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+from threading import Barrier
 import time
 from types import SimpleNamespace
 
@@ -227,6 +228,49 @@ def test_jit_copies_dense_strided_tensors(src_strides, dst_strides):
         HexagonKernelAdapter.close_all()
 
 
+def test_inline_inputs_check_dtype_before_packing():
+    import numpy as np
+    from tilelang.engine.param import KernelParam
+    from tilelang.hexagon.runtime.tensor import pack_buffer
+
+    param = KernelParam("float16", [4])
+    (plan,) = fastrpc._plan([param], [])
+    x = torch.arange(4, dtype=torch.float16)
+    raw = x.numpy().tobytes()
+    for value in (x, x.numpy(), raw, bytearray(raw), memoryview(raw)):
+        assert pack_buffer(value, param, plan, "add_one") == raw
+    for value in (x.bfloat16(), x.short(), x.numpy().astype("int16"), x.numpy().astype(">f2")):
+        with pytest.raises(ValueError, match=f"argument 0 of add_one expects dtype .*float16, got {value.dtype}"):
+            pack_buffer(value, param, plan, "add_one")
+
+    for dtype in ("int4", "uint4"):
+        packed = KernelParam(dtype, [8])
+        (plan,) = fastrpc._plan([packed], [])
+        data = np.array([0x01, 0x23, 0x45, 0x67], dtype=np.uint8)
+        assert pack_buffer(torch.from_numpy(data), packed, plan, "gemm") == data.tobytes()
+
+
+@DEVICE
+def test_jit_rejects_mismatched_input_dtypes():
+    import tilelang
+
+    @T.prim_func
+    def add_one(x: T.Tensor((64,), "float16"), y: T.Tensor((64,), "float16")):
+        with T.Kernel(1):
+            for i in T.Parallel(64):
+                y[i] = x[i] + T.float16(1)
+
+    kernel = tilelang.compile(add_one, target="hexagon", out_idx=1)
+    try:
+        x = torch.arange(64, dtype=torch.float16)
+        for value in (x.bfloat16(), x.short().numpy()):
+            with pytest.raises(ValueError, match=f"expects dtype .*float16, got {value.dtype}"):
+                kernel(value)
+        torch.testing.assert_close(kernel(x), x + 1, rtol=0, atol=0)
+    finally:
+        kernel.adapter.close()
+
+
 def test_writable_arguments_reject_overlap_and_invalid_destinations_before_dispatch():
     from tilelang.engine.param import KernelParam
 
@@ -237,8 +281,8 @@ def test_writable_arguments_reject_overlap_and_invalid_destinations_before_dispa
         (x[:4], x[2:6], "overlap"),
         (x[2:6].numpy(), x[:4], "overlap"),
         (x[:4], x[4:5].expand(4), "non-overlapping"),
-        (x[:4], torch.zeros(4, dtype=torch.int32), "shape or dtype"),
-        (x[:4], torch.zeros((2, 2)), "shape or dtype"),
+        (x[:4], torch.zeros(4, dtype=torch.int32), "expects dtype torch.float32, got torch.int32"),
+        (x[:4], torch.zeros((2, 2)), "incompatible shape"),
         (x[:4], bytearray(16), "PyTorch tensor"),
     ]:
         with pytest.raises((ValueError, TypeError), match=message):
@@ -335,6 +379,27 @@ def test_eager_and_lazy_jit_write_supplied_state():
 
 
 @DEVICE
+def test_session_passes_boolean_mask_between_kernels():
+    @T.prim_func
+    def positive(x: T.Tensor((17,), "int32"), mask: T.Tensor((17,), "bool")):
+        with T.Kernel(1):
+            for i in T.serial(17):
+                mask[i] = x[i] > 0
+
+    @T.prim_func
+    def select_sign(mask: T.Tensor((17,), "bool"), sign: T.Tensor((17,), "int32")):
+        with T.Kernel(1):
+            for i in T.serial(17):
+                sign[i] = T.if_then_else(mask[i], 1, -1)
+
+    x = torch.arange(-8, 9, dtype=torch.int32)
+    with session.Session([(positive, [1]), (select_sign, [1])]) as s:
+        mask = s.kernels[0](x)
+        torch.testing.assert_close(mask, x > 0)
+        torch.testing.assert_close(s.kernels[1](mask), torch.where(x > 0, 1, -1).to(torch.int32))
+
+
+@DEVICE
 def test_jit_writes_dma_only_destination():
     import tilelang
 
@@ -413,6 +478,40 @@ def test_by_value_float32_reaches_jit_and_resident_calls():
             s.pipeline([(kernel, 0, (src, dst, s.STEP))], 1)
 
 
+@DEVICE
+def test_uint32_tensor_and_scalar_arguments_keep_all_bits():
+    import tilelang
+
+    @T.prim_func
+    def add_word(x: T.Tensor((4,), "uint32"), y: T.Tensor((4,), "uint32"), seed: T.uint32):
+        with T.Kernel(1):
+            for i in T.serial(4):
+                y[i] = x[i] + seed
+
+    words = [0, 1, 0x80000000, 0xFFFFFFFF]
+    x = torch.tensor(words, dtype=torch.uint32)
+    jit = tilelang.compile(add_word, target="hexagon", out_idx=1)
+    try:
+        for value in (7, 0x80000000, 0xFFFFFFFF):
+            actual = jit(x, value)
+            assert actual.dtype == torch.uint32
+            assert actual.tolist() == [(word + value) & 0xFFFFFFFF for word in words]
+    finally:
+        jit.adapter.close()
+
+    with session.Session([(add_word, [1])]) as s:
+        (kernel,) = s.kernels
+        src, dst = s.buffer(16), s.buffer(16)
+        src.write(x)
+        s.pipeline([(kernel, 0, (src, dst, 0xFFFFFFFF))], 1)
+        assert struct.unpack("<4I", dst.read()) == (0xFFFFFFFF, 0, 0x7FFFFFFF, 0xFFFFFFFE)
+        s.run_sequence([session.Run(kernel, (src, dst, 0x80000000))])
+        assert struct.unpack("<4I", dst.read()) == (0x80000000, 0x80000001, 0, 0x7FFFFFFF)
+        for first in (0x7FFFFFFF, 0x80000000):
+            s.pipeline([(kernel, 0, (src, dst, s.STEP + first))], 2)
+            assert struct.unpack("<4I", dst.read()) == tuple((word + first + 1) & 0xFFFFFFFF for word in words)
+
+
 def test_imported_helper_preceding_the_kernel_entry(monkeypatch):
     import tilelang
     from tilelang import tvm
@@ -472,6 +571,30 @@ def test_session_kernels_lower_once(tmp_path, monkeypatch):
     finally:
         if not enabled:
             env.disable_cache()
+
+
+def test_concurrent_lowering_publishes_one_cache_entry(tmp_path, monkeypatch):
+    import tilelang
+    from tilelang.env import env
+
+    monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(env, "is_cache_enabled", lambda: True)
+    kernel = [(_exp(False), [1])]
+    publish = Barrier(2, timeout=30)
+    replace = os.replace
+
+    def publish_together(src, dst):
+        publish.wait()
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", publish_together)
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(session.lower_kernels, kernel) for _ in range(2)]
+        first, second = (job.result() for job in jobs)
+    assert first[0][:2] == second[0][:2]
+    assert len(list((tmp_path / "hexagon_lowered").iterdir())) == 1
+    monkeypatch.setattr(tilelang, "lower", lambda *a, **kw: pytest.fail("expected a warm cache hit"))
+    assert session.lower_kernels(kernel)[0][:2] == first[0][:2]
 
 
 def test_session_skel_dispatches_by_kernel():

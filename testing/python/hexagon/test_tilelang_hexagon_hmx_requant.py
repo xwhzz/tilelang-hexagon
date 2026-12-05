@@ -140,7 +140,7 @@ def test_requant_overlaps_tiles_across_columns(n, paired, offset, workers, exact
     func = _kernel(n, paired=paired, workers=workers, offset=offset, m=m)
     compiled = tilelang.compile(func, out_idx=[3, 4], target="hexagon")
     try:
-        y, _ = compiled(a, pack_panel(w, 8, paired=paired), params)
+        y, _ = compiled(a, pack_panel(w, 8, paired=paired).view(torch.int8), params)
     finally:
         compiled.adapter.close()
     assert torch.count_nonzero(y[:, :, :offset]) == 0
@@ -171,7 +171,7 @@ def test_requant_matches_exact_and_cpu(n, paired, workers, wide_shift):
     for j, value in enumerate((-32769, -32768, 32767, 32768), 3):
         bias[:, j] = ((value << shift[:, j].long()) - dot[:, 1, j]).int()
     reference = ((dot + bias[:, None, :]).int() >> shift[:, None, :]).short()
-    packed = pack_panel(w, 8, paired=paired)
+    packed = pack_panel(w, 8, paired=paired).view(torch.int8)
     results = []
     for mode in ("mixed", "extra"):
         func = _kernel(n, paired=paired, workers=workers, mode=mode, offset=3)

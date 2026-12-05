@@ -10,7 +10,7 @@ caches and recurrent state stay on the device across calls and kernels.
 
 A kernel parameter takes, per call, a :class:`DeviceBuffer` (resident: no
 copy), a tensor (copied in, as with a standalone kernel), or a Python number for an
-int32 or float32 scalar. Its ``out_idx`` parameters come back as tensors unless a
+int32, uint32 or float32 scalar. Its ``out_idx`` parameters come back as tensors unless a
 :class:`DeviceBuffer` is passed for them too.
 
 The host writes a buffer's bytes with :meth:`DeviceBuffer.write`, or has the
@@ -402,7 +402,8 @@ AEEResult {iface}_pipeline(remote_handle64 h, int32 kernel, const int32* args, i
   volatile uint32_t* word = (volatile uint32_t*)tl_session_address(turn);
   if (!word) return AEE_EBADPARM;
   void* a[{max_params}];
-  int at_step[{max_params}], first[{max_params}], nstep = 0;
+  int at_step[{max_params}], nstep = 0;
+  uint32_t first[{max_params}];
   int n = argsLen / 3, ok = n <= {max_params};
   for (int i = 0; ok && i < n; ++i) {{
     int kind = args[3 * i], v = args[3 * i + 1], o = args[3 * i + 2];
@@ -426,7 +427,7 @@ AEEResult {iface}_pipeline(remote_handle64 h, int32 kernel, const int32* args, i
   for (int step = 0; step < steps; ++step) {{
     uint32_t mine = (uint32_t)step * (uint32_t)stages + (uint32_t)stage;
     if (tl_turn_wait(word, mine) != 0) return {_TURN_GAVE_UP:#x};
-    for (int j = 0; j < nstep; ++j) a[at_step[j]] = (void*)(intptr_t)(first[j] + step);
+    for (int j = 0; j < nstep; ++j) a[at_step[j]] = (void*)(uintptr_t)(first[j] + step);
     AEEResult r = tl_session_dispatch_run(kernel, a);
     if (r != AEE_SUCCESS) {{
       tl_turn_write(word, TL_TURN_FAILED);
@@ -1069,10 +1070,15 @@ def _lower(func, target, configs: dict) -> tuple[str, str]:
     name = str(single_device_kernel(art.device_mod).attrs["global_symbol"])
     if path is not None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump({"name": name, "source": source, "source_digest": hashlib.sha256(source.encode()).hexdigest()}, f)
-        os.replace(tmp, path)
+        tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+        staging = open(tmp, "x")  # noqa: SIM115
+        try:
+            with staging as f:
+                json.dump({"name": name, "source": source, "source_digest": hashlib.sha256(source.encode()).hexdigest()}, f)
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
     return name, source
 
 
@@ -1465,7 +1471,7 @@ class Session:
                         raise ValueError(f"argument {i} of {kernel.name} is a buffer; Session.STEP stands for a scalar")
                     if plan.ctype == "float":
                         raise ValueError("Session.STEP requires an integer scalar parameter")
-                    words += [_STEP, value.first, 0]
+                    words += [_STEP, plan.scalar_word(value.first), 0]
                 elif plan.is_scalar:
                     words += [_SCALAR, plan.scalar_word(value), 0]
                 elif isinstance(value, DeviceBuffer):
