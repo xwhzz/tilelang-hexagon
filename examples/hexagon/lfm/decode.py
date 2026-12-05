@@ -495,6 +495,74 @@ def rope_tables(c: Config, max_pos: int) -> tuple:
     return angles.cos().float().contiguous(), angles.sin().float().contiguous()
 
 
+def select_w8a8(header: dict, prefill_rows, w8a8: bool | None) -> bool:
+    """Whether a Decoder of this bundle runs the token-batch W8A8 prefill
+    (prefill_int8.py). By default (`w8a8` None) it does whenever it can: on a
+    4-bit bundle whose projections are signed Q4 in groups of 64
+    (w8a8.validate_q4), with a prefill (`prefill_rows` not None). Otherwise
+    the 4-bit or the fp16 bundle's own prefill runs. `w8a8` True requires the
+    W8A8 prefill, False opts out of it."""
+    from w8a8 import validate_q4
+
+    if w8a8 is False:
+        return False
+    if not header["quant"]:
+        reason = "the fp16 bundle has no Q4 projections"
+    elif prefill_rows is None:
+        reason = "prefill_rows=None runs prompts through the decode"
+    else:
+        try:
+            validate_q4(header)
+            reason = None
+        except ValueError as error:
+            reason = str(error)
+    if reason is not None:
+        if w8a8:
+            raise ValueError(f"the W8A8 prefill is unavailable: {reason}")
+        return False
+    if prefill_rows != "auto" and (prefill_rows <= 0 or prefill_rows % 128):
+        raise ValueError(
+            f"the W8A8 prefill takes chunks of a positive multiple of 128 rows, not prefill_rows={prefill_rows}; "
+            "pass w8a8=False for the 4-bit prefill"
+        )
+    return True
+
+
+def prefill_worker_count(requested: int | None, capacity: int) -> int:
+    """The W8A8 prefill's workers: `requested`, or the DSP's `capacity`
+    (Session.worker_capacity) when None. The kernel takes any count from 1,
+    but its cooperative grid needs all of them at once, and a DSP runs at
+    most `capacity` (6 on the v79 phone, 4 on the v73 board): more fail with
+    TL_ERR_GRID."""
+    if requested is None:
+        return capacity
+    if not 1 <= requested <= capacity:
+        raise ValueError(f"the W8A8 prefill runs 1 to {capacity} workers on this DSP (its worker capacity), not {requested}")
+    return requested
+
+
+def add_prefill_arguments(parser) -> None:
+    """The command line's choice of the 4-bit bundle's prefill, as the
+    Decoder's `w8a8` and `prefill_workers` (prefill_options)."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--no-w8a8",
+        dest="w8a8",
+        action="store_const",
+        const=False,
+        default=None,
+        help="opt out of the token-batch W8A8 prefill, the default on a group-64 Q4 bundle, for the 4-bit prefill",
+    )
+    group.add_argument(
+        "--w8a8", dest="w8a8", action="store_const", const=True, help="require the W8A8 prefill (an error if the bundle cannot)"
+    )
+    parser.add_argument("--workers", type=int, default=None, help="W8A8 prefill workers (default: the DSP's worker capacity)")
+
+
+def prefill_options(args) -> dict:
+    return {"w8a8": args.w8a8, "prefill_workers": args.workers}
+
+
 class Decoder:
     """A model on the device, in one session: its decode and prefill kernels,
     with the bundle, the KV cache and the conv state resident across calls.
@@ -504,10 +572,10 @@ class Decoder:
 
     The bundle is read from `device_path` on the phone when given (push it there
     once), and the host needs only its header at `bundle_path`; else it is
-    written from the host. `prefill_rows` is the prefill's chunk ("auto": 128
-    rows for the 4-bit bundle, 256 for fp16, or 512/1024 for W8A8 depending
-    on request length and target VTCM capacity; None: prompts run through
-    the decode, a token a step). Generation uses as many calls as needed to
+    written from the host. `prefill_rows` is the prefill's chunk ("auto": 512
+    or 1024 rows for W8A8 depending on request length and target VTCM
+    capacity, 128 for the 4-bit prefill, 256 for fp16; None: prompts run
+    through the decode, a token a step). Generation uses as many calls as needed to
     fit each call in the `max_tokens` scratch slots and the full request in
     the `max_pos` context positions.
 
@@ -515,7 +583,12 @@ class Decoder:
     weights and its cache of max_pos positions fit), each a stage of the
     layers (decode_fp16.plan_stages) with its slices of the weights and its
     own KV cache and conv state, and each step goes through the stages in
-    turn (Session.pipeline)."""
+    turn (Session.pipeline).
+
+    A 4-bit bundle of group-64 Q4 projections prefills with the token-batch
+    W8A8 kernel (prefill_int8.py) unless `w8a8` is False (select_w8a8); True
+    requires it. Its `prefill_workers` default to the DSP's worker capacity
+    (prefill_worker_count); `profile_prefill` records its phases' cycles."""
 
     w8a8 = False
 
@@ -528,8 +601,8 @@ class Decoder:
         prefill_rows: int | str | None = "auto",
         processes: int | str = "auto",
         *,
-        w8a8: bool = False,
-        prefill_workers: int = 6,
+        w8a8: bool | None = None,
+        prefill_workers: int | None = None,
         profile_prefill: bool = False,
     ):
         header = bundle.read_header(bundle_path)
@@ -537,11 +610,12 @@ class Decoder:
         self.c, self.header, self.max_pos, self.max_tokens = c, header, max_pos, max_tokens
         # The fp16 bundle has no quantized tensors.
         self.fp16 = fp16 = not header["quant"]
-        self.w8a8, self.prefill_workers, self.profile_prefill = w8a8, prefill_workers, profile_prefill
-        if w8a8 and (fp16 or prefill_rows is None):
-            raise ValueError("W8A8 prefill requires a Q4 bundle and an enabled prefill")
+        self.w8a8 = w8a8 = select_w8a8(header, prefill_rows, w8a8)
+        if prefill_workers is not None and not w8a8:
+            raise ValueError("prefill_workers sets the W8A8 prefill's workers, but this decoder runs another prefill")
         if profile_prefill and not w8a8:
             raise ValueError("phase profiling requires W8A8 prefill")
+        self.prefill_workers, self.profile_prefill = prefill_workers, profile_prefill
         self.adaptive_prefill = w8a8 and prefill_rows == "auto" and min(max_tokens, max_pos) >= 1024
         self.prefill_rows = (512 if w8a8 else 256 if fp16 else 128) if prefill_rows == "auto" else prefill_rows
         assert max_pos % POS_BLOCK == 0
@@ -566,9 +640,10 @@ class Decoder:
         if self.w8a8:
             from tvm.error import InternalError
             from prefill_int8 import PROFILE_WORDS, make_prefill as make_int8_prefill, profile_batches
-            from w8a8 import validate_q4
+            from tilelang.hexagon.runtime.session import device_worker_capacity
 
-            validate_q4(header)
+            # The grid's size is the kernel's: ask the DSP before compiling it.
+            self.prefill_workers = prefill_worker_count(self.prefill_workers, device_worker_capacity(target))
             adaptive = self.adaptive_prefill and int(target.attrs.get("vtcm-capacity", 0)) > 0
             for tb in (1024, 512) if adaptive else (self.prefill_rows,):
                 self.adaptive_prefill = adaptive and tb == 1024

@@ -8,7 +8,8 @@ the device, and the reply shows as it comes, a decode call per 16 tokens.
 Each `--prompt` (it repeats) is answered from a fresh conversation; `--chat`
 holds one conversation from stdin, a turn a line. Add `--reuse-prefix` to
 resume a compatible device context between turns. `--temperature` samples, with
-`--seed` (greedy at 0, the default). LFM3's chat template has the reply think
+`--seed` (greedy at 0, the default). A group-64 Q4 bundle prefills with the
+token-batch W8A8 kernel unless `--no-w8a8`. LFM3's chat template has the reply think
 first, in a <think> section; `--no-think` asks for the answer alone. The
 checkpoint directory needs only the tokenizer's files.
 """
@@ -19,7 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decode import Decoder  # noqa: E402
+from decode import Decoder, add_prefill_arguments, prefill_options  # noqa: E402
 from text import Detokenizer, Text  # noqa: E402
 
 
@@ -58,12 +59,12 @@ def main():
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no-think", action="store_true", help="LFM3: answer without the <think> section its template asks for")
-    p.add_argument("--w8a8", action="store_true", help="token-batch W8A8 prefill on a Q4 bundle")
+    add_prefill_arguments(p)
     args = p.parse_args()
     assert args.prompt or args.chat, "--prompt or --chat"
     text = Text(args.checkpoint)
     t0 = time.time()
-    decoder = Decoder(args.bundle, args.device_bundle, w8a8=args.w8a8)
+    decoder = Decoder(args.bundle, args.device_bundle, **prefill_options(args))
     print(f"[session ready in {time.time() - t0:.0f} s]", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []
     try:

@@ -361,7 +361,7 @@ def test_decode_matches_the_reference(tiny_bundle):
     n_forced, n = len(prompt), len(prompt) + 8 - 1
     with torch.no_grad():
         ref_tokens, ref_logits, ref_scores = _reference(BundleModel(path), prompt, n, n_forced)
-    decoder = Decoder(path, max_pos=256, max_tokens=64)
+    decoder = Decoder(path, max_pos=256, max_tokens=64, w8a8=False)
     try:
         for _ in range(2):  # the second call starts over from reset state
             decoder.reset()
@@ -542,7 +542,7 @@ def test_sampling_seed_bits_and_highest_bin():
 def test_decode_samples_at_a_temperature(tiny_bundle):
     _, _, _, path = tiny_bundle
     prompt = [1, 523, 77, 1999, 3001, 12, 8, 4000]
-    decoder = Decoder(path, max_pos=256, max_tokens=64)
+    decoder = Decoder(path, max_pos=256, max_tokens=64, w8a8=False)
     try:
         greedy = decoder.generate(prompt, 12)
         # Near zero, the noise cannot move the argmax.
@@ -573,7 +573,7 @@ def test_a_decoder_reads_its_bundle_on_the_device(tiny_bundle, tmp_path):
     try:
         on_device = connection.push(path, "weights.bundle")
         on_device_head = connection.push(str(head), "header.bundle")
-        decoder = Decoder(str(head), on_device, max_pos=256, max_tokens=256, prefill_rows=128)
+        decoder = Decoder(str(head), on_device, max_pos=256, max_tokens=256, prefill_rows=128, w8a8=False)
         try:
             assert decoder.generate(prompt, 8) == want
             with pytest.raises(ValueError, match="ends inside"):
@@ -962,12 +962,16 @@ def test_chat_checkpoint_cannot_restore_overwritten_sliding_keys():
 
 
 @DEVICE
-@pytest.mark.parametrize("model,processes", [("quantized", 1), ("lfm2", 1), pytest.param("lfm3", 2, marks=MULTI_PROCESS)])
+@pytest.mark.parametrize("model,processes", [("quantized", 1), ("default", 1), ("lfm2", 1), pytest.param("lfm3", 2, marks=MULTI_PROCESS)])
 def test_chat_continuation_matches_full_replay(model, processes, tiny_bundle, fp16_bundle):
-    path = tiny_bundle[-1] if model == "quantized" else fp16_bundle(model)
-    decoder = Decoder(path, max_pos=512, max_tokens=256, prefill_rows=128, processes=processes)
+    # "quantized" opts the Q4 bundle out of W8A8 for the 4-bit prefill;
+    # "default" runs its default, the W8A8 prefill on the device's workers.
+    path = tiny_bundle[-1] if model in ("quantized", "default") else fp16_bundle(model)
+    w8a8 = None if model == "default" else False
+    decoder = Decoder(path, max_pos=512, max_tokens=256, prefill_rows=128, processes=processes, w8a8=w8a8)
     first = list(range(24, 84))
     try:
+        assert decoder.w8a8 == (model == "default")
         predictions = next(decoder.stream(first, 16, chunk=8, reuse=True))
         # Treat the second returned ID as EOS. The remaining IDs in the
         # result still advanced the resident state despite the caller's break.
@@ -987,7 +991,12 @@ def test_chat_continuation_matches_full_replay(model, processes, tiny_bundle, fp
             (expected,) = decoder.stream(prompt, 1)
             reference = torch.frombuffer(bytearray(decoder.logits.read()), dtype=torch.float32)
             assert token == expected
-            torch.testing.assert_close(actual_logits, reference, rtol=0, atol=0.01 * reference.abs().max().item())
+            # Resumed, the predictions' state comes from the decode; replayed,
+            # from the prefill. The 4-bit prefill matches the decode to 4.3e-3,
+            # W8A8 only to its activation quantization (3.2% of the largest
+            # logit measured on v79; the token-batch test allows 6%).
+            tolerance = 0.06 if decoder.w8a8 else 0.01
+            torch.testing.assert_close(actual_logits, reference, rtol=0, atol=tolerance * reference.abs().max().item())
     finally:
         decoder.close()
 
@@ -1215,7 +1224,7 @@ def test_prefill_matches_the_reference(tiny_bundle):
     n, max_pos = 200, 512  # a chunk of 128 rows and part of another
     prompt = torch.randint(0, c.vocab, (n,))
     La, KVH, HD = len(c.attention_layers), c.kv_heads, c.head_dim
-    decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128)
+    decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128, w8a8=False)
     try:
         decoder.reset()
         decoder.prefill(prompt.tolist())
@@ -1632,11 +1641,194 @@ def test_token_batch_schedule_selection(tiny_bundle, monkeypatch, rows, capacity
         raise ReachedWeightLoad
 
     monkeypatch.setattr(sessions, "Session", session)
+    monkeypatch.setattr(sessions, "device_worker_capacity", lambda target: 6)
     monkeypatch.setattr(bundle, "load", load)
     expected = InternalError if error and len(attempts) == 1 else ReachedWeightLoad
     with pytest.raises(expected):
         Decoder(tiny_bundle[-1], prefill_rows=rows, max_tokens=max_tokens, w8a8=True)
     assert observed == attempts
+
+
+def _header_of(kind, tiny_bundle):
+    header = bundle.read_header(tiny_bundle[-1])
+    if kind == "fp16":
+        return {**header, "quant": {}}
+    if kind == "group-128":
+        quant = {name: dict(q) for name, q in header["quant"].items()}
+        quant["ffn.w2"]["group"] = 128
+        return {**header, "quant": quant}
+    return header
+
+
+@pytest.mark.parametrize(
+    "kind,rows,w8a8,expected",
+    [
+        # By default, W8A8 wherever the bundle and the prefill allow it.
+        ("q4", "auto", None, True),
+        ("q4", 128, None, True),
+        ("q4", 1024, None, True),
+        ("q4", None, None, False),
+        ("fp16", "auto", None, False),
+        ("group-128", "auto", None, False),
+        ("q4", 64, None, "multiple of 128 rows, not prefill_rows=64; pass w8a8=False"),
+        # Opting out always runs the bundle's own prefill.
+        ("q4", "auto", False, False),
+        ("q4", 64, False, False),
+        ("fp16", "auto", False, False),
+        # Requiring W8A8 fails where the default would fall back.
+        ("q4", "auto", True, True),
+        ("q4", None, True, "unavailable: prefill_rows=None runs prompts through the decode"),
+        ("fp16", 256, True, "unavailable: the fp16 bundle has no Q4 projections"),
+        ("group-128", "auto", True, "unavailable: Q4 prefill requires signed int4 with 64-column groups for ffn.w2"),
+    ],
+)
+def test_w8a8_prefill_is_the_default_where_the_bundle_supports_it(tiny_bundle, kind, rows, w8a8, expected):
+    from decode import select_w8a8
+
+    header = _header_of(kind, tiny_bundle)
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=re.escape(expected)):
+            select_w8a8(header, rows, w8a8)
+    else:
+        assert select_w8a8(header, rows, w8a8) is expected
+
+
+@pytest.mark.parametrize(
+    "requested,capacity,expected",
+    [(None, 6, 6), (None, 4, 4), (None, 1, 1), (4, 6, 4), (4, 4, 4), (1, 4, 1), (6, 4, "1 to 4 workers"), (0, 6, "1 to 6 workers")],
+)
+def test_w8a8_prefill_workers_default_to_the_dsp_capacity(requested, capacity, expected):
+    from decode import prefill_worker_count
+
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            prefill_worker_count(requested, capacity)
+    else:
+        assert prefill_worker_count(requested, capacity) == expected
+
+
+@pytest.mark.parametrize("requested,capacity", [(None, 6), (None, 4), (3, 4), (6, 4)])
+def test_decoder_builds_the_w8a8_prefill_for_the_device_workers(tiny_bundle, monkeypatch, requested, capacity):
+    import decode
+    import prefill_int8
+    import tilelang.hexagon.runtime.session as sessions
+
+    built, asked = [], []
+
+    class ReachedSession(Exception):
+        pass
+
+    def session(kernels, **kwargs):
+        raise ReachedSession
+
+    monkeypatch.setattr(decode, "make_decode", lambda *args: "decode")
+    monkeypatch.setattr(prefill_int8, "make_prefill", lambda *args, workers, **kwargs: built.append(workers))
+    monkeypatch.setattr(sessions, "device_worker_capacity", lambda target: asked.append(target) or capacity)
+    monkeypatch.setattr(sessions, "Session", session)
+    if requested is not None and requested > capacity:
+        with pytest.raises(ValueError, match=f"1 to {capacity} workers"):
+            Decoder(tiny_bundle[-1], max_pos=256, max_tokens=256, prefill_workers=requested)
+        assert built == []
+        return
+    with pytest.raises(ReachedSession):
+        Decoder(tiny_bundle[-1], max_pos=256, max_tokens=256, prefill_workers=requested)
+    assert built == [capacity if requested is None else requested] and len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs,message",
+    [
+        ({"w8a8": False, "prefill_workers": 4}, "prefill_workers sets the W8A8 prefill's workers"),
+        ({"prefill_rows": None, "prefill_workers": 4}, "prefill_workers sets the W8A8 prefill's workers"),
+        ({"w8a8": False, "profile_prefill": True}, "phase profiling requires W8A8 prefill"),
+    ],
+)
+def test_decoder_rejects_w8a8_options_without_the_w8a8_prefill(tiny_bundle, monkeypatch, kwargs, message):
+    import tilelang.hexagon.runtime.session as sessions
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("a rejected decoder must not reach the device")
+
+    monkeypatch.setattr(sessions, "Session", unreachable)
+    monkeypatch.setattr(sessions, "device_worker_capacity", unreachable)
+    with pytest.raises(ValueError, match=message):
+        Decoder(tiny_bundle[-1], **kwargs)
+
+
+class _StopAtDecoder(Exception):
+    pass
+
+
+def _decoder_kwargs(monkeypatch, module, argv):
+    seen = {}
+
+    def decoder(*args, **kwargs):
+        seen.update(kwargs)
+        raise _StopAtDecoder
+
+    monkeypatch.setattr(module, "Decoder", decoder)
+    if hasattr(module, "Text"):
+        monkeypatch.setattr(
+            module,
+            "Text",
+            lambda *_: SimpleNamespace(encode=lambda text: [], tokenizer=SimpleNamespace(token_to_id=lambda token: 1), bos_token="<s>"),
+        )
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(_StopAtDecoder):
+        module.main()
+    return seen
+
+
+@pytest.mark.parametrize(
+    "flags,w8a8,workers",
+    [([], None, None), (["--no-w8a8"], False, None), (["--w8a8"], True, None), (["--workers", "4"], None, 4)],
+)
+@pytest.mark.parametrize("script", ["bench", "generate"])
+def test_cli_prefills_w8a8_by_default_on_the_device_workers(monkeypatch, script, flags, w8a8, workers):
+    import importlib
+
+    module = importlib.import_module(script)
+    argv = [f"{script}.py", "host", "device"] + (["checkpoint", "--prompt", "hi"] if script == "generate" else [])
+    kwargs = _decoder_kwargs(monkeypatch, module, argv + flags)
+    assert kwargs["w8a8"] is w8a8 and kwargs["prefill_workers"] == workers
+
+
+@pytest.mark.parametrize("script", ["bench", "generate"])
+def test_cli_w8a8_flags_exclude_each_other(monkeypatch, script, capsys):
+    import importlib
+
+    module = importlib.import_module(script)
+    argv = [f"{script}.py", "host", "device"] + (["checkpoint", "--prompt", "hi"] if script == "generate" else [])
+    monkeypatch.setattr(sys, "argv", argv + ["--w8a8", "--no-w8a8"])
+    with pytest.raises(SystemExit):
+        module.main()
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_ppl_still_scores_with_the_decode(monkeypatch, tmp_path):
+    import ppl
+
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("text")
+    kwargs = _decoder_kwargs(monkeypatch, ppl, ["ppl.py", "host", "device", "checkpoint", "--text", str(corpus)])
+    # Perplexity is the decode's, every token forced: no prefill, so no W8A8.
+    assert kwargs == {"prefill_rows": None}
+
+
+@pytest.mark.parametrize(
+    "w8a8,fp16,rows,workers,expected",
+    [
+        (True, False, 512, 6, "W8A8, 6 workers"),
+        (False, False, 128, None, "4-bit"),
+        (False, True, 256, None, "fp16"),
+        (False, False, None, None, "none"),
+    ],
+)
+def test_bench_reports_the_prefill_it_runs(w8a8, fp16, rows, workers, expected):
+    import bench
+
+    decoder = SimpleNamespace(w8a8=w8a8, fp16=fp16, prefill_rows=rows, prefill_workers=workers)
+    assert bench.prefill_name(decoder).startswith(expected)
 
 
 @pytest.mark.parametrize("n,count", [(511, 1), (512, 1), (513, 2), (1023, 2), (1024, 1), (1025, 2), (2049, 3)])
@@ -1766,8 +1958,9 @@ def test_token_batch_prefill_state_and_continuation(tiny_bundle, rows, tmp_path,
         error = (got - want).abs().amax()
         assert error <= tolerance * want.abs().amax().clamp_min(1e-8), float(error)
 
-    decoder = Decoder(path, max_pos=capacity, max_tokens=capacity, prefill_rows=rows, w8a8=True, profile_prefill=True)
+    decoder = Decoder(path, max_pos=capacity, max_tokens=capacity, prefill_rows=rows, profile_prefill=True)
     try:
+        assert decoder.w8a8 and decoder.prefill_workers == decoder.session.worker_capacity
 
         def hidden(rows):
             return torch.frombuffer(bytearray(decoder.batch_x.read(rows * c.dim * 4)), dtype=torch.float32).reshape(rows, c.dim)

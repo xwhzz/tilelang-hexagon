@@ -1,7 +1,8 @@
 """Perplexity of the bundle on the device: windows of WikiText-2 (BOS and 1023
 tokens of the text), each scored by the decode with every token forced
 (``Decoder.score``), the windows that ``quantize.py --eval`` scores on the
-host.
+host. Scoring builds no prefill kernel (`prefill_rows=None`), so neither
+the W8A8 prefill nor its opt-out applies: the perplexity is the decode's.
 
     python ppl.py <bundle> <bundle on the device> <checkpoint dir> --text wikitext2_test.txt --windows 40
 

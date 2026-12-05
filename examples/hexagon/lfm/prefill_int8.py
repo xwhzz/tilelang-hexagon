@@ -760,7 +760,11 @@ def flash(bf, fa, ai, base, valid, group: int, heads: int, nw: int, max_pos: int
         flash_stamp(clock, "attention wait")
 
 
-def make_prefill(c, shapes, tb, max_pos, max_tokens, *, workers=6, profile=False, adaptive=False):
+def make_prefill(c, shapes, tb, max_pos, max_tokens, *, workers, profile=False, adaptive=False):
+    """The prefill of `tb`-row token batches on a cooperative grid of
+    `workers` programs. Any count from 1 lowers; the grid runs only when the
+    DSP holds them all at once (Session.worker_capacity, which the Decoder
+    defaults to)."""
     if not is_lfm2(c) or c.head_dim != B or c.heads * B != c.dim or c.heads % c.kv_heads:
         raise ValueError("token-batch prefill requires LFM2 with 64-wide heads")
     if tb <= 0 or tb % ATT or max_pos <= 0 or max_pos % KEYS or max_tokens < 1 or workers < 1:
