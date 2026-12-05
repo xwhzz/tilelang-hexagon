@@ -86,6 +86,8 @@ _INOUT = 5  # (shared byte offset in the inline input and output blocks, size)
 
 # Agent operations.
 _OP_CLOSE, _OP_RUN, _OP_SHUTDOWN, _OP_ALLOC, _OP_FREE, _OP_WRITE, _OP_READ, _OP_LOAD, _OP_TIMING, _OP_PIPELINE = range(10)
+# 10 is sequence.OP_SEQUENCE.
+_OP_WORKER_CAPACITY = 11
 
 # A pipeline's turn word (the skel's tl_turn_wait): a stage that fails leaves
 # it, and the stages waiting for their turns give up with this status.
@@ -114,6 +116,7 @@ def gen_idl(iface: str) -> str:
         "   AEEResult pipeline(in int32 kernel, in sequence<int32> args, in int32 steps, in int32 stage, in int32 stages, in int32 turn);\n"
         "   AEEResult sync(in int32 fd, in uint32 offset, in uint32 size, in int32 writeback);\n"
         "   AEEResult release(in int32 fd);\n"
+        "   AEEResult worker_capacity(rout int32 workers);\n"
         "};\n"
     )
 
@@ -241,7 +244,7 @@ def _kernel_args(plans) -> str:
 def _skel_headers(iface: str) -> str:
     return (
         "#include <AEEStdErr.h>\n#include <HAP_mem.h>\n#include <qurt.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <type_traits>\n"
-        f'#include "{iface}.h"\n\n' + fastrpc.SKEL_INCLUDES
+        f'#include "{iface}.h"\n\n' + fastrpc.SKEL_INCLUDES + "#include <tl_templates/hexagon/worker_capacity.h>\n"
     )
 
 
@@ -349,6 +352,13 @@ AEEResult {iface}_close(remote_handle64 h) {{
   (void)h;
   while (tl_session_nmaps > 0) {{ HAP_mmap_put(tl_session_maps[tl_session_nmaps - 1].fd); --tl_session_nmaps; }}
   return tl_session_dispatch_close();
+}}
+
+// The worker pool's capacity on this DSP (worker_capacity.h), for the host.
+AEEResult {iface}_worker_capacity(remote_handle64 h, int32* workers) {{
+  (void)h;
+  *workers = tl_num_workers();
+  return AEE_SUCCESS;
 }}
 
 AEEResult {iface}_sync(remote_handle64 h, int32 fd, uint32 offset, uint32 size, int32 writeback) {{
@@ -648,6 +658,12 @@ static int serve(int cli, unsigned char op, int* running) {{
     return reply(cli, status, g_outputs, status == 0 ? out_bytes : 0);
   }}
   if (op == {_OP_TIMING}) return write_full(cli, &g_last_run_ns, 8);
+  if (op == {_OP_WORKER_CAPACITY}) {{
+    // Every process of the session runs on the same DSP. 0 on failure.
+    int32_t workers = 0;
+    if ({iface}_worker_capacity(g_handles[0], &workers) != AEE_SUCCESS || workers < 1) workers = 0;
+    return write_full(cli, &workers, 4);
+  }}
   if (op == {_OP_PIPELINE}) {{
     int32_t head[2];  // stages, steps
     if (read_full(cli, head, sizeof(head)) || head[0] < 1 || head[0] > g_processes) return 1;
@@ -1215,6 +1231,7 @@ class Session:
 
         self._closed = True
         self._allocations = {}
+        self._worker_capacity = None
         self._buffer_generations = {}
         ready_timeout = _timeout_seconds(ready_timeout, "ready_timeout")
         if ready_timeout > ((1 << 31) - 1) / 1000:
@@ -1263,6 +1280,21 @@ class Session:
     def domain(self) -> int:
         """The FastRPC domain of the DSP the session runs on."""
         return self._domain
+
+    @property
+    def worker_capacity(self) -> int:
+        """How many workers a kernel's grid can run at once on the session's
+        DSP: its HW threads, at most its 128-byte HVX contexts (``tl_num_workers``
+        in worker.h). A cooperative grid of more programs fails with
+        ``TL_ERR_GRID``. Asked of the device once, then cached."""
+        if getattr(self, "_worker_capacity", None) is None:
+            with self._exchange():
+                self._sock.sendall(bytes([_OP_WORKER_CAPACITY]))
+                (workers,) = struct.unpack("<i", self._recv(4))
+            if workers < 1:
+                raise RuntimeError("Hexagon session: the DSP did not report its worker capacity")
+            self._worker_capacity = workers
+        return self._worker_capacity
 
     # ---- lifecycle --------------------------------------------------------
     def _start(self, ready_timeout: float) -> None:
@@ -1651,3 +1683,26 @@ class Session:
         if not results:
             return None
         return results[0] if len(results) == 1 else results
+
+
+# The worker capacity of each DSP asked so far, by (HLOS, architecture,
+# device, domain): the hardware does not change while a process runs.
+_WORKER_CAPACITIES: dict[tuple, int] = {}
+
+
+def device_worker_capacity(target="hexagon", *, serial: str | None = None, domain: int | None = None) -> int:
+    """The :attr:`Session.worker_capacity` of the DSP a session of ``target``
+    on this device and ``domain`` would run on, for sizing kernels before
+    building the session that runs them. The first call for a DSP opens a
+    session of no kernels to ask it; later calls return the answer."""
+    from tilelang.backend.target import determine_target
+    from tilelang.hexagon.target import hexagon_arch
+
+    from .config import check_domain, device_serial, domain_id, hlos
+
+    target = determine_target(target, return_object=True)
+    key = (hlos(), hexagon_arch(target), serial or device_serial(), domain_id() if domain is None else check_domain(domain))
+    if key not in _WORKER_CAPACITIES:
+        with Session([], target=target, serial=serial, domain=domain) as probe:
+            _WORKER_CAPACITIES[key] = probe.worker_capacity
+    return _WORKER_CAPACITIES[key]
