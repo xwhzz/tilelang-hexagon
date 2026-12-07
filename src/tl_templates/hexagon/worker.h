@@ -24,10 +24,9 @@
 #include <tl_templates/hexagon/common.h>
 #include <tl_templates/hexagon/session_state.h>
 #include <tl_templates/hexagon/vtcm.h>
+#include <tl_templates/hexagon/worker_capacity.h>
 #include <type_traits>
 
-// QuRT's cross-target array capacity, not the current device's worker count.
-static constexpr int TL_MAX_WORKERS = QURT_MAX_HTHREAD_LIMIT;
 // 64 KiB a worker: a megakernel's program body and the out-of-line GEMMs it
 // calls take tens of KiB of frames.
 #define TL_WORKER_STACK_SZ (64 * 1024)
@@ -37,30 +36,6 @@ static constexpr int TL_MAX_WORKERS = QURT_MAX_HTHREAD_LIMIT;
 // failing worker, so a per-worker device failure (e.g. HMX enable) propagates
 // to the kernel entry and the host.
 typedef int (*tl_worker_fn)(void *ctx, int wid, int nw);
-
-// Hardware configuration, not currently free resources. Dispatch and pool
-// creation are serial, so cache once per Session. If either query is
-// unavailable, use only the calling thread; this fallback does not claim a
-// detected HVX unit.
-TL_HEXAGON_SESSION_STATE int tl_worker_capacity;
-static inline int tl_num_workers(void) {
-  int &workers = tl_worker_capacity;
-  if (workers)
-    return workers;
-  qurt_sysenv_max_hthreads_t h;
-  if (qurt_sysenv_get_max_hw_threads(&h) != QURT_EOK || !h.max_hthreads)
-    return workers = 1;
-  int units = qurt_hvx_get_units();
-  unsigned int contexts = units > 0 ? ((unsigned int)units >> 8) & 255u : 0u;
-  if (!contexts)
-    return workers = 1;
-  unsigned int n = h.max_hthreads;
-  if (n > contexts)
-    n = contexts;
-  if (n > TL_MAX_WORKERS)
-    n = TL_MAX_WORKERS;
-  return workers = (int)n;
-}
 
 // Persistent pool: workers 1..tl_num_workers()-1 are spawned once; each blocks
 // on its `go` semaphore until the dispatcher releases it for a job, runs the

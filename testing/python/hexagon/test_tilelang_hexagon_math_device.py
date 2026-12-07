@@ -3,6 +3,7 @@
 Vector min and max, which are exact, are checked here as well.
 """
 
+import functools
 import os
 
 import pytest
@@ -37,38 +38,53 @@ def _inputs(torch, lo, hi):
     return torch.linspace(lo, hi, LANES, dtype=torch.float64)
 
 
+@functools.lru_cache(maxsize=None)
+def _math_results(dtype, fast):
+    """Every function of CASES (or, `fast`, of FAST) at once: one kernel, one
+    row of the input and output each, built and run once per (dtype, fast).
+    Returns {fn: (x, result)}; each test checks its own function's row."""
+    import torch
+
+    fns = sorted(FAST if fast else CASES)
+    ops = [getattr(T, fn) for fn in fns]
+    rows = len(fns)
+
+    @T.prim_func
+    def math(A: T.Tensor((rows, LANES), dtype), B: T.Tensor((rows, LANES), dtype)):
+        with T.Kernel(1):
+            for i, op in enumerate(ops):
+                for j in T.Parallel(LANES):
+                    B[i, j] = op(A[i, j])
+
+    x = torch.stack([_inputs(torch, *(CASES[fn][2] if dtype == "float32" else CASES[fn][3])).to(getattr(torch, dtype)) for fn in fns])
+    kernel = tilelang.compile(math, out_idx=[1], target="hexagon", pass_configs={"tl.enable_fast_math": True} if fast else None)
+    try:
+        result = kernel(x)
+    finally:
+        kernel.adapter.close()
+    return {fn: (x[i], result[i]) for i, fn in enumerate(fns)}
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
 @pytest.mark.parametrize("fn", sorted(CASES))
 def test_math_matches_torch(fn, dtype):
     import torch
 
-    ref, fp32_bound, fp32_range, fp16_range = CASES[fn]
-    op = getattr(T, fn)
-
-    @T.prim_func
-    def math(A: T.Tensor((LANES,), dtype), B: T.Tensor((LANES,), dtype)):
-        with T.Kernel(1):
-            for j in T.Parallel(LANES):
-                B[j] = op(A[j])
-
-    kernel = tilelang.compile(math, out_idx=[1], target="hexagon")
-    try:
-        x = _inputs(torch, *(fp32_range if dtype == "float32" else fp16_range)).to(getattr(torch, dtype))
-        expected = getattr(torch, ref)(x.double())
-        absolute = (kernel(x).double() - expected).abs()
-        # Near a zero of the function relative error is ill-conditioned, so
-        # bound the absolute error there.
-        near_zero = expected.abs() < 1e-3
-        relative = absolute[~near_zero] / expected[~near_zero].abs()
-        # fp16 results round once: half an fp16 ulp on top of the fp32 error.
-        bound = fp32_bound if dtype == "float32" else 2.0**-11 + fp32_bound
-        print(
-            f"{fn:8s} {dtype}: max rel {relative.max().item():.3g}, max abs near 0 {absolute[near_zero].max().item() if near_zero.any() else 0:.3g}"
-        )
-        assert relative.max().item() <= bound
-        assert not near_zero.any() or absolute[near_zero].max().item() <= 1e-5
-    finally:
-        kernel.adapter.close()
+    ref, fp32_bound, _, _ = CASES[fn]
+    x, result = _math_results(dtype, False)[fn]
+    expected = getattr(torch, ref)(x.double())
+    absolute = (result.double() - expected).abs()
+    # Near a zero of the function relative error is ill-conditioned, so
+    # bound the absolute error there.
+    near_zero = expected.abs() < 1e-3
+    relative = absolute[~near_zero] / expected[~near_zero].abs()
+    # fp16 results round once: half an fp16 ulp on top of the fp32 error.
+    bound = fp32_bound if dtype == "float32" else 2.0**-11 + fp32_bound
+    print(
+        f"{fn:8s} {dtype}: max rel {relative.max().item():.3g}, max abs near 0 {absolute[near_zero].max().item() if near_zero.any() else 0:.3g}"
+    )
+    assert relative.max().item() <= bound
+    assert not near_zero.any() or absolute[near_zero].max().item() <= 1e-5
 
 
 @pytest.mark.parametrize("lanes", [1, 64])
@@ -161,38 +177,26 @@ FAST_FP16 = {
 def test_fast_math_matches_torch(fn, dtype):
     import torch
 
-    ref, _, fp32_range, fp16_range = CASES[fn]
+    ref = CASES[fn][0]
     kind, bound = FAST[fn]
     qf16 = dtype == "float16" and fn in FAST_FP16
     if qf16:
         kind, bound = FAST_FP16[fn]
-    op = getattr(T, fn)
-
-    @T.prim_func
-    def math(A: T.Tensor((LANES,), dtype), B: T.Tensor((LANES,), dtype)):
-        with T.Kernel(1):
-            for j in T.Parallel(LANES):
-                B[j] = op(A[j])
-
-    kernel = tilelang.compile(math, out_idx=[1], target="hexagon", pass_configs={"tl.enable_fast_math": True})
-    try:
-        x = _inputs(torch, *(fp32_range if dtype == "float32" else fp16_range)).to(getattr(torch, dtype))
-        expected = getattr(torch, ref)(x.double())
-        absolute = (kernel(x).double() - expected).abs()
-        # fp16 results computed in fp32 round once: half an fp16 ulp more.
-        rounding = 0.0 if dtype == "float32" or qf16 else 2.0**-11
-        if kind == "abs":
-            error = absolute.max().item()
-            limit = bound + rounding
-        else:
-            near_zero = expected.abs() < 1e-3
-            error = (absolute[~near_zero] / expected[~near_zero].abs()).max().item()
-            limit = bound + rounding
-            assert not near_zero.any() or absolute[near_zero].max().item() <= 1e-4
-        print(f"{fn:8s} {dtype} fast: max {kind} {error:.3g}")
-        assert error <= limit
-    finally:
-        kernel.adapter.close()
+    x, result = _math_results(dtype, True)[fn]
+    expected = getattr(torch, ref)(x.double())
+    absolute = (result.double() - expected).abs()
+    # fp16 results computed in fp32 round once: half an fp16 ulp more.
+    rounding = 0.0 if dtype == "float32" or qf16 else 2.0**-11
+    if kind == "abs":
+        error = absolute.max().item()
+        limit = bound + rounding
+    else:
+        near_zero = expected.abs() < 1e-3
+        error = (absolute[~near_zero] / expected[~near_zero].abs()).max().item()
+        limit = bound + rounding
+        assert not near_zero.any() or absolute[near_zero].max().item() <= 1e-4
+    print(f"{fn:8s} {dtype} fast: max {kind} {error:.3g}")
+    assert error <= limit
 
 
 @pytest.mark.parametrize("fast", [False, True])

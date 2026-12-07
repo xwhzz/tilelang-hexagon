@@ -26,6 +26,12 @@ DSP runs at about 2.06 GHz under a session's clock vote. MB and GB are 10^6 and
 The decode runs at 96-98% of the DMA roofline. The prefill's GEMM phases are
 close to the HMX limit; most of what remains is HVX work that HMX waits for.
 
+The prefill in this record is the 4-bit one (`prefill.py`, w4a16). The
+example's default prefill of a group-64 Q4 bundle is now the token-batch
+W8A8 kernel (`prefill_int8.py`, pp1024 13897-13952 t/s on this phone, see
+the [README](README.md#token-batch-w8a8-prefill)); `--no-w8a8` runs the
+4-bit prefill measured here.
+
 The model card measures NexaML on a ROG Phone 9 Pro, which has the same chip,
 with a 1K-token prompt and 100 new tokens, and does not say how it times
 them. LFM2.5-1.2B has LFM2-1.2B's architecture and other weights. Against

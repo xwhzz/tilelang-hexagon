@@ -497,7 +497,8 @@ def test_global_vtcm_buffers_must_fit_with_the_arenas(arch):
     def big(A: T.Tensor((4, 64), "float32"), B: T.Tensor((4, 64), "float32")):
         with T.Kernel(4, num_workers=4) as w:
             g = T.alloc_global((1024, 1024, 2), "float32", scope="global.vtcm")
-            s = T.alloc_shared((64,), "float32")
+            # Over KeepScalarBuffersOnStack's size cap: s stays in the arena.
+            s = T.alloc_shared((512,), "float32")
             for j in T.Parallel(64):
                 s[j] = A[w, j]
             for j in T.Parallel(64):

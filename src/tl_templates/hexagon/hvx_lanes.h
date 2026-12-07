@@ -143,7 +143,8 @@ template <int B> TL_DEVICE HVX_Vector tl_hvx_replicate_control() {
 
 // Lane group i of `x` (at most one register), the G lanes from lane i * G,
 // repeated over an N-lane vector: a rotate brings the group to lane 0, and the
-// delta network copies it over the register. G = 1 broadcasts lane i.
+// delta network copies it over the register. G = 1 broadcasts lane i. The
+// rotate is modulo the register: i past its last group wraps around.
 template <int N, int G, typename T, int M>
 TL_DEVICE vec_type<T, N> tl_hvx_broadcast_lane(const vec_type<T, M> &x, int i) {
   static_assert(M * sizeof(T) <= 128, "one register at most");
@@ -193,25 +194,304 @@ TL_DEVICE vec_type<T, N> tl_hvx_load_replicate(const T *p) {
   return out;
 }
 
-// An N-lane vector (at most two registers) of the N / K elements at p, each
+// 128 halfword lanes, each element repeated an even number of times: the
+// even and the odd lanes hold the same 64 values, `dealt`, the register before
+// the last shuffle. The dealt-order operations (tl_hvx_dealt_h128) use it for
+// both halves; everything else sees the logical vec_type.
+struct tl_hvx_repeat_h128 : vec_type<int16_t, 128> {
+  HVX_Vector dealt;
+};
+
+template <int K, int N, typename T> struct tl_hvx_repeat_type {
+  using type = vec_type<T, N>;
+};
+template <int K> struct tl_hvx_repeat_type<K, 128, int16_t> {
+  using type = std::conditional_t<K % 2 == 0, tl_hvx_repeat_h128,
+                                  vec_type<int16_t, 128>>;
+};
+
+// An N-lane vector of the N / K elements at p, each
 // repeated K times: lane l is p[l / K]. Shuffling a register with itself
 // repeats each of its chunks twice, so log2(K) shuffles repeat each element
 // K times.
 template <int K, int N, bool Aligned, typename T>
-TL_DEVICE vec_type<T, N> tl_hvx_load_repeat(const T *p) {
+TL_DEVICE typename tl_hvx_repeat_type<K, N, T>::type
+tl_hvx_load_repeat(const T *p) {
   constexpr int B = static_cast<int>(sizeof(T));
-  static_assert(K >= 2 && (K & (K - 1)) == 0 && N % K == 0 && N * B <= 256,
-                "K a power of two, two registers at most");
+  static_assert(K >= 2 && (K & (K - 1)) == 0 && N % K == 0 &&
+                    (N * B <= 256 || (N * B == 512 && K == 4)),
+                "the repeated window must fit its register shuffles");
   HVX_Vector v = tl_hvx_load_window<N / K * B, Aligned>(p);
-  HVX_VectorPair w;
+  if constexpr (N * B == 512) {
+    HVX_VectorPair twice = Q6_W_vshuff_VVR(v, v, -B);
+    HVX_Vector low = Q6_V_lo_W(twice), high = Q6_V_hi_W(twice);
+    HVX_VectorPair parts[2] = {Q6_W_vshuff_VVR(low, low, -2 * B),
+                               Q6_W_vshuff_VVR(high, high, -2 * B)};
+    vec_type<T, N> out;
+    __builtin_memcpy(&out, parts, sizeof(out));
+    return out;
+  } else {
+    HVX_VectorPair w;
+    HVX_Vector last = v;
 #pragma clang loop unroll(full)
-  for (int chunk = B; chunk < K * B; chunk *= 2) {
-    w = Q6_W_vshuff_VVR(v, v, -chunk);
-    v = Q6_V_lo_W(w);
+    for (int chunk = B; chunk < K * B; chunk *= 2) {
+      last = v;
+      w = Q6_W_vshuff_VVR(v, v, -chunk);
+      v = Q6_V_lo_W(w);
+    }
+    typename tl_hvx_repeat_type<K, N, T>::type out;
+    __builtin_memcpy(&out, &w, N * B);
+    if constexpr (std::is_same_v<decltype(out), tl_hvx_repeat_h128>)
+      out.dealt = last;
+    return out;
+  }
+}
+
+// Scalar reads also handle the high nibble of an odd logical index.
+template <typename T, typename Index>
+TL_DEVICE T tl_load_nibble(const T *data, Index i) {
+  int n = (static_cast<uint8_t>(data[i / 2]) >> (4 * (i & 1))) & 15;
+  if constexpr (std::is_signed_v<T>)
+    n = (n ^ 8) - 8;
+  return static_cast<T>(n);
+}
+
+template <int N, typename T>
+TL_DEVICE vec_type<T, N> tl_hvx_unpack4(const vec_type<T, N / 2> &packed) {
+  HVX_Vector x = Q6_V_vzero();
+  __builtin_memcpy(&x, &packed, N / 2);
+  HVX_Vector mask = Q6_Vb_vsplat_R(15);
+  HVX_Vector lo = Q6_V_vand_VV(x, mask);
+  HVX_Vector hi = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(x, 4), mask);
+  HVX_VectorPair halves = Q6_W_vshuff_VVR(hi, lo, -1);
+  if constexpr (std::is_signed_v<T>) {
+    HVX_Vector sign = Q6_Vb_vsplat_R(8);
+    auto extend = [&](HVX_Vector v) {
+      return Q6_Vb_vsub_VbVb(Q6_V_vxor_VV(v, sign), sign);
+    };
+    halves =
+        Q6_W_vcombine_VV(extend(Q6_V_hi_W(halves)), extend(Q6_V_lo_W(halves)));
   }
   vec_type<T, N> out;
-  __builtin_memcpy(&out, &w, N * B);
+  __builtin_memcpy(&out, &halves, N);
   return out;
+}
+
+// 128 halfword lanes held as their even lanes and their odd lanes, one
+// register each: the order in which vlut16 and the byte multiplies produce
+// halfwords, and from which vshuffo takes high bytes back to logical order.
+// Lane-wise arithmetic keeps this order, so a map that widens nibbles,
+// computes in 16 bits and narrows to bytes needs no shuffle between them. Any
+// other use converts to a logical-order vec_type (one vshuff); a logical
+// operand converts the other way (one vdeal, hoisted out of loops when it is
+// invariant, such as a splat or a repeated window).
+struct tl_hvx_dealt_h128 {
+  using vec = vec_type<int16_t, 128>;
+  HVX_Vector even, odd;
+
+  static __attribute__((always_inline)) tl_hvx_dealt_h128 from(const vec &x) {
+    HVX_VectorPair pair;
+    __builtin_memcpy(&pair, &x, sizeof(pair));
+    HVX_VectorPair dealt = Q6_W_vdeal_VVR(Q6_V_hi_W(pair), Q6_V_lo_W(pair), -2);
+    return {Q6_V_lo_W(dealt), Q6_V_hi_W(dealt)};
+  }
+  static __attribute__((always_inline)) tl_hvx_dealt_h128
+  from(const tl_hvx_repeat_h128 &x) {
+    return {x.dealt, x.dealt};
+  }
+  __attribute__((always_inline)) vec logical() const {
+    HVX_VectorPair pair = Q6_W_vshuff_VVR(odd, even, -2);
+    vec out;
+    __builtin_memcpy(&out, &pair, sizeof(out));
+    return out;
+  }
+  __attribute__((always_inline)) operator vec() const { return logical(); }
+  template <typename U>
+  __attribute__((always_inline)) explicit operator vec_type<U, 128>() const {
+    return vec_type<U, 128>(logical());
+  }
+};
+
+// A logical-order operand: vec_type<int16_t, 128>, or a type derived from it
+// that knows its dealt registers (tl_hvx_repeat_h128).
+template <typename V>
+using tl_if_h128 =
+    std::enable_if_t<std::is_base_of_v<vec_type<int16_t, 128>, V>, int>;
+
+// Each half is a whole register of 64 lanes: the vec_type operators apply.
+#define TL_DEALT_BINOP(op)                                                     \
+  TL_DEVICE tl_hvx_dealt_h128 operator op(const tl_hvx_dealt_h128 &a,          \
+                                          const tl_hvx_dealt_h128 &b) {        \
+    using h = vec_type<int16_t, 64>;                                           \
+    h ae, ao, be, bo;                                                          \
+    __builtin_memcpy(&ae, &a.even, 128);                                       \
+    __builtin_memcpy(&ao, &a.odd, 128);                                        \
+    __builtin_memcpy(&be, &b.even, 128);                                       \
+    __builtin_memcpy(&bo, &b.odd, 128);                                        \
+    h e = ae op be, o = ao op bo;                                              \
+    tl_hvx_dealt_h128 out;                                                     \
+    __builtin_memcpy(&out.even, &e, 128);                                      \
+    __builtin_memcpy(&out.odd, &o, 128);                                       \
+    return out;                                                                \
+  }                                                                            \
+  template <typename V, tl_if_h128<V> = 0>                                     \
+  TL_DEVICE tl_hvx_dealt_h128 operator op(const tl_hvx_dealt_h128 &a,          \
+                                          const V &b) {                        \
+    return a op tl_hvx_dealt_h128::from(b);                                    \
+  }                                                                            \
+  template <typename V, tl_if_h128<V> = 0>                                     \
+  TL_DEVICE tl_hvx_dealt_h128 operator op(const V &a,                          \
+                                          const tl_hvx_dealt_h128 &b) {        \
+    return tl_hvx_dealt_h128::from(a) op b;                                    \
+  }
+TL_DEALT_BINOP(+)
+TL_DEALT_BINOP(-)
+TL_DEALT_BINOP(*)
+TL_DEALT_BINOP(&)
+TL_DEALT_BINOP(|)
+TL_DEALT_BINOP(^)
+TL_DEALT_BINOP(<<)
+TL_DEALT_BINOP(>>)
+#undef TL_DEALT_BINOP
+
+// Other lane-wise functions take the logical order.
+TL_DEVICE vec_type<int16_t, 128> tl_vec_min(const tl_hvx_dealt_h128 &a,
+                                            const vec_type<int16_t, 128> &b) {
+  return tl_vec_min(a.logical(), b);
+}
+TL_DEVICE vec_type<int16_t, 128> tl_vec_min(const vec_type<int16_t, 128> &a,
+                                            const tl_hvx_dealt_h128 &b) {
+  return tl_vec_min(a, b.logical());
+}
+TL_DEVICE vec_type<int16_t, 128> tl_vec_max(const tl_hvx_dealt_h128 &a,
+                                            const vec_type<int16_t, 128> &b) {
+  return tl_vec_max(a.logical(), b);
+}
+TL_DEVICE vec_type<int16_t, 128> tl_vec_max(const vec_type<int16_t, 128> &a,
+                                            const tl_hvx_dealt_h128 &b) {
+  return tl_vec_max(a, b.logical());
+}
+
+// Each word of a panel register holds eight nibbles from one row: columns
+// 2b and 2b + 1 in byte b. Interleave the low and high nibbles of each byte
+// into the logical byte order of the first (high = 0) or second group of four
+// columns of each row, then look up their signed or unsigned halfword values:
+// vlut16 returns the even and the odd lanes (tl_hvx_dealt_h128). The selector
+// is separate so that adjacent windows share the register and its shuffles.
+// A nonzero `shift` looks up the values shifted left by it, for free.
+template <typename T>
+TL_DEVICE tl_hvx_dealt_h128 tl_hvx_load_widened_nibbles(const T *base, int high,
+                                                        int shift = 0) {
+  struct Table {
+    int16_t values[64]{};
+    constexpr Table() {
+      for (int i = 0; i < 64; ++i) {
+        int code = (i / 2) & 15;
+        values[i] = std::is_signed_v<T> ? (code ^ 8) - 8 : code;
+      }
+    }
+  };
+  alignas(128) static constexpr Table table{};
+  HVX_Vector lut = *reinterpret_cast<const HVX_Vector *>(&table);
+  if (shift)
+    lut = Q6_Vh_vasl_VhR(lut, shift);
+  // vlut16 reads the low four bits of each index byte.
+  HVX_Vector low = *reinterpret_cast<const HVX_Vector *>(base);
+  HVX_Vector top = Q6_Vuh_vlsr_VuhR(low, 4);
+  // Columns 0, 1, 4, 5 and 2, 3, 6, 7 of each row, then 0-3 or 4-7.
+  HVX_Vector even = Q6_Vb_vshuffe_VbVb(top, low);
+  HVX_Vector odd = Q6_Vb_vshuffo_VbVb(top, low);
+  HVX_Vector index =
+      high ? Q6_Vh_vshuffo_VhVh(odd, even) : Q6_Vh_vshuffe_VhVh(odd, even);
+  HVX_VectorPair lanes = Q6_Wh_vlut16_VbVhR_nomatch(index, lut, 0);
+  return {Q6_V_lo_W(lanes), Q6_V_hi_W(lanes)};
+}
+
+// The high bytes of even and odd lanes, interleaved back into lane order.
+template <typename Byte>
+TL_DEVICE vec_type<Byte, 128> tl_hvx_high_bytes(const tl_hvx_dealt_h128 &x) {
+  static_assert(sizeof(Byte) == 1);
+  HVX_Vector packed = Q6_Vb_vshuffo_VbVb(x.odd, x.even);
+  vec_type<Byte, 128> out;
+  __builtin_memcpy(&out, &packed, sizeof(out));
+  return out;
+}
+
+// The bytes of (a * b + 128) >> 8, from a128 = a * 128 (a a value of at most
+// eight bits, in [-128, 255]) and any int16 b. vmpy:<<1:rnd:sat rounds the high
+// halfword of 2 * a128 * b = 256 * a * b: (256ab + 2^15) >> 16 equals
+// (ab + 128) >> 8 and never saturates (|256ab| <= 2^31 - 2^23). Its low byte is
+// the byte of the int16 arithmetic, which wraps the same value modulo 2^16.
+// One multiply per register and no add.
+template <typename Byte>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_mul_round_high_bytes(const tl_hvx_dealt_h128 &a128,
+                            const tl_hvx_dealt_h128 &b) {
+  static_assert(sizeof(Byte) == 1);
+  HVX_Vector even = Q6_Vh_vmpy_VhVh_s1_rnd_sat(a128.even, b.even);
+  HVX_Vector odd = Q6_Vh_vmpy_VhVh_s1_rnd_sat(a128.odd, b.odd);
+  HVX_Vector packed = Q6_Vb_vshuffe_VbVb(odd, even);
+  vec_type<Byte, 128> out;
+  __builtin_memcpy(&out, &packed, sizeof(out));
+  return out;
+}
+template <typename Byte, typename V, tl_if_h128<V> = 0>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_mul_round_high_bytes(const tl_hvx_dealt_h128 &a128, const V &b) {
+  return tl_hvx_mul_round_high_bytes<Byte>(a128, tl_hvx_dealt_h128::from(b));
+}
+template <typename Byte, typename V, tl_if_h128<V> = 0>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_mul_round_high_bytes(const V &a128, const tl_hvx_dealt_h128 &b) {
+  return tl_hvx_mul_round_high_bytes<Byte>(tl_hvx_dealt_h128::from(a128), b);
+}
+template <typename Byte>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_mul_round_high_bytes(const vec_type<int16_t, 128> &a128,
+                            const vec_type<int16_t, 128> &b) {
+  static_assert(sizeof(Byte) == 1);
+  HVX_VectorPair a, c;
+  __builtin_memcpy(&a, &a128, sizeof(a));
+  __builtin_memcpy(&c, &b, sizeof(c));
+  HVX_Vector lo = Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(a), Q6_V_lo_W(c));
+  HVX_Vector hi = Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_hi_W(a), Q6_V_hi_W(c));
+  HVX_Vector packed = Q6_Vb_vpacke_VhVh(hi, lo);
+  vec_type<Byte, 128> out;
+  __builtin_memcpy(&out, &packed, sizeof(out));
+  return out;
+}
+
+template <typename Byte, typename Halfword>
+TL_DEVICE vec_type<Byte, 128>
+tl_hvx_high_bytes(const vec_type<Halfword, 128> &x) {
+  static_assert(sizeof(Byte) == 1 && sizeof(Halfword) == 2);
+  HVX_VectorPair pair;
+  __builtin_memcpy(&pair, &x, sizeof(pair));
+  HVX_Vector packed = Q6_Vb_vpacko_VhVh(Q6_V_hi_W(pair), Q6_V_lo_W(pair));
+  vec_type<Byte, 128> out;
+  __builtin_memcpy(&out, &packed, sizeof(out));
+  return out;
+}
+
+// Four consecutive elements per group. Nibbles occupy one half of each
+// 32-bit lane. A byte-panel row instead supplies a word from each register.
+template <int Bits, int N, typename T>
+TL_DEVICE auto tl_hvx_load_groups(const T *p) {
+  if constexpr (Bits == 4) {
+    int high = reinterpret_cast<uintptr_t>(p) & 2;
+    HVX_Vector v = tl_hvx_load_window<N, true>(p - high);
+    v = Q6_Vuw_vlsr_VuwR(v, high * 8);
+    HVX_Vector halves = Q6_Vh_vpacke_VwVw(v, v);
+    vec_type<T, N / 2> packed;
+    __builtin_memcpy(&packed, &halves, N / 2);
+    return packed;
+  } else {
+    vec_type<T, N> out;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < N / 4; ++i)
+      __builtin_memcpy(reinterpret_cast<char *>(&out) + i * 4, p + i * 128, 4);
+    return out;
+  }
 }
 
 // An N-lane vector (at most two registers) of two runs of N / 2 elements, at

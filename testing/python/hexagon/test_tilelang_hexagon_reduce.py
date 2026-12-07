@@ -750,9 +750,10 @@ def test_short_rows_match_torch(op):
     _check(op, (8, 20), 1, "float32", "float32")
 
 
+# The row tail is independent of the op: two ops per row count, every op at
+# least once, and an accumulating and an extremum op on the multi-block case.
 @DEVICE
-@pytest.mark.parametrize("op", ["sum", "max", "min", "absmax"])
-@pytest.mark.parametrize("rows", [1, 7, 70])
+@pytest.mark.parametrize("op,rows", [("sum", 1), ("min", 1), ("max", 7), ("absmax", 7), ("sum", 70), ("max", 70)])
 def test_partial_row_blocks_match_torch(op, rows):
     # A block is 32 fp32 rows; 70 = 2 blocks + 6 rows, and a 1-row block folds
     # within one register.
@@ -799,7 +800,8 @@ def _make_vector(op, n, src_dtype, dst_dtype):
 def test_a_vector_is_one_row():
     source = _source(_make_vector("sum", 300, "float32", "float32"))
     assert (
-        "tl_hvx_reduce_rows<TL_REDUCE_SUM, float, false>((&(((float*)dst)[0])), (&(((float*)src)[0])), 1, 300, 300, 1, (bool)1);" in source
+        # dst, read as a scalar, is on the stack (KeepScalarBuffersOnStack).
+        "tl_hvx_reduce_rows<TL_REDUCE_SUM, float, false>((&(dst[0])), (&(src[0])), 1, 300, 300, 1, (bool)1);" in source
     )
 
 

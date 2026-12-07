@@ -58,12 +58,34 @@ def _inputs():
     all_half = np.arange(65536, dtype=np.uint16).view(np.float16)
     halves = []
     for lo, hi in [(-9, 10), (-13, 15), (-8, 8)]:
-        selected = all_half[np.isfinite(all_half) & (all_half >= lo) & (all_half <= hi)]
+        # Sigmoid stays bounded over the entire real line, including both infinities.
+        selected = all_half if lo == -8 else all_half[np.isfinite(all_half) & (all_half >= lo) & (all_half <= hi)]
         device = np.linspace(lo, hi, 4096, dtype=np.float64).astype(np.float16)
         values = np.concatenate([selected, device])
         np.random.default_rng(79).shuffle(values)
         halves.append(np.pad(values, (0, (-len(values)) % 64)).astype("<f2"))
     return log, halves
+
+
+# The Q15 table of tl_hvx_sigmoid_fast_vhf: sigmoid(-k/4) for k = 0..31.
+SIGMOID_Q15 = [16384, 14341, 12361, 10499, 8797, 7281, 5962, 4836, 3892, 3112, 2476, 1960, 1547, 1217, 956, 749]
+SIGMOID_Q15 += [586, 459, 358, 280, 218, 170, 133, 103, 81, 63, 49, 38, 30, 23, 18, 14]
+
+
+def _sigmoid_q15_model(values):
+    """The v79 fp16 sigmoid bit for bit, in integers: |x| * 4096 truncated,
+    the table interpolated in Q15 with a rounding doubling multiply, the tail
+    floored at two units, mirrored for x >= 0 and divided by 2^15."""
+    bits = values.view(np.uint16).astype(np.int64)
+    clipped = np.minimum(bits & 0x7FFF, 0x47FF)
+    q = np.trunc(((clipped + (12 << 10)).astype(np.uint16)).view(np.float16).astype(np.float64)).astype(np.int64)
+    table = np.array(SIGMOID_Q15 + [0], dtype=np.int64)
+    lo, hi = table[q >> 10], table[(q >> 10) + 1]
+    product = (((q & 1023) << 5) * (hi - lo) * 2 + 0x8000) >> 16
+    neg = np.maximum(lo + np.clip(product, -32768, 32767), 2)
+    code = np.where(bits >= 0x8000, neg, 32767 - neg)
+    scaled = code.astype(np.float16).view(np.uint16).astype(np.int64) - (15 << 10)
+    return np.maximum(scaled, 0).astype(np.uint16).view(np.float16)
 
 
 def _check_error(name, actual, expected, kind, bound, zero_bound):
@@ -163,5 +185,20 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
     ):
         actual = np.frombuffer(data, dtype="<f2", count=values.size, offset=offset)
         offset += actual.nbytes
-        _check_error(f"{arch} {name}", actual, reference(values.astype(np.float64)), kind, bound, 1e-4)
+        real = ~np.isnan(values)
+        with np.errstate(over="ignore"):
+            _check_error(f"{arch} {name}", actual[real], reference(values[real].astype(np.float64)), kind, bound, 1e-4)
+        if name == "sigmoid_fast_hf":
+            # The fast implementation saturates NaNs at their signed tail.
+            for negative in (False, True):
+                nan = ~real & (np.signbit(values) == negative)
+                tail = actual[np.isinf(values) & (np.signbit(values) == negative)][0]
+                assert (actual[nan] == tail).all()
+            ordered = actual[real][np.argsort(values[real])]
+            assert (ordered[1:] >= ordered[:-1]).all()
+            assert (actual[values == 0] == 0.5).all()
+            # The instruction choice is free; the arithmetic is fixed. The
+            # table lookup has no qf16 arithmetic, so it is the same integers
+            # on every arch that takes it (v73 and v79).
+            np.testing.assert_array_equal(actual.view(np.uint16), _sigmoid_q15_model(values).view(np.uint16))
     assert offset == len(data), "unexpected fixture output layout"

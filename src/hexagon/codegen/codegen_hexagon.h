@@ -82,6 +82,13 @@ protected:
   void EmitPreamble_(std::ostream &os) const final;
 
 private:
+  /*!
+   * \brief Reserve the C++ keywords, the type names the Hexagon templates
+   * define and the helpers the kernel calls, so that no TIR variable is
+   * printed under one of them and shadows it.
+   */
+  void ReserveHexagonNames(const PrimFunc &f);
+
   bool PrintScalarHalfExp(const CallNode *op, bool widen, std::ostream &os);
   /*! \brief names of the kernel functions emitted in this module */
   ffi::Array<ffi::String> function_names_;
@@ -115,6 +122,9 @@ private:
   bool in_cooperative_ = false;
   /*! \brief whether the emitter is inside a worker loop body */
   bool in_worker_ = false;
+  // An fp16 GEMM or external code can replace the integer conversion banks
+  // between tiles while workers take turns at HMX.
+  bool worker_changes_int_bias_ = false;
   /*! \brief the program index of the worker loop being emitted */
   ffi::Optional<tirx::Var> worker_program_;
   // Print a T.Kernel(num_workers=) grid loop as a tl_parallel_for call whose
@@ -153,8 +163,36 @@ private:
   std::unordered_set<tirx::Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       vector_row_exclusions_;
   void BindVectorRows(const tirx::For &loop);
+  // Pointers to the part of a loop nest's vector addresses that is invariant
+  // in the nest (BindLoopBases). Unlike vector_rows_, they stay in scope in
+  // the nested loops, whose rows and bases are formed from them.
+  std::unordered_map<tirx::Buffer, VectorRow, ffi::ObjectPtrHash,
+                     ffi::ObjectPtrEqual>
+      loop_bases_;
+  std::vector<tirx::Var> loop_base_handles_;
+  void BindLoopBases(const tirx::For &loop);
+  // The row of this loop, else the innermost enclosing loop's base, or null.
+  const VectorRow *FindVectorRow(const BufferNode *buffer) const;
+  void PrintRowPointer(const tirx::Buffer &buffer, const std::string &name,
+                       const PrimExpr &offset);
   /*! \brief modular arithmetic of vector access offsets */
   arith::Analyzer analyzer_;
+
+  // Compute loop nests of a worker print as functions of their own
+  // (OutlineLoop): a worker is one lambda, whose register allocation and
+  // scheduling otherwise span every phase of the program.
+  bool outline_ = true;
+  bool in_outlined_ = false;
+  std::string function_symbol_;
+  // Pointers that are objects of their own in the worker: tl_exclusive
+  // bindings and stack arrays.
+  std::unordered_set<const tirx::VarNode *> exclusive_vars_;
+  // Pointer bindings of the function, by variable.
+  std::unordered_map<const tirx::VarNode *, PrimExpr> pointer_values_;
+  // Print `op` as a call to a new noinline function, if it is a compute nest
+  // that can be. Returns whether it did.
+  bool OutlineLoop(const ForNode *op);
+  bool IsExclusive(const tirx::VarNode *var) const;
 
   template <typename T>
   inline void PrintTernaryCondExpr(const T *op, const char *compare,

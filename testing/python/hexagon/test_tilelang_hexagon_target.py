@@ -12,6 +12,7 @@ from tilelang.hexagon.target import SUPPORTED_ARCHS, hexagon_arch, normalize_hex
 from tvm.target import Target
 
 V79_VTCM = 8 << 20
+V73_VTCM = 8 << 20
 
 
 @pytest.fixture(autouse=True)
@@ -40,8 +41,7 @@ def test_explicit_arch_wins_over_the_environment(spec, monkeypatch):
     monkeypatch.setenv("HEXAGON_DSP_ARCH", "v79")
     target = determine_target(spec, return_object=True)
     assert target.attrs["mcpu"] == "hexagonv73"
-    # Not measured on v73 hardware: left to the runtime.
-    assert "vtcm-capacity" not in target.attrs
+    assert int(target.attrs["vtcm-capacity"]) == V73_VTCM
 
 
 @pytest.mark.parametrize("value", ["v75", "hexagonv75", "75"])
@@ -217,8 +217,10 @@ def test_worker_budget_keeps_global_and_private_arena_alignment(sync, capacity, 
             g1 = T.alloc_global((65,), "float32", scope="global.vtcm")
             s = T.alloc_shared((64,), "float32")
             T.copy(A[w, :], s)
-            g0[w] = s[0]
-            g1[w] = s[1]
+            # Not s[0] and s[1]: a scalar read would keep s on the stack
+            # (KeepScalarBuffersOnStack), and the programs would need no arena.
+            g0[w] = A[w, 0]
+            g1[w] = A[w, 1]
             if sync:
                 T.sync_grid()
             T.copy(s, B[w, :])

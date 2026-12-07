@@ -23,6 +23,7 @@
  */
 
 #include "loop_partition.h"
+#include "hexagon/op/builtin.h"
 #include "hexagon/target_utils.h"
 #include "hexagon/transform/vectorize_map_tail.h"
 #include "support/check.h"
@@ -326,6 +327,21 @@ For PragmaUnrollLoop(For stmt) {
   return unrolled;
 }
 
+Stmt MarkLoweredNest(const Stmt &stmt, const char *key, const Any &value) {
+  if (const auto *loop = stmt.as<ForNode>()) {
+    For marked = GetRef<For>(loop);
+    marked.CopyOnWrite()->annotations.Set(key, value);
+    return marked;
+  }
+  if (const auto *seq = stmt.as<SeqStmtNode>()) {
+    Array<Stmt> parts;
+    for (const Stmt &part : seq->seq)
+      parts.push_back(MarkLoweredNest(part, key, value));
+    return SeqStmt(parts, seq->span);
+  }
+  return stmt;
+}
+
 Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
                        PrimExpr thread_index, const arith::Analyzer *analyzer,
                        const LayoutMap &layout_map,
@@ -342,6 +358,10 @@ Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
   result_loop.CopyOnWrite()->annotations.erase(attr::kParallelLoopPredicate);
   result_loop.CopyOnWrite()->annotations.erase(
       attr::kParallelLoopRequiresPaddingGuard);
+  // A codegen marker of the whole nest, not a scheduling constraint: it moves
+  // to the loops the nest lowers to (MarkLoweredNest).
+  Optional<Any> outline = result_loop->annotations.Get(attr::kHexagonOutline);
+  result_loop.CopyOnWrite()->annotations.erase(attr::kHexagonOutline);
 
   // Partitioning constructs fresh loops. Keep user-supplied scheduling
   // constraints, such as coalesced_width, out of the automatic prefix split.
@@ -372,6 +392,10 @@ Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
     vectorized =
         PragmaUnrollLoop(VectorizeLoop(result_loop, analyzer, layout_map));
   }
+
+  if (outline)
+    vectorized =
+        MarkLoweredNest(vectorized, attr::kHexagonOutline, outline.value());
 
   // Step 3: Wrap with predicate if provided and this is a parallel loop
   if (predicate.defined() && parallel_loop) {

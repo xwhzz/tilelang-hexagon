@@ -2,10 +2,12 @@
 bundles, and the 4-bit decode and prefill kernels, on small random models
 with the real ones' structures (tiny.py)."""
 
+import math
 import os
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -48,7 +50,7 @@ def test_interactive_chat_prefix_reuse_is_opt_in(monkeypatch, opt_in):
     import generate
 
     calls = []
-    monkeypatch.setattr(generate, "Decoder", lambda *_: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(generate, "Decoder", lambda *_, **kw: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(generate, "Text", lambda *_: object())
     monkeypatch.setattr(generate, "reply", lambda *_, reuse=False: calls.append(reuse) or "answer")
     monkeypatch.setattr(sys, "stdin", StringIO("one\ntwo\n"))
@@ -301,8 +303,19 @@ def test_bundle_rejects_short_reads_before_writing_weights(tmp_path):
     dst.write.assert_called_once_with(values[0].numpy().tobytes())
 
 
-@pytest.mark.parametrize("arch", ("v73", "v75", "v79"))
-@pytest.mark.parametrize("cooperative", (False, True))
+# The whole-model lowering tests pair each architecture with one of the
+# cooperative settings rather than taking the full cross: their assertions
+# depend on `cooperative` only, and the arch-specific lowering is checked by
+# the tests of each pass (and test_fp16_kernels_lower_v73_dma_descriptors).
+# The fp16 tests use the other pairing for the other model, so every (arch,
+# cooperative) pair is still lowered for the fp16 kernels.
+ARCH_COOPERATIVE = [("v73", False), ("v75", True), ("v79", True)]
+FP16_ARCH_COOPERATIVE = [("lfm2", arch, cooperative) for arch, cooperative in ARCH_COOPERATIVE] + [
+    ("lfm3", arch, not cooperative) for arch, cooperative in ARCH_COOPERATIVE
+]
+
+
+@pytest.mark.parametrize(("arch", "cooperative"), ARCH_COOPERATIVE)
 def test_decode_is_one_cycle_of_phases(tiny_bundle, arch, cooperative):
     c, _, _, path = tiny_bundle
     header = bundle.read_header(path)
@@ -348,7 +361,7 @@ def test_decode_matches_the_reference(tiny_bundle):
     n_forced, n = len(prompt), len(prompt) + 8 - 1
     with torch.no_grad():
         ref_tokens, ref_logits, ref_scores = _reference(BundleModel(path), prompt, n, n_forced)
-    decoder = Decoder(path, max_pos=256, max_tokens=64)
+    decoder = Decoder(path, max_pos=256, max_tokens=64, w8a8=False)
     try:
         for _ in range(2):  # the second call starts over from reset state
             decoder.reset()
@@ -529,7 +542,7 @@ def test_sampling_seed_bits_and_highest_bin():
 def test_decode_samples_at_a_temperature(tiny_bundle):
     _, _, _, path = tiny_bundle
     prompt = [1, 523, 77, 1999, 3001, 12, 8, 4000]
-    decoder = Decoder(path, max_pos=256, max_tokens=64)
+    decoder = Decoder(path, max_pos=256, max_tokens=64, w8a8=False)
     try:
         greedy = decoder.generate(prompt, 12)
         # Near zero, the noise cannot move the argmax.
@@ -560,7 +573,7 @@ def test_a_decoder_reads_its_bundle_on_the_device(tiny_bundle, tmp_path):
     try:
         on_device = connection.push(path, "weights.bundle")
         on_device_head = connection.push(str(head), "header.bundle")
-        decoder = Decoder(str(head), on_device, max_pos=256, max_tokens=256, prefill_rows=128)
+        decoder = Decoder(str(head), on_device, max_pos=256, max_tokens=256, prefill_rows=128, w8a8=False)
         try:
             assert decoder.generate(prompt, 8) == want
             with pytest.raises(ValueError, match="ends inside"):
@@ -587,9 +600,7 @@ def fp16_bundle(tmp_path_factory):
     return path
 
 
-@pytest.mark.parametrize("model", ["lfm2", "lfm3"])
-@pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
-@pytest.mark.parametrize("cooperative", [False, True])
+@pytest.mark.parametrize(("model", "arch", "cooperative"), FP16_ARCH_COOPERATIVE)
 def test_fp16_decode_is_one_step_of_phases(model, arch, cooperative, fp16_bundle):
     c = Config.from_dict(bundle.read_header(fp16_bundle(model))["config"])
     target = determine_target({"kind": "hexagon", "mcpu": f"hexagon{arch}"}, return_object=True)
@@ -729,13 +740,19 @@ def _assert_prefill_norm_path(source, direct=False):
     # physical register into a, with no intermediate row-major buffer.
     assert not re.search(r"\bvoid\* rows =", source)
     stores = [line for line in source.splitlines() if re.search(r"\*\(half(?:32|64)\*\)\(a_w \+", line)]
-    assert stores and all("nw" in line and "ss" in line for line in stores), stores
+    # A stored value or row scale may be bound to a register first.
+    defined = dict(re.findall(r"^\s*\w+ (\w+) = (.*);$", source, re.M))
+
+    def expanded(line):
+        for _ in range(3):
+            line = re.sub(r"\b(value\w*|scalar\w*)\b", lambda m: "(" + defined.get(m.group(1), m.group(1)) + ")", line)
+        return line
+
+    assert stores and all("nw" in expanded(line) and "ss" in expanded(line) for line in stores), stores
     assert not re.search(r"a_w\[[^\]]*\] =", source)
 
 
-@pytest.mark.parametrize("model", ["lfm2", "lfm3"])
-@pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
-@pytest.mark.parametrize("cooperative", [False, True])
+@pytest.mark.parametrize(("model", "arch", "cooperative"), FP16_ARCH_COOPERATIVE)
 def test_fp16_prefill_is_one_loop_over_the_layers(model, arch, cooperative, fp16_bundle):
     c = Config.from_dict(bundle.read_header(fp16_bundle(model))["config"])
     target = {"kind": "hexagon", "mcpu": f"hexagon{arch}"}
@@ -793,44 +810,67 @@ def _kv_errors(decoder, state, n, rel) -> list:
     return errors
 
 
+# The prefill tests' Decoders (512 positions and tokens, 128-row prefill), by
+# (model, processes, row-major embedding): one built per configuration and
+# shared by the tests that use it. The value of the module-scoped parameter
+# groups those tests together, and pytest closes a Decoder before it builds
+# the next, so one is open at a time.
+PREFILL_DECODERS = [
+    pytest.param((*stage.values, row_major), marks=stage.marks, id=f"{row_major}-{stage.values[0]}-{stage.values[1]}")
+    for row_major in (True, False)
+    for stage in (entry if hasattr(entry, "marks") else pytest.param(*entry) for entry in STAGES)
+]
+# The Decoder's own choice for the first three stage plans is the row-major
+# copy (checked by the test that takes the default).
+DEFAULT_PREFILL_DECODERS = [pytest.param(*p.values, marks=p.marks, id=p.id.split("-", 1)[1]) for p in PREFILL_DECODERS[:3]]
+
+
+@pytest.fixture(scope="module")
+def prefill_decoder(request, fp16_bundle):
+    model, processes, row_major = request.param
+    path = fp16_bundle(model)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(decode_fp16, "row_major_embedding", lambda *args: row_major)
+        decoder = Decoder(path, max_pos=512, max_tokens=512, prefill_rows=128, processes=processes)
+    assert decoder.row_major_embedding is row_major
+    try:
+        yield SimpleNamespace(decoder=decoder, model=model, processes=processes, row_major=row_major, path=path)
+    finally:
+        decoder.close()
+
+
 @DEVICE
-@pytest.mark.parametrize(("model", "processes"), STAGES)
-@pytest.mark.parametrize("row_major", [True, False])
-def test_fp16_prefill_matches_the_reference(model, processes, row_major, fp16_bundle, monkeypatch):
+@pytest.mark.parametrize("prefill_decoder", PREFILL_DECODERS, indirect=True)
+def test_fp16_prefill_matches_the_reference(prefill_decoder):
     """The prefill, then the decode, against the reference: the first stage
     embeds from the row-major copy, or from the head's tiles where the copy
     would take a process more (decode_fp16.row_major_embedding)."""
-    monkeypatch.setattr(decode_fp16, "row_major_embedding", lambda *args: row_major)
-    path = fp16_bundle(model)
+    decoder, model, path = prefill_decoder.decoder, prefill_decoder.model, prefill_decoder.path
     c, w = convert.read_weights(path)
     ref = decode_fp16.DeviceModel(c, w)
     torch.manual_seed(1)
     # The tiny LFM2 ends in a convolution. A final chunk of one token keeps
     # one token from its previous state. The LFM3 runs past its sliding window.
-    n, max_pos = (129 if model == "lfm2" else 200), 512
+    n = 129 if model == "lfm2" else 200
     prompt = torch.randint(0, c.vocab, (n,))
-    decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128, processes=processes)
-    assert decoder.row_major_embedding is row_major
-    try:
-        decoder.reset()
-        decoder.prefill(prompt.tolist())
-        state = ref.new_state()
-        with torch.no_grad():
-            ref.run(prompt, state)
+    assert decoder.row_major_embedding is prefill_decoder.row_major
+    decoder.reset()
+    decoder.prefill(prompt.tolist())
+    state = ref.new_state()
+    with torch.no_grad():
+        ref.run(prompt, state)
 
-        def rel(a, b):
-            return ((a - b).abs().max() / b.abs().max()).item()
+    def rel(a, b):
+        return ((a - b).abs().max() / b.abs().max()).item()
 
-        errors = _kv_errors(decoder, state, n, rel)
-        conv = decoder.conv_states()
-        errors += [rel(conv[ci], state.conv[ci]) for ci in range(conv.shape[0])]
-        assert max(errors) < 1e-2, errors
-        # The decode goes on from the prefilled context.
-        with torch.no_grad():
-            want = ref.generate(prompt, 8)
-        assert decoder.generate(prompt.tolist(), 8) == want
-    finally:
-        decoder.close()
+    errors = _kv_errors(decoder, state, n, rel)
+    conv = decoder.conv_states()
+    errors += [rel(conv[ci], state.conv[ci]) for ci in range(conv.shape[0])]
+    assert max(errors) < 1e-2, errors
+    # The decode goes on from the prefilled context.
+    with torch.no_grad():
+        want = ref.generate(prompt, 8)
+    assert decoder.generate(prompt.tolist(), 8) == want
 
 
 @pytest.mark.parametrize("rows", [None, 128])
@@ -922,12 +962,16 @@ def test_chat_checkpoint_cannot_restore_overwritten_sliding_keys():
 
 
 @DEVICE
-@pytest.mark.parametrize("model,processes", [("quantized", 1), ("lfm2", 1), pytest.param("lfm3", 2, marks=MULTI_PROCESS)])
+@pytest.mark.parametrize("model,processes", [("quantized", 1), ("default", 1), ("lfm2", 1), pytest.param("lfm3", 2, marks=MULTI_PROCESS)])
 def test_chat_continuation_matches_full_replay(model, processes, tiny_bundle, fp16_bundle):
-    path = tiny_bundle[-1] if model == "quantized" else fp16_bundle(model)
-    decoder = Decoder(path, max_pos=512, max_tokens=256, prefill_rows=128, processes=processes)
+    # "quantized" opts the Q4 bundle out of W8A8 for the 4-bit prefill;
+    # "default" runs its default, the W8A8 prefill on the device's workers.
+    path = tiny_bundle[-1] if model in ("quantized", "default") else fp16_bundle(model)
+    w8a8 = None if model == "default" else False
+    decoder = Decoder(path, max_pos=512, max_tokens=256, prefill_rows=128, processes=processes, w8a8=w8a8)
     first = list(range(24, 84))
     try:
+        assert decoder.w8a8 == (model == "default")
         predictions = next(decoder.stream(first, 16, chunk=8, reuse=True))
         # Treat the second returned ID as EOS. The remaining IDs in the
         # result still advanced the resident state despite the caller's break.
@@ -947,7 +991,12 @@ def test_chat_continuation_matches_full_replay(model, processes, tiny_bundle, fp
             (expected,) = decoder.stream(prompt, 1)
             reference = torch.frombuffer(bytearray(decoder.logits.read()), dtype=torch.float32)
             assert token == expected
-            torch.testing.assert_close(actual_logits, reference, rtol=0, atol=0.01 * reference.abs().max().item())
+            # Resumed, the predictions' state comes from the decode; replayed,
+            # from the prefill. The 4-bit prefill matches the decode to 4.3e-3,
+            # W8A8 only to its activation quantization (3.2% of the largest
+            # logit measured on v79; the token-batch test allows 6%).
+            tolerance = 0.06 if decoder.w8a8 else 0.01
+            torch.testing.assert_close(actual_logits, reference, rtol=0, atol=tolerance * reference.abs().max().item())
     finally:
         decoder.close()
 
@@ -1014,39 +1063,38 @@ def test_fp16_incremental_prefill_at_context_end(fp16_bundle):
 
 
 @DEVICE
-@pytest.mark.parametrize(("model", "processes"), STAGES[:3])
-def test_fp16_prefill_after_decode_steps(model, processes, fp16_bundle):
+@pytest.mark.parametrize("prefill_decoder", DEFAULT_PREFILL_DECODERS, indirect=True)
+def test_fp16_prefill_after_decode_steps(prefill_decoder):
     """A chat's second turn: a prefill, decode steps, then a prefill from where
     they stopped. The second prefill's attention reads by DMA the keys and
     values the decode wrote with scalar stores, which the write-through cache
     wrote back as they were written."""
-    path = fp16_bundle(model)
+    decoder, path = prefill_decoder.decoder, prefill_decoder.path
     c, w = convert.read_weights(path)
+    header = bundle.read_header(path)
+    # The configuration a Decoder chooses itself.
+    ranges = decode_fp16.plan_stages(c, header, decoder.max_pos, prefill_decoder.processes)
+    assert decode_fp16.row_major_embedding(c, header, decoder.max_pos, ranges) is decoder.row_major_embedding
     ref = decode_fp16.DeviceModel(c, w)
     torch.manual_seed(3)
     seq = torch.randint(0, c.vocab, (150,))
     first, steps = 60, 20
-    max_pos = 512
-    decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128, processes=processes)
-    try:
-        decoder.reset()
-        decoder.prefill(seq[:first].tolist())
-        decoder.run(seq[first : first + steps].tolist(), first, steps, steps)
-        decoder.prefill(seq[first + steps :].tolist(), first + steps)
-        state = ref.new_state()
-        with torch.no_grad():
-            ref.run(seq, state)
+    decoder.reset()
+    decoder.prefill(seq[:first].tolist())
+    decoder.run(seq[first : first + steps].tolist(), first, steps, steps)
+    decoder.prefill(seq[first + steps :].tolist(), first + steps)
+    state = ref.new_state()
+    with torch.no_grad():
+        ref.run(seq, state)
 
-        def rel(a, b):
-            return ((a - b).abs().max() / b.abs().max()).item()
+    def rel(a, b):
+        return ((a - b).abs().max() / b.abs().max()).item()
 
-        n = len(seq)
-        errors = _kv_errors(decoder, state, n, rel)
-        conv = decoder.conv_states()
-        errors += [rel(conv[ci], state.conv[ci]) for ci in range(conv.shape[0])]
-        assert max(errors) < 1e-2, errors
-    finally:
-        decoder.close()
+    n = len(seq)
+    errors = _kv_errors(decoder, state, n, rel)
+    conv = decoder.conv_states()
+    errors += [rel(conv[ci], state.conv[ci]) for ci in range(conv.shape[0])]
+    assert max(errors) < 1e-2, errors
 
 
 @DEVICE
@@ -1150,8 +1198,7 @@ def test_fp16_prefill_from_decode_steps_wraps_the_ring(fp16_bundle):
         decoder.close()
 
 
-@pytest.mark.parametrize("arch", ("v73", "v75", "v79"))
-@pytest.mark.parametrize("cooperative", (False, True))
+@pytest.mark.parametrize(("arch", "cooperative"), ARCH_COOPERATIVE)
 def test_prefill_is_one_loop_over_the_layers(tiny_bundle, arch, cooperative):
     c, _, _, path = tiny_bundle
     header = bundle.read_header(path)
@@ -1177,7 +1224,7 @@ def test_prefill_matches_the_reference(tiny_bundle):
     n, max_pos = 200, 512  # a chunk of 128 rows and part of another
     prompt = torch.randint(0, c.vocab, (n,))
     La, KVH, HD = len(c.attention_layers), c.kv_heads, c.head_dim
-    decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128)
+    decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128, w8a8=False)
     try:
         decoder.reset()
         decoder.prefill(prompt.tolist())
@@ -1317,3 +1364,648 @@ def test_compact_rope_coefficients_stay_inside_each_row():
                 coeff = decode_fp16.rope_coefficient(values, 0, lane, c.head_dim // 2, span, layout.width, identity)
                 expected = span.start + lane + 2 if lane < len(span) else identity
                 assert analyzer.simplify(coeff).value == expected
+
+
+def test_token_batch_projection_integer_rounding():
+    import numpy as np
+    from quantize import PrefillProjection
+    from w8a8 import quantize_rows
+
+    # Positive and negative half-ties, a zero row and a different scale in part two.
+    a = torch.tensor([[127.0, 0.5, -0.5, -127.0], [0.0] * 4])
+    q, scale = quantize_rows(a.numpy())
+    np.testing.assert_array_equal(q, [[255, 129, 127, 1], [128] * 4])
+    weights = torch.tensor([[[127, 1, 2, -128], [-127, 1, -1, 0]]] * 2, dtype=torch.int8)
+    shifts = torch.tensor([[1, 3], [3, 0]])
+    sw = torch.tensor([[0.5, 0.25], [2.0, 1.0]])
+    proj = PrefillProjection(weights, sw, "ffn.w2", packed_q4=(None, None), shifts=shifts)
+    residual = torch.full((2, 2), 3.0)
+    got = proj.linear(torch.cat((a, 2 * a), -1), residual=residual)
+    dot = (torch.from_numpy(q).long() - 128) @ weights[0].long().T
+    want = torch.zeros_like(residual)
+    for i in range(2):
+        step = 2 ** shifts[i]
+        codes = torch.div(dot + step // 2, step, rounding_mode="floor").short()
+        want = want + codes.float() * torch.from_numpy(scale) * (i + 1) * (sw[i] * step)
+    torch.testing.assert_close(got, residual + want, rtol=0, atol=0)
+
+    # Adding these two half-ulp contributions separately would lose both.
+    ones = torch.ones((2, 1, 1), dtype=torch.int8)
+    split = PrefillProjection(ones, torch.ones(2, 1), "ffn.w2", packed_q4=(None, None), shifts=torch.zeros(2, 1, dtype=torch.int32))
+    large = torch.tensor([[2**24]], dtype=torch.float32)
+    torch.testing.assert_close(split.linear(torch.ones(1, 2), residual=large), large + 2, rtol=0, atol=0)
+
+
+def _run_lfm_map(tmp_path, arch, kernel, main, data):
+    import subprocess
+
+    from test_tilelang_hexagon_dequant_sim import _tool
+
+    if os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1":
+        pytest.skip("set TL_HEXAGON_SIMULATOR_TEST=1 to run the Hexagon SDK simulator")
+    ((_, src, _, _),) = lower_kernels([(kernel, [])], target={"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    # Standalone simulator processes supply their own aligned VTCM arena.
+    header = tmp_path / "tl_templates/hexagon/vtcm.h"
+    header.parent.mkdir(parents=True)
+    header.write_text("#pragma once\n")
+    driver = tmp_path / "quantize.cc"
+    driver.write_text(
+        """
+#include <cstdio>
+#include <tl_templates/hexagon/common.h>
+alignas(2048) static uint8_t arena[4096];
+static uint8_t *tl_vtcm_arena() { return arena; }
+static unsigned tl_vtcm_shared_high_water;
+"""
+        + src
+        + main
+    )
+    exe = tmp_path / "quantize"
+    flags = ["-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", "-mllvm", "--disable-handle-qfp", "-mllvm", "-hexagon-insert=false"]
+    subprocess.run(
+        [_tool("hexagon-clang++"), f"-m{arch}", *flags, "-I", tmp_path, "-I", LFM.parents[2] / "src", driver, "-o", exe],
+        check=True,
+        timeout=180,
+    )
+    inputs, outputs = tmp_path / "inputs", tmp_path / "outputs"
+    inputs.write_bytes(data)
+    subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", inputs, outputs], cwd=tmp_path, check=True, timeout=180
+    )
+    return outputs.read_bytes()
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_token_batch_quant_multipliers_on_simulator(tmp_path, arch):
+    import numpy as np
+    from prefill_int8 import quant_multipliers
+    from w8a8 import quant_multiplier
+
+    @T.prim_func
+    def reciprocal(X: T.Tensor((64,), "float32"), Rows: T.Tensor((64,), "float32"), Weights: T.Tensor((64,), "float32")):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            quant_multipliers(X, Rows, 0)
+            quant_multipliers(X, Weights, 5)
+
+    main = """
+alignas(128) static float x[64], row[64], weight[64];
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out) return 1;
+  while (fread(x, sizeof x, 1, in) == 1) {
+    if (reciprocal_kernel(x, row, weight) || fwrite(row, sizeof row, 1, out) != 1 ||
+        fwrite(weight, sizeof weight, 1, out) != 1) return 2;
+  }
+  return fclose(out);
+}
+"""
+    # All positive finite half maxima, the zero-channel clamp, random positive
+    # binary32 maxima, and the exponent and half-ulp boundaries around 127/64.
+    halves = np.arange(1, 0x7C00, dtype="uint16").view("float16").astype("float32")
+    random = np.random.default_rng(817).integers(1, 0x7F800000, size=8192, dtype="uint32").view("float32")
+    boundaries = np.array([1, 0x007FFFFF, 0x00800000, 0x3FFDFFFF, 0x3FFE0000, 0x3FFE0001, 0x7F7FFFFF], dtype="uint32").view("float32")
+    x = np.concatenate(([np.float32(1e-30)], halves, random, boundaries))
+    x = np.pad(x, (0, -len(x) % 64), mode="edge")
+    raw = _run_lfm_map(tmp_path, arch, reciprocal, main, x.tobytes())
+    actual = np.frombuffer(raw, dtype="float32").reshape(-1, 2, 64)
+    with np.errstate(over="ignore"):
+        for i, numerator in enumerate((127, 4064)):
+            expected = (numerator / x.astype("float64")).astype("float32")
+            got = actual[:, i, :].ravel()
+            np.testing.assert_array_equal(got.view("uint32"), quant_multiplier(x, 5 * i).view("uint32"))
+            np.testing.assert_array_max_ulp(got, expected, maxulp=1)
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_token_batch_hidden_codes_on_simulator(tmp_path, arch):
+    import numpy as np
+    from prefill_int8 import quantize_hidden
+    from w8a8 import quant_multiplier, quantize_rows
+
+    @T.prim_func
+    def codes(X: T.Tensor((1, 8, 256), "float16"), R: T.Tensor((8,), "float32"), Q: T.Tensor((8, 256), "uint8")):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            quantize_hidden(X, 0, R, Q)
+
+    main = """
+alignas(128) static half x[8*256];
+alignas(128) static float r[8];
+alignas(128) static uint8_t q[8*256];
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(x, sizeof x, 1, in) != 1 || fread(r, sizeof r, 1, in) != 1) return 1;
+  if (codes_kernel(x, r, q) || fwrite(q, sizeof q, 1, out) != 1) return 2;
+  return fclose(out);
+}
+"""
+    # Adjacent half peaks on either side of the largest half multiplier,
+    # a subnormal row and an all-zero row in the same eight-row tile.
+    edge = np.float16(127 / 65504)
+    peaks = np.array([0, 2**-20, np.nextafter(edge, np.float16(0)), edge, np.nextafter(edge, np.float16(1)), 1, 127, 65504], np.float32)
+    x = (np.random.default_rng(79).uniform(-1, 1, (8, 256)) * peaks[:, None]).astype(np.float16)
+    x[:, 0], x[:, 1] = peaks, -peaks
+    x[6, 2:6] = [-1.5, -0.5, 0.5, 1.5]
+    rec = quant_multiplier(np.where(peaks > 0, peaks, np.float32(1)), 0)
+    assert (rec > 65504).any() and (rec <= 65504).any()
+    raw = _run_lfm_map(tmp_path, arch, codes, main, x.tobytes() + rec.tobytes())
+    expected, _ = quantize_rows(x, token_batch=True, hidden=True)
+    np.testing.assert_array_equal(np.frombuffer(raw, np.uint8).reshape(x.shape), expected)
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_token_batch_gate_scale_guard_on_simulator(arch, tmp_path):
+    import numpy as np
+    from prefill_int8 import COUNTERS, FALLBACK_CHUNKS, FAST_CHUNKS, gate_epilogue, gate_scales, swiglu
+    from w8a8 import backend_half_tables
+
+    @T.prim_func
+    def gate(
+        G: T.Tensor((64, 64), "int16"),
+        U: T.Tensor((64, 64), "int16"),
+        A: T.Tensor((64,), "float32"),
+        W: T.Tensor((64,), "float32"),
+        V: T.Tensor((64,), "float32"),
+        H: T.Tensor((64, 64), "float16"),
+        Ref: T.Tensor((64, 64), "float16"),
+        Counts: T.Tensor((2,), "int64"),
+        valid: T.int32,
+        use_half: T.int32,
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            hg = T.alloc_shared((64,), "float16")
+            hu = T.alloc_shared((64,), "float16")
+            ok = T.alloc_shared((1,), "int32")
+            gate_scales(W, V, hg, hu, ok)
+            cycles = T.alloc_local((len(COUNTERS),), "int64")
+            cycles[FAST_CHUNKS] = T.int64(0)
+            cycles[FALLBACK_CHUNKS] = T.int64(0)
+            gate_epilogue(G, U, A, 0, W, V, hg, hu, ok, H, 0, valid, cycles)
+            Counts[0] = cycles[FAST_CHUNKS]
+            Counts[1] = cycles[FALLBACK_CHUNKS]
+            if use_half != 0:
+                ha = T.alloc_shared((64,), "float16")
+                T.copy(A, ha)
+                swiglu(G, U, ha, 0, hg, hu, Ref, 0)
+            else:
+                swiglu(G, U, A, 0, W, V, Ref, 0)
+
+    main = """
+alignas(128) static int16_t g[4096], u[4096];
+alignas(128) static float a[64], w[64], v[64];
+alignas(128) static half h[4096], ref[4096];
+alignas(128) static int64_t counts[2];
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(g, sizeof g, 1, in) != 1 || fread(u, sizeof u, 1, in) != 1) return 1;
+  int valid, use_half;
+  while (fread(&valid, sizeof valid, 1, in) == 1) {
+    if (fread(&use_half, sizeof use_half, 1, in) != 1 || fread(a, sizeof a, 1, in) != 1 || fread(w, sizeof w, 1, in) != 1 ||
+        fread(v, sizeof v, 1, in) != 1 || gate_kernel(g, u, a, w, v, h, ref, counts, valid, use_half) ||
+        counts[0] != use_half || counts[1] != 1 - use_half ||
+        fwrite(h, sizeof h, 1, out) != 1 || fwrite(ref, sizeof ref, 1, out) != 1) return 2;
+  }
+  return fclose(out);
+}
+"""
+    rng = np.random.default_rng(79)
+    g, u = rng.integers(-32768, 32768, size=(2, 64, 64), dtype="int16")
+    data = bytearray(g.tobytes() + u.tobytes())
+    cases = []
+
+    # An unsafe column or row switches both projections to FP32. A large
+    # row scale paired with a small weight would overflow a half intermediate.
+    def scaled(dot, row_scale, weight, dtype):
+        return (dot.astype(dtype) * row_scale.astype(dtype)[:, None] * weight.astype(dtype)).astype("float16")
+
+    for valid, row, col in [(64, 0.03, 0.004), (64, 2**-14, 1), (63, 0.03, 0.004), (64, 32, 0.004), (64, 2**-20, 8192), (64, 0.03, 0)]:
+        a = rng.uniform(0.02, 0.04, 64).astype("float32")
+        w = rng.uniform(0.002, 0.004, 64).astype("float32")
+        v = rng.uniform(0.003, 0.005, 64).astype("float32")
+        a[0], w[0] = row, col
+        if col == 8192:
+            # Keep all outputs finite while checking the large column fallback.
+            a.fill(2**-20)
+        dtype = np.float16 if valid == 64 and 2**-14 <= row <= 1 and 2**-14 <= col <= 1 else np.float32
+
+        data.extend(np.array([valid, dtype == np.float16], dtype="int32").tobytes() + a.tobytes() + w.tobytes() + v.tobytes())
+        cases.append((scaled(g, a, w, dtype), scaled(u, a, v, dtype)))
+    raw = _run_lfm_map(tmp_path, arch, gate, main, data)
+    sigmoid = backend_half_tables(arch)[0].numpy()
+    with np.errstate(over="ignore"):
+        expected = np.stack([(gg * sigmoid[gg.view("uint16")]) * uu for gg, uu in cases])
+    got, forced = np.frombuffer(raw, "float16").reshape(len(cases), 2, 64, 64).transpose(1, 0, 2, 3)
+    np.testing.assert_array_equal(got, forced)
+    # The SDK and NumPy can round subnormal intermediates differently.
+    np.testing.assert_allclose(got.astype("float32"), expected.astype("float32"), rtol=0, atol=np.finfo(np.float16).tiny)
+
+
+@pytest.mark.parametrize(
+    "rows,capacity,max_tokens,error,attempts",
+    [
+        ("auto", 8 << 20, 1024, None, [1024]),
+        ("auto", 6 << 20, 1024, "simultaneous VTCM arenas", [1024, 512]),
+        ("auto", 0, 1024, None, [512]),
+        ("auto", 8 << 20, 1023, None, [512]),
+        ("auto", 8 << 20, 1024, "unrelated failure", [1024]),
+        (1024, 6 << 20, 1024, "simultaneous VTCM arenas", [1024]),
+    ],
+)
+def test_token_batch_schedule_selection(tiny_bundle, monkeypatch, rows, capacity, max_tokens, error, attempts):
+    from types import SimpleNamespace
+
+    import decode
+    import prefill_int8
+    import tilelang.backend.target as targets
+    import tilelang.hexagon.runtime.session as sessions
+    from tvm.error import InternalError
+
+    target = SimpleNamespace(attrs={"vtcm-capacity": capacity})
+    monkeypatch.setattr(targets, "determine_target", lambda *args, **kwargs: target)
+    monkeypatch.setattr(decode, "make_decode", lambda *args: "decode")
+    monkeypatch.setattr(prefill_int8, "make_prefill", lambda c, shapes, tb, *args, **kwargs: tb)
+    observed = []
+
+    class ReachedWeightLoad(Exception):
+        pass
+
+    def session(kernels, **kwargs):
+        tb = kernels[-1][0]
+        observed.append(tb)
+        if tb == 1024 and error:
+            raise InternalError(error)
+
+    def load(*args):
+        raise ReachedWeightLoad
+
+    monkeypatch.setattr(sessions, "Session", session)
+    monkeypatch.setattr(sessions, "device_worker_capacity", lambda target: 6)
+    monkeypatch.setattr(bundle, "load", load)
+    expected = InternalError if error and len(attempts) == 1 else ReachedWeightLoad
+    with pytest.raises(expected):
+        Decoder(tiny_bundle[-1], prefill_rows=rows, max_tokens=max_tokens, w8a8=True)
+    assert observed == attempts
+
+
+def _header_of(kind, tiny_bundle):
+    header = bundle.read_header(tiny_bundle[-1])
+    if kind == "fp16":
+        return {**header, "quant": {}}
+    if kind == "group-128":
+        quant = {name: dict(q) for name, q in header["quant"].items()}
+        quant["ffn.w2"]["group"] = 128
+        return {**header, "quant": quant}
+    return header
+
+
+@pytest.mark.parametrize(
+    "kind,rows,w8a8,expected",
+    [
+        # By default, W8A8 wherever the bundle and the prefill allow it.
+        ("q4", "auto", None, True),
+        ("q4", 128, None, True),
+        ("q4", 1024, None, True),
+        ("q4", None, None, False),
+        ("fp16", "auto", None, False),
+        ("group-128", "auto", None, False),
+        ("q4", 64, None, "multiple of 128 rows, not prefill_rows=64; pass w8a8=False"),
+        # Opting out always runs the bundle's own prefill.
+        ("q4", "auto", False, False),
+        ("q4", 64, False, False),
+        ("fp16", "auto", False, False),
+        # Requiring W8A8 fails where the default would fall back.
+        ("q4", "auto", True, True),
+        ("q4", None, True, "unavailable: prefill_rows=None runs prompts through the decode"),
+        ("fp16", 256, True, "unavailable: the fp16 bundle has no Q4 projections"),
+        ("group-128", "auto", True, "unavailable: Q4 prefill requires signed int4 with 64-column groups for ffn.w2"),
+    ],
+)
+def test_w8a8_prefill_is_the_default_where_the_bundle_supports_it(tiny_bundle, kind, rows, w8a8, expected):
+    from decode import select_w8a8
+
+    header = _header_of(kind, tiny_bundle)
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=re.escape(expected)):
+            select_w8a8(header, rows, w8a8)
+    else:
+        assert select_w8a8(header, rows, w8a8) is expected
+
+
+@pytest.mark.parametrize(
+    "requested,capacity,expected",
+    [(None, 6, 6), (None, 4, 4), (None, 1, 1), (4, 6, 4), (4, 4, 4), (1, 4, 1), (6, 4, "1 to 4 workers"), (0, 6, "1 to 6 workers")],
+)
+def test_w8a8_prefill_workers_default_to_the_dsp_capacity(requested, capacity, expected):
+    from decode import prefill_worker_count
+
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            prefill_worker_count(requested, capacity)
+    else:
+        assert prefill_worker_count(requested, capacity) == expected
+
+
+@pytest.mark.parametrize("requested,capacity", [(None, 6), (None, 4), (3, 4), (6, 4)])
+def test_decoder_builds_the_w8a8_prefill_for_the_device_workers(tiny_bundle, monkeypatch, requested, capacity):
+    import decode
+    import prefill_int8
+    import tilelang.hexagon.runtime.session as sessions
+
+    built, asked = [], []
+
+    class ReachedSession(Exception):
+        pass
+
+    def session(kernels, **kwargs):
+        raise ReachedSession
+
+    monkeypatch.setattr(decode, "make_decode", lambda *args: "decode")
+    monkeypatch.setattr(prefill_int8, "make_prefill", lambda *args, workers, **kwargs: built.append(workers))
+    monkeypatch.setattr(sessions, "device_worker_capacity", lambda target: asked.append(target) or capacity)
+    monkeypatch.setattr(sessions, "Session", session)
+    if requested is not None and requested > capacity:
+        with pytest.raises(ValueError, match=f"1 to {capacity} workers"):
+            Decoder(tiny_bundle[-1], max_pos=256, max_tokens=256, prefill_workers=requested)
+        assert built == []
+        return
+    with pytest.raises(ReachedSession):
+        Decoder(tiny_bundle[-1], max_pos=256, max_tokens=256, prefill_workers=requested)
+    assert built == [capacity if requested is None else requested] and len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs,message",
+    [
+        ({"w8a8": False, "prefill_workers": 4}, "prefill_workers sets the W8A8 prefill's workers"),
+        ({"prefill_rows": None, "prefill_workers": 4}, "prefill_workers sets the W8A8 prefill's workers"),
+        ({"w8a8": False, "profile_prefill": True}, "phase profiling requires W8A8 prefill"),
+    ],
+)
+def test_decoder_rejects_w8a8_options_without_the_w8a8_prefill(tiny_bundle, monkeypatch, kwargs, message):
+    import tilelang.hexagon.runtime.session as sessions
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("a rejected decoder must not reach the device")
+
+    monkeypatch.setattr(sessions, "Session", unreachable)
+    monkeypatch.setattr(sessions, "device_worker_capacity", unreachable)
+    with pytest.raises(ValueError, match=message):
+        Decoder(tiny_bundle[-1], **kwargs)
+
+
+class _StopAtDecoder(Exception):
+    pass
+
+
+def _decoder_kwargs(monkeypatch, module, argv):
+    seen = {}
+
+    def decoder(*args, **kwargs):
+        seen.update(kwargs)
+        raise _StopAtDecoder
+
+    monkeypatch.setattr(module, "Decoder", decoder)
+    if hasattr(module, "Text"):
+        monkeypatch.setattr(
+            module,
+            "Text",
+            lambda *_: SimpleNamespace(encode=lambda text: [], tokenizer=SimpleNamespace(token_to_id=lambda token: 1), bos_token="<s>"),
+        )
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(_StopAtDecoder):
+        module.main()
+    return seen
+
+
+@pytest.mark.parametrize(
+    "flags,w8a8,workers",
+    [([], None, None), (["--no-w8a8"], False, None), (["--w8a8"], True, None), (["--workers", "4"], None, 4)],
+)
+@pytest.mark.parametrize("script", ["bench", "generate"])
+def test_cli_prefills_w8a8_by_default_on_the_device_workers(monkeypatch, script, flags, w8a8, workers):
+    import importlib
+
+    module = importlib.import_module(script)
+    argv = [f"{script}.py", "host", "device"] + (["checkpoint", "--prompt", "hi"] if script == "generate" else [])
+    kwargs = _decoder_kwargs(monkeypatch, module, argv + flags)
+    assert kwargs["w8a8"] is w8a8 and kwargs["prefill_workers"] == workers
+
+
+@pytest.mark.parametrize("script", ["bench", "generate"])
+def test_cli_w8a8_flags_exclude_each_other(monkeypatch, script, capsys):
+    import importlib
+
+    module = importlib.import_module(script)
+    argv = [f"{script}.py", "host", "device"] + (["checkpoint", "--prompt", "hi"] if script == "generate" else [])
+    monkeypatch.setattr(sys, "argv", argv + ["--w8a8", "--no-w8a8"])
+    with pytest.raises(SystemExit):
+        module.main()
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_ppl_still_scores_with_the_decode(monkeypatch, tmp_path):
+    import ppl
+
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("text")
+    kwargs = _decoder_kwargs(monkeypatch, ppl, ["ppl.py", "host", "device", "checkpoint", "--text", str(corpus)])
+    # Perplexity is the decode's, every token forced: no prefill, so no W8A8.
+    assert kwargs == {"prefill_rows": None}
+
+
+@pytest.mark.parametrize(
+    "w8a8,fp16,rows,workers,expected",
+    [
+        (True, False, 512, 6, "W8A8, 6 workers"),
+        (False, False, 128, None, "4-bit"),
+        (False, True, 256, None, "fp16"),
+        (False, False, None, None, "none"),
+    ],
+)
+def test_bench_reports_the_prefill_it_runs(w8a8, fp16, rows, workers, expected):
+    import bench
+
+    decoder = SimpleNamespace(w8a8=w8a8, fp16=fp16, prefill_rows=rows, prefill_workers=workers)
+    assert bench.prefill_name(decoder).startswith(expected)
+
+
+@pytest.mark.parametrize("n,count", [(511, 1), (512, 1), (513, 2), (1023, 2), (1024, 1), (1025, 2), (2049, 3)])
+def test_token_batch_adaptive_profile(n, count):
+    from types import SimpleNamespace
+
+    from prefill_int8 import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
+
+    decoder = Decoder.__new__(Decoder)
+    decoder.adaptive_prefill = decoder.profile_prefill = True
+    decoder.prefill_rows = 1024
+    decoder.profile_shape = (profile_batches(n, 1024, True), 2, 3, PROFILE_WORDS)
+    words = torch.arange(math.prod(decoder.profile_shape), dtype=torch.int64).view(decoder.profile_shape)
+    decoder.phase_times = SimpleNamespace(read=lambda size: words.numpy().tobytes()[:size])
+    phases, totals = decoder.prefill_profile(n, details=True)
+    assert decoder.profile_shape[0] >= count and phases.shape == (count, 2, 3, len(PHASES))
+    assert torch.all(phases == 1)
+    torch.testing.assert_close(totals.flatten(-2), words[:count, ..., len(PHASES) + 1 :])
+    assert totals.shape[-1] == len(COUNTERS)
+
+
+def _inline_outlined(src):
+    """The kernel source with each outlined function's body in place of its call."""
+    pattern = re.compile(
+        r"^static __attribute__\(\(noinline\)\) (?:TL_HEXAGON_IEEE_ARITHMETIC )?void (\w+)\(.*?\) \{\n(.*?)^\}\n", re.M | re.S
+    )
+    bodies = {m.group(1): m.group(2) for m in pattern.finditer(src)}
+    src = pattern.sub("", src)
+    for name, body in bodies.items():
+        src, count = re.subn(rf"\b{name}\([^;]*\);", lambda _, body=body: body, src)
+        assert count == 1, name
+    return src
+
+
+@pytest.mark.parametrize("rows,workers,profile", [(128, 6, False), (128, 6, True), (1024, 1, True)])
+def test_token_batch_prefill_lowering(tiny_bundle, rows, workers, profile):
+    from prefill_int8 import make_prefill as token_batch
+
+    c, _, _, path = tiny_bundle
+    header = bundle.read_header(path)
+    shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
+    capacity = max(rows, 256)
+    kernel = token_batch(c, shapes, rows, capacity, capacity, workers=workers, adaptive=rows == 1024, profile=profile)
+    ((_, src, _, _),) = lower_kernels([(kernel, [])], target=FP16_SOURCE_TARGET)
+    # The order checks below read the program in order: the outlined nests
+    # (hexagon.outline) in place of their calls.
+    src = _inline_outlined(src)
+    # The second weight panel and residual DMA use one independent grid root.
+    assert "tl_exclusive(shared_projection)" in src
+    for buf in ("up_weight", "xcol"):
+        assert re.search(rf"void\* {buf} = [^;]*projection", src)
+    for buf in ("staging", "up", "codes"):
+        assert f"void* {buf} = tl_exclusive(" in src
+    assert src.count("tl_hexagon_hmx_gemm_int_requant<") == 6
+    assert re.search(r"tl_hexagon_hmx_gemm_int_requant<[^;]+;\s+tl_hexagon_hmx_gemm_int_requant<", src)
+    assert "tl_hexagon_hmx_gemm_int<" not in src
+    assert "tl_hvx_sigmoid_fast(" in src
+    assert "tl_hexagon_dma_async_wait(tl_dma_async, 1)" in src
+    # In the FFN, each hidden write collects two 64-row maps.
+    ffn = src.rsplit("tl_hvx_sigmoid_fast(", 1)[1]
+    assert f"(uint32_t){max(c.ff, c.dim) * 2}, (uint32_t)128, (uint32_t)128, (uint32_t)128, 4)" in ffn
+    # Whole-column strided reads and writes at each supported batch span.
+    width = 64 * 4
+    for dst_stride, src_stride, direction in [(width, c.dim * 4, 3), (c.dim * 4, width, 4)]:
+        for extent in (128, 512, 1024) if rows == 1024 else (128,):
+            descriptor = f"(uint32_t){dst_stride}, (uint32_t){src_stride}, (uint32_t){width}, (uint32_t){extent}, {direction})"
+            assert descriptor in src
+            if extent <= 512:
+                assert descriptor in ffn
+    if rows == 1024:
+        # The next panel and scales may stay pending in both schedules. A
+        # second residual input can stay pending when two short columns fit.
+        for pending in (2, 3):
+            assert f"tl_hexagon_dma_async_wait(tl_dma_async, {pending})" in src
+    # A worker fetches its first down panel while its last gate/up tiles run.
+    assert "(int8_t*)w2_w_w + " in src.rsplit("tl_hvx_sigmoid_fast(", 1)[0]
+    # Down leaves each residual writeback in flight behind the next column;
+    # only the barrier after the last column drains it.
+    store = f"(uint32_t){c.dim * 4}, (uint32_t){width}, (uint32_t){width}, "
+    after = ffn.rsplit(store, 1)[1]
+    after = after[: after.index("tl_cooperative_checkpoint(")]
+    assert after.count("tl_hexagon_dma_async_wait(") == 1
+    assert "}" not in after.split("tl_hexagon_dma_async_wait(tl_dma_async, 0)")[1]
+    assert "double" not in src
+    if profile:
+        assert src.count("HAP_perf_get_pcycles()") > 9
+    else:
+        assert "HAP_perf_get_pcycles()" not in src
+
+
+@DEVICE
+@pytest.mark.parametrize("rows", [128, 1024])
+def test_token_batch_prefill_state_and_continuation(tiny_bundle, rows, tmp_path, monkeypatch):
+    import quantize
+    from prefill_int8 import COUNTERS, PHASES
+    from tilelang.hexagon.target import hexagon_arch
+
+    c, weights, codes, path = tiny_bundle
+    capacity = rows + 128
+    if rows == 1024:
+        # Both down row slabs must consume all K slices before the residual write.
+        monkeypatch.setattr(quantize, "SLICE", c.dim)
+        tensors, meta = build_tensors(c, weights, codes)
+        path = str(tmp_path / "sliced.bundle")
+        bundle.write(path, c.to_dict(), tensors, meta)
+    arch = hexagon_arch(determine_target("hexagon", return_object=True))
+    ref = BundleModel(path, token_batch=True, arch=arch)
+    rng = torch.Generator().manual_seed(1)
+    prompt = torch.randint(0, c.vocab, (rows + 1,), generator=rng)
+    # Enter prefill from decode with a non-aligned cache prefix. One row of
+    # batch two must advance the three-tap convolution by exactly one.
+    prefix = [11, 23, 19]
+    state = ref.new_state()
+    for token in prefix:
+        ref.decode(token, state)
+    h0 = ref.run(prompt[:rows], state)
+    h1 = ref.run(prompt[rows:], state)
+    pos = state.pos
+    k = torch.stack(state.k)
+    v = torch.stack(state.v)
+    conv = torch.stack(state.conv)
+    continuation = [333]
+    for _ in range(4):
+        continuation.append(int(ref.decode(continuation[-1], state).argmax()))
+
+    def compare(got, want, tolerance):
+        error = (got - want).abs().amax()
+        assert error <= tolerance * want.abs().amax().clamp_min(1e-8), float(error)
+
+    decoder = Decoder(path, max_pos=capacity, max_tokens=capacity, prefill_rows=rows, profile_prefill=True)
+    try:
+        assert decoder.w8a8 and decoder.prefill_workers == decoder.session.worker_capacity
+
+        def hidden(rows):
+            return torch.frombuffer(bytearray(decoder.batch_x.read(rows * c.dim * 4)), dtype=torch.float32).reshape(rows, c.dim)
+
+        for split in (False, True):
+            decoder.reset()
+            decoder.run(prefix, 0, len(prefix), len(prefix))
+            previous = [buf.read() for buf in (decoder.kv_k, decoder.kv_v)]
+            if split:
+                decoder.prefill(prompt[:rows].tolist(), len(prefix))
+                compare(hidden(rows), h0, 0.06)
+                decoder.prefill(prompt[rows:].tolist(), len(prefix) + rows)
+            else:
+                decoder.prefill(prompt.tolist(), len(prefix))
+            phases, counters = decoder.prefill_profile(1 if split else len(prompt), details=True)
+            assert phases.shape[:3] == (1 if split else 2, c.layers, decoder.prefill_workers)
+            assert (phases > 0).all()
+            for phase, counter in (("operator norm", "quantize"), ("gate/up", "GEMM"), ("down + residual", "prepare")):
+                assert (counters[..., PHASES.index(phase), COUNTERS.index(counter)].sum(dim=2) > 0).all()
+            gate = counters[:, :, :, PHASES.index("gate/up")].sum(dim=2)
+            for i, valid in enumerate([1] if split else [rows, 1]):
+                chunks = gate[i, :, COUNTERS.index("FP16 chunks")] + gate[i, :, COUNTERS.index("FP32 chunks")]
+                assert (chunks == ((valid + 127) // 128) * 2 * (c.ff // 64)).all()
+                if valid == 1:
+                    assert (gate[i, :, COUNTERS.index("FP16 chunks")] == 0).all()
+            assert (gate[..., COUNTERS.index("hidden submit")] > 0).all()
+            assert (gate[..., COUNTERS.index("hidden peak")] == 0).all()
+            down = counters[..., PHASES.index("down + residual"), COUNTERS.index("hidden peak")].sum(dim=2)
+            assert (down > 0).all()
+            flash = counters[:, list(c.attention_layers), :, PHASES.index("attention")].sum(dim=2)
+            for name in ("QK GEMM", "softmax", "PV GEMM", "attention wait"):
+                assert (flash[..., COUNTERS.index(name)] > 0).all()
+            compare(hidden(1), h1, 0.06)
+            for buf, expected, before in zip((decoder.kv_k, decoder.kv_v), (k, v), previous):
+                actual = torch.frombuffer(bytearray(buf.read()), dtype=torch.float32).view(
+                    len(c.attention_layers), c.kv_heads, capacity, 64
+                )
+                original = torch.frombuffer(bytearray(before), dtype=torch.float32).view_as(actual)
+                assert torch.equal(actual[:, :, : len(prefix)], original[:, :, : len(prefix)])
+                assert torch.equal(actual[:, :, pos:], original[:, :, pos:])
+                compare(actual[:, :, :pos], expected, 0.035)
+            actual = torch.frombuffer(bytearray(decoder.conv_state.read()), dtype=torch.float32).view_as(conv)
+            for got, want in zip(actual, conv):
+                compare(got, want, 0.04)
+            got, _ = decoder.run(continuation[:1], pos, 4, 1)
+            assert got == continuation
+    finally:
+        decoder.close()

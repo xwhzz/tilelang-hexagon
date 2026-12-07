@@ -119,6 +119,36 @@ TIR_DEFINE_TL_BUILTIN(hexagon_load_repeat)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kReadState));
 
+TIR_DEFINE_TL_BUILTIN(hexagon_load_groups)
+    .set_num_inputs(3)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kReadState));
+
+TIR_DEFINE_TL_BUILTIN(hexagon_load_widened_nibbles)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kReadState));
+
+TIR_DEFINE_TL_BUILTIN(hexagon_high_bytes)
+    .set_num_inputs(2)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure));
+
+TIR_DEFINE_TL_BUILTIN(hexagon_mul_round_high_bytes)
+    .set_num_inputs(3)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure));
+
+TIR_DEFINE_TL_BUILTIN(hexagon_panel_sum)
+    .set_num_inputs(7)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(hexagon_panel_sum_accumulate)
+    .set_num_inputs(3)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure));
+
 TIR_DEFINE_TL_BUILTIN(hexagon_load_interleave)
     .set_num_inputs(5)
     .set_attr<TCallEffectKind>("TCallEffectKind",
@@ -150,6 +180,22 @@ TIR_DEFINE_TL_BUILTIN(hexagon_hmx_gemm)
     .set_attr<TSharedOperandAlignment>(kSharedOperandAlignment,
                                        {0, 0, 0, 0, 0, 0, 0, 2048, 0, 2048, 0,
                                         128, 0, 0, 2048, 256});
+
+TIR_DEFINE_TL_BUILTIN(hexagon_hmx_gemm_int)
+    .set_num_inputs(14)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque))
+    .set_attr<TSharedOperandAlignment>(kSharedOperandAlignment,
+                                       {0, 0, 0, 0, 0, 0, 0, 2048, 0, 128, 0, 0,
+                                        2048, 256});
+
+TIR_DEFINE_TL_BUILTIN(hexagon_hmx_gemm_int_requant)
+    .set_num_inputs(15)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque))
+    .set_attr<TSharedOperandAlignment>(kSharedOperandAlignment,
+                                       {0, 0, 0, 0, 0, 0, 0, 2048, 0, 128, 0, 0,
+                                        0, 2048, 256});
 
 TIR_DEFINE_TL_BUILTIN(hexagon_hmx_gemm_blockscaled)
     .set_num_inputs(24)

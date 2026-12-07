@@ -524,15 +524,16 @@ TL_DEVICE HVX_Vector tl_hvx_erf_fast_vsf(HVX_Vector x) {
 // relative for exp and exp2 and 2 ulps absolute for sigmoid, at a third to a
 // half of the cycles of two fp32 registers.
 // ---------------------------------------------------------------------------
-#if __HVX_ARCH__ >= 79
-// Older HVX qfloat arithmetic does not meet these functions' error bounds.
-// Those targets use the fp32 register kernels with one final fp16 rounding.
 TL_DEVICE HVX_Vector tl_hvx_splat_hf(float c) {
   __fp16 h = static_cast<__fp16>(c);
   short bits;
   __builtin_memcpy(&bits, &h, 2);
   return Q6_Vh_vsplat_R(bits);
 }
+
+#if __HVX_ARCH__ >= 79
+// Older HVX qfloat arithmetic does not meet these functions' error bounds.
+// Those targets use the fp32 register kernels with one final fp16 rounding.
 
 // 2^x for x clamped to [-14, 15], and 0 below -14 (softmax masks with -inf):
 // k = round(x) from the truncation of x + 16.5, f = x - k in [-0.5, 0.5], 2^f
@@ -592,34 +593,55 @@ TL_DEVICE HVX_Vector tl_hvx_exp_fast_vhf(HVX_Vector x) {
       under, Q6_V_vzero(),
       Q6_Vh_vadd_VhVh(Q6_Vhf_equals_Vqf16(p), Q6_Vh_vasl_VhR(k, 10)));
 }
+#endif
 
-// 1/y for y in [1, 2^14]: two Newton steps from the bit-pattern seed, each
-// r - r (y r - 1), whose correction is small and so rounds finely. v79 has no
-// hf - qf16, so a step negates (r (y r - 1) - r).
-TL_DEVICE HVX_Vector tl_hvx_recip_fast_vhf(HVX_Vector y) {
-  HVX_Vector r = Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(0x77A0), y);
-  HVX_Vector one = tl_hvx_splat_hf(1.0f);
-  HVX_Vector sign = Q6_Vh_vsplat_R(static_cast<short>(0x8000));
-#pragma clang loop unroll(full)
-  for (int i = 0; i < 2; ++i) {
-    HVX_Vector d = Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(y, r), one);
-    HVX_Vector c = Q6_Vqf16_vmpy_Vqf16Vhf(d, r);
-    r = Q6_V_vxor_VV(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(c, r)), sign);
-  }
-  return r;
-}
-
-// 1 / (1 + e^-x) for x clamped to [-9.7, 9.7], so that 1 + e^-x stays below
-// 2^14 and the reciprocal's seed positive (below -9.7 the sigmoid is 6e-5 or
-// less). e^-x is 2^(-x log2 e) with the product rounded to fp16: its error
-// grows with |x|, where the sigmoid no longer depends on it.
+#if __HVX_ARCH__ >= 73
+// The sigmoid's table lookup is half-bit and integer arithmetic only (no
+// qf16 multiply, whose rounding is what keeps exp and exp2 above off older
+// targets), and every instruction it takes exists from v73 on. It serves the
+// fp16 fast sigmoid there too; the fp32 fallback costs the W8A8 gate map a
+// measured 2.9x in simulator cycles.
+// Interpolate sigmoid(-|x|) between quarter-unit knots. A pair of byte
+// indices selects consecutive Q15 endpoints. For f=1/(1+exp(j/4)), each
+// endpoint is round(32768*(f - f*(1-f)*(1-2*f)/192)), correcting the mean
+// interpolation error on the neighboring intervals. A missing endpoint at
+// x=8 contributes zero. The maximum absolute error is tested over binary16.
 TL_DEVICE HVX_Vector tl_hvx_sigmoid_fast_vhf(HVX_Vector x) {
-  x = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(x, tl_hvx_splat_hf(-9.7f)),
-                         tl_hvx_splat_hf(9.7f));
-  HVX_Vector e = tl_hvx_exp2_fast_vhf(Q6_Vhf_equals_Vqf16(
-      Q6_Vqf16_vmpy_VhfVhf(x, tl_hvx_splat_hf(-1.4426950408889634f))));
-  return tl_hvx_recip_fast_vhf(
-      Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e, tl_hvx_splat_hf(1.0f))));
+  alignas(128) static constexpr int16_t table[64] = {
+      16384, 0, 14341, 0, 12361, 0, 10499, 0, 8797, 0, 7281, 0, 5962, 0,
+      4836,  0, 3892,  0, 3112,  0, 2476,  0, 1960, 0, 1547, 0, 1217, 0,
+      956,   0, 749,   0, 586,   0, 459,   0, 358,  0, 280,  0, 218,  0,
+      170,   0, 133,   0, 103,   0, 81,    0, 63,   0, 49,   0, 38,   0,
+      30,    0, 23,    0, 18,    0, 14,    0};
+  HVX_Vector mag = Q6_V_vand_VV(x, Q6_Vh_vsplat_R(0x7fff));
+  // Multiplying a normal binary16 magnitude by 4096 adds 12 to its
+  // exponent. Subnormals and the smallest normals both truncate to zero.
+  HVX_Vector clipped = Q6_Vuh_vmin_VuhVuh(mag, Q6_Vh_vsplat_R(0x47ff));
+  HVX_Vector q =
+      Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(clipped, Q6_Vh_vsplat_R(12 << 10)));
+  // q is in [0, 32752]. The shift and the scale below run as multiplies,
+  // (q * 32 * 2) >> 16 and (q & 1023) * 32, exact in that range: the two
+  // shift resources of a packet also take every qfloat rounding and the two
+  // lookups, while a map such as SwiGLU leaves multiply resources free. On v79
+  // that took SwiGLU from 14.5 to 12.5 packets for 64 lanes.
+  HVX_Vector bin = Q6_Vh_vmpy_VhRh_s1_sat(q, 0x00200020);
+  HVX_Vector indices =
+      Q6_Vh_vadd_VhVh(Q6_Vb_vshuffe_VbVb(bin, bin), Q6_Vh_vsplat_R(0x100));
+  HVX_Vector lut = *reinterpret_cast<const HVX_Vector *>(table);
+  HVX_VectorPair pair = Q6_Wh_vlut16_VbVhR(indices, lut, 0);
+  pair = Q6_Wh_vlut16or_WhVbVhR(pair, indices, lut, 1);
+  HVX_Vector fraction =
+      Q6_Vh_vmpyi_VhRb(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(1023)), 0x20202020);
+  HVX_Vector neg = Q6_Vh_vadd_VhVh(
+      Q6_V_lo_W(pair),
+      Q6_Vh_vmpy_VhVh_s1_rnd_sat(
+          fraction, Q6_Vh_vsub_VhVh(Q6_V_hi_W(pair), Q6_V_lo_W(pair))));
+  // The smallest normal binary16 tail is two Q15 units.
+  neg = Q6_Vh_vmax_VhVh(neg, Q6_Vh_vsplat_R(2));
+  HVX_Vector pos = Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(32767), neg);
+  HVX_Vector code = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), x), neg, pos);
+  return Q6_Vuh_vsub_VuhVuh_sat(Q6_Vhf_equals_Vh(code),
+                                Q6_Vh_vsplat_R(15 << 10));
 }
 #endif
 
@@ -765,10 +787,13 @@ TL_HVX_MATH(erf, tl_hvx_erf_vsf)
 #if __HVX_ARCH__ >= 79
 TL_HVX_MATH_HF(exp_fast, tl_hvx_exp_fast_vsf, tl_hvx_exp_fast_vhf)
 TL_HVX_MATH_HF(exp2_fast, tl_hvx_exp2_fast_vsf, tl_hvx_exp2_fast_vhf)
-TL_HVX_MATH_HF(sigmoid_fast, tl_hvx_sigmoid_fast_vsf, tl_hvx_sigmoid_fast_vhf)
 #else
 TL_HVX_MATH(exp_fast, tl_hvx_exp_fast_vsf)
 TL_HVX_MATH(exp2_fast, tl_hvx_exp2_fast_vsf)
+#endif
+#if __HVX_ARCH__ >= 73
+TL_HVX_MATH_HF(sigmoid_fast, tl_hvx_sigmoid_fast_vsf, tl_hvx_sigmoid_fast_vhf)
+#else
 TL_HVX_MATH(sigmoid_fast, tl_hvx_sigmoid_fast_vsf)
 #endif
 TL_HVX_MATH(log_fast, tl_hvx_log_fast_vsf)

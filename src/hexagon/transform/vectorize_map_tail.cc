@@ -23,7 +23,7 @@ ffi::Optional<Stmt> VectorizeMapTail(const For &loop,
   const auto *store = loop->body.as<BufferStoreNode>();
   const auto *extent = as_const_int(loop->extent);
   if (!store || store->predicate || !extent || !loop->HasTrivialStep() ||
-      !loop->annotations.empty() || loop->thread_binding.defined())
+      HasLoopConstraints(loop->annotations) || loop->thread_binding.defined())
     return std::nullopt;
 
   DataType type = store->buffer->dtype;

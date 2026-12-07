@@ -165,3 +165,30 @@ def test_accumulating_half_extrema_preserve_float_initial_values(arch, tmp_path)
         combine = np.maximum if op == "max" else np.minimum
         expected = combine(init, combine.reduce(values, axis=1))
         np.testing.assert_array_equal(actual[:, 2:72][finite], expected[finite])
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_crouton_row_sums_match_the_transpose_tree(arch, tmp_path):
+    """The pipelined v79 row sums of Crouton tiles are the transpose tree's,
+    bit for bit (on v73 both are the tree)."""
+    root = Path(__file__).resolve().parents[3]
+    executable = tmp_path / "row-sum"
+    compiled = subprocess.run(
+        [_tool("hexagon-clang++"), f"-m{arch}", "-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17"]
+        + ["-mllvm", "--disable-handle-qfp", "-mllvm", "-hexagon-insert=false", "-I", str(root / "src")]
+        + [str(Path(__file__).with_name("hvx_crouton_row_sum_sim.cc")), "-o", str(executable)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    simulated = subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", str(executable)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert simulated.returncode == 0, simulated.stdout + simulated.stderr
+    assert simulated.stdout.startswith("0 of "), simulated.stdout

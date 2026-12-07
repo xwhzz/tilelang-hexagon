@@ -23,6 +23,7 @@ calls, with the weights.
 is written to ``tokens[t + 1]`` and feeds the next.
 """
 
+import math
 import os
 import sys
 from types import SimpleNamespace
@@ -494,6 +495,74 @@ def rope_tables(c: Config, max_pos: int) -> tuple:
     return angles.cos().float().contiguous(), angles.sin().float().contiguous()
 
 
+def select_w8a8(header: dict, prefill_rows, w8a8: bool | None) -> bool:
+    """Whether a Decoder of this bundle runs the token-batch W8A8 prefill
+    (prefill_int8.py). By default (`w8a8` None) it does whenever it can: on a
+    4-bit bundle whose projections are signed Q4 in groups of 64
+    (w8a8.validate_q4), with a prefill (`prefill_rows` not None). Otherwise
+    the 4-bit or the fp16 bundle's own prefill runs. `w8a8` True requires the
+    W8A8 prefill, False opts out of it."""
+    from w8a8 import validate_q4
+
+    if w8a8 is False:
+        return False
+    if not header["quant"]:
+        reason = "the fp16 bundle has no Q4 projections"
+    elif prefill_rows is None:
+        reason = "prefill_rows=None runs prompts through the decode"
+    else:
+        try:
+            validate_q4(header)
+            reason = None
+        except ValueError as error:
+            reason = str(error)
+    if reason is not None:
+        if w8a8:
+            raise ValueError(f"the W8A8 prefill is unavailable: {reason}")
+        return False
+    if prefill_rows != "auto" and (prefill_rows <= 0 or prefill_rows % 128):
+        raise ValueError(
+            f"the W8A8 prefill takes chunks of a positive multiple of 128 rows, not prefill_rows={prefill_rows}; "
+            "pass w8a8=False for the 4-bit prefill"
+        )
+    return True
+
+
+def prefill_worker_count(requested: int | None, capacity: int) -> int:
+    """The W8A8 prefill's workers: `requested`, or the DSP's `capacity`
+    (Session.worker_capacity) when None. The kernel takes any count from 1,
+    but its cooperative grid needs all of them at once, and a DSP runs at
+    most `capacity` (6 on the v79 phone, 4 on the v73 board): more fail with
+    TL_ERR_GRID."""
+    if requested is None:
+        return capacity
+    if not 1 <= requested <= capacity:
+        raise ValueError(f"the W8A8 prefill runs 1 to {capacity} workers on this DSP (its worker capacity), not {requested}")
+    return requested
+
+
+def add_prefill_arguments(parser) -> None:
+    """The command line's choice of the 4-bit bundle's prefill, as the
+    Decoder's `w8a8` and `prefill_workers` (prefill_options)."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--no-w8a8",
+        dest="w8a8",
+        action="store_const",
+        const=False,
+        default=None,
+        help="opt out of the token-batch W8A8 prefill, the default on a group-64 Q4 bundle, for the 4-bit prefill",
+    )
+    group.add_argument(
+        "--w8a8", dest="w8a8", action="store_const", const=True, help="require the W8A8 prefill (an error if the bundle cannot)"
+    )
+    parser.add_argument("--workers", type=int, default=None, help="W8A8 prefill workers (default: the DSP's worker capacity)")
+
+
+def prefill_options(args) -> dict:
+    return {"w8a8": args.w8a8, "prefill_workers": args.workers}
+
+
 class Decoder:
     """A model on the device, in one session: its decode and prefill kernels,
     with the bundle, the KV cache and the conv state resident across calls.
@@ -503,9 +572,10 @@ class Decoder:
 
     The bundle is read from `device_path` on the phone when given (push it there
     once), and the host needs only its header at `bundle_path`; else it is
-    written from the host. `prefill_rows` is the prefill's chunk ("auto": 128
-    rows for the 4-bit bundle, 256 for the fp16 one; None: prompts run through
-    the decode, a token a step). Generation uses as many calls as needed to
+    written from the host. `prefill_rows` is the prefill's chunk ("auto": 512
+    or 1024 rows for W8A8 depending on request length and target VTCM
+    capacity, 128 for the 4-bit prefill, 256 for fp16; None: prompts run
+    through the decode, a token a step). Generation uses as many calls as needed to
     fit each call in the `max_tokens` scratch slots and the full request in
     the `max_pos` context positions.
 
@@ -513,7 +583,14 @@ class Decoder:
     weights and its cache of max_pos positions fit), each a stage of the
     layers (decode_fp16.plan_stages) with its slices of the weights and its
     own KV cache and conv state, and each step goes through the stages in
-    turn (Session.pipeline)."""
+    turn (Session.pipeline).
+
+    A 4-bit bundle of group-64 Q4 projections prefills with the token-batch
+    W8A8 kernel (prefill_int8.py) unless `w8a8` is False (select_w8a8); True
+    requires it. Its `prefill_workers` default to the DSP's worker capacity
+    (prefill_worker_count); `profile_prefill` records its phases' cycles."""
+
+    w8a8 = False
 
     def __init__(
         self,
@@ -523,13 +600,24 @@ class Decoder:
         max_tokens: int = 4096,
         prefill_rows: int | str | None = "auto",
         processes: int | str = "auto",
+        *,
+        w8a8: bool | None = None,
+        prefill_workers: int | None = None,
+        profile_prefill: bool = False,
     ):
         header = bundle.read_header(bundle_path)
         c = Config.from_dict(header["config"])
         self.c, self.header, self.max_pos, self.max_tokens = c, header, max_pos, max_tokens
         # The fp16 bundle has no quantized tensors.
         self.fp16 = fp16 = not header["quant"]
-        self.prefill_rows = (256 if fp16 else 128) if prefill_rows == "auto" else prefill_rows
+        self.w8a8 = w8a8 = select_w8a8(header, prefill_rows, w8a8)
+        if prefill_workers is not None and not w8a8:
+            raise ValueError("prefill_workers sets the W8A8 prefill's workers, but this decoder runs another prefill")
+        if profile_prefill and not w8a8:
+            raise ValueError("phase profiling requires W8A8 prefill")
+        self.prefill_workers, self.profile_prefill = prefill_workers, profile_prefill
+        self.adaptive_prefill = w8a8 and prefill_rows == "auto" and min(max_tokens, max_pos) >= 1024
+        self.prefill_rows = (512 if w8a8 else 256 if fp16 else 128) if prefill_rows == "auto" else prefill_rows
         assert max_pos % POS_BLOCK == 0
         if fp16:
             self._open_fp16(bundle_path, device_path, processes)
@@ -549,16 +637,46 @@ class Decoder:
         c, header, max_pos, max_tokens = self.c, self.header, self.max_pos, self.max_tokens
         shapes = {k: tuple(v["shape"]) for k, v in header["tensors"].items()}
         kernels = [(make_decode(c, shapes, max_pos, max_tokens), [])]
-        if self.prefill_rows:
-            kernels.append(
-                (
-                    make_prefill(
-                        c, shapes, self.prefill_rows, max_pos, max_tokens, bundle.has_normal_scales(bundle_path, header), target=target
-                    ),
-                    [],
+        if self.w8a8:
+            from tvm.error import InternalError
+            from prefill_int8 import PROFILE_WORDS, make_prefill as make_int8_prefill, profile_batches
+            from tilelang.hexagon.runtime.session import device_worker_capacity
+
+            # The grid's size is the kernel's: ask the DSP before compiling it.
+            self.prefill_workers = prefill_worker_count(self.prefill_workers, device_worker_capacity(target))
+            adaptive = self.adaptive_prefill and int(target.attrs.get("vtcm-capacity", 0)) > 0
+            for tb in (1024, 512) if adaptive else (self.prefill_rows,):
+                self.adaptive_prefill = adaptive and tb == 1024
+                kernel = make_int8_prefill(
+                    c,
+                    shapes,
+                    tb,
+                    max_pos,
+                    max_tokens,
+                    workers=self.prefill_workers,
+                    profile=self.profile_prefill,
+                    adaptive=self.adaptive_prefill,
                 )
-            )
-        self.session = Session(kernels, target=target)
+                try:
+                    self.session = Session([*kernels, (kernel, [])], target=target)
+                except InternalError as error:
+                    # Only the compiler's static capacity check can select the
+                    # smaller automatic schedule. Surface every other failure.
+                    if self.adaptive_prefill and any(
+                        msg in str(error)
+                        for msg in ("simultaneous VTCM arenas", "bytes of VTCM, more than the target's", "A worker's VTCM arena takes")
+                    ):
+                        continue
+                    raise
+                self.prefill_rows = tb
+                break
+        else:
+            if self.prefill_rows:
+                kernel = make_prefill(
+                    c, shapes, self.prefill_rows, max_pos, max_tokens, bundle.has_normal_scales(bundle_path, header), target=target
+                )
+                kernels.append((kernel, []))
+            self.session = Session(kernels, target=target)
         self.weights = bundle.load(self.session, bundle_path, device_path)
         La, Lc = len(c.attention_layers), c.layers - len(c.attention_layers)
         D, F, HD = c.dim, c.ff, c.head_dim
@@ -587,6 +705,18 @@ class Decoder:
         attn = [int(c.is_attention(i)) for i in range(c.layers)]
         kinds = [[a, sum(attn[:i]) if a else i - sum(attn[:i])] for i, a in enumerate(attn)]
         self.kinds = resident(torch.tensor(kinds, dtype=torch.int32))
+        self.batch_scratch = []
+        if self.w8a8:
+            tb = self.prefill_rows
+            self.batch_x = resident(nbytes=tb * D * 4)
+            self.profile_shape = (profile_batches(max_tokens, tb, self.adaptive_prefill), c.layers, self.prefill_workers, PROFILE_WORDS)
+            self.phase_times = resident(nbytes=8 * (math.prod(self.profile_shape) if self.profile_prefill else 1))
+            self.batch_scratch = [
+                self.batch_x,
+                resident(nbytes=tb * max(D, F) * 2),
+                resident(nbytes=tb * c.heads * HD * 2),
+                self.phase_times,
+            ]
         self.logits = resident(nbytes=c.vocab * 4)
         self.scores = resident(nbytes=max_tokens * 4)
         self.sampling = resident(nbytes=2 * 4)
@@ -891,7 +1021,7 @@ class Decoder:
         assert R and pos0 >= 0 and 1 <= n <= self.max_tokens and pos0 + n <= self.max_pos
         chunks = -(-n // R)
         fits = pos0 + chunks * R <= self.max_pos
-        assert self.fp16 or fits
+        assert self.fp16 or self.w8a8 or fits
         self._chat_tokens = None
         ids = torch.tensor(list(tokens), dtype=torch.int32)
         if self.fp16:
@@ -912,8 +1042,25 @@ class Decoder:
         else:
             self.tokens.write(ids)
             state = (*self.rope, self.kv_k, self.kv_v, self.conv_state, self.kinds)
-            self.session.kernels[1](*self.prefill_args, *state, self.tokens, pos0, n)
+            self.session.kernels[1](*self.prefill_args, *state, *self.batch_scratch, self.tokens, pos0, n)
             self.seconds = self.session.last_run_seconds()
+
+    def prefill_profile(self, n, *, details=False):
+        """Phase intervals and optionally their subcounters, by batch, layer and worker."""
+        from prefill_int8 import COUNTERS, PHASES
+
+        if not self.profile_prefill:
+            raise ValueError("phase profiling was disabled")
+        rows = 512 if self.adaptive_prefill and n < 1024 else self.prefill_rows
+        count = -(-n // rows)
+        shape = (count, *self.profile_shape[1:])
+        ticks = torch.frombuffer(bytearray(self.phase_times.read(8 * math.prod(shape))), dtype=torch.int64)
+        words = ticks.view(shape)
+        phases = words[..., : len(PHASES) + 1].diff(dim=-1)
+        if details:
+            totals = words[..., len(PHASES) + 1 :].reshape(*shape[:-1], len(PHASES), len(COUNTERS))
+            return phases, totals
+        return phases
 
     def score(self, tokens: list) -> list:
         """From an empty context, log p(tokens[i + 1] | tokens[: i + 1]) for
@@ -967,7 +1114,7 @@ class Decoder:
             # Use whole prefill tiles between calls when the token buffer fits
             # them. A single call keeps its original chunk boundaries.
             n = remaining if remaining <= capacity else (capacity // rows * rows or capacity)
-            if not self.fp16 and pos + -(-n // rows) * rows > self.max_pos:
+            if not (self.fp16 or self.w8a8) and pos + -(-n // rows) * rows > self.max_pos:
                 # The quantized prefill stores full physical rows. Finish the
                 # physical tail with the same forced decode path as below.
                 n = (self.max_pos - pos) // rows * rows
