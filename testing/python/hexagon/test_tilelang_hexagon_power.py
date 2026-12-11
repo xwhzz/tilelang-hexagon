@@ -47,6 +47,24 @@ def test_hmx_sessions_start_after_the_vote_and_end_before_its_removal():
     assert opening.index("tl_hexagon_take() == TL_OK") < opening.rindex("tl_hexagon_close();")
 
 
+def _power_function(name):
+    """The body of a function of power.h."""
+    from tilelang.env import TILELANG_TEMPLATE_PATH
+
+    with open(os.path.join(TILELANG_TEMPLATE_PATH, "tl_templates", "hexagon", "power.h")) as f:
+        header = f.read()
+    start = header.index(f"void {name}(")
+    return header[start : header.index("\n}\n", start)]
+
+
+def test_v79_votes_for_ddr_performance_mode():
+    # DMA-bound kernels need DDR performance mode. The request exists from v79
+    # on; the vote's removal turns it off.
+    guarded = "#if __HEXAGON_ARCH__ >= 79\n  HAP_set_ddr_perf_mode(&req, {});\n#endif\n  HAP_power_set(&tl_power_ctx, &req);"
+    assert guarded.format(1) in _power_function("tl_power_vote")
+    assert guarded.format(0) in _power_function("tl_power_unvote")
+
+
 def _clock_probe(with_hmx):
     """The cycles and microseconds of a fixed HVX loop; with an HMX gemm or not."""
 
