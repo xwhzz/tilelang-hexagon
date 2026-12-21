@@ -12,7 +12,9 @@ from types import SimpleNamespace
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
+from tilelang.hexagon.target import hexagon_arch
 
+from convert import TILE
 from decode_fp16 import POS_BLOCK, RopeLayout, kv_layouts, kv_plan
 from decode_qwen3 import stage_shapes
 from model import FULL
@@ -56,6 +58,16 @@ HD = 128
 # HMX requantization fusion. The other 864 KiB overlay the phases.
 PRIVATE_BYTES = (896 - 32) * 1024
 EPILOGUE_OFFSET = 652 * 1024
+V_BYTES = 2 * KEYS * HD * 2  # two fp16 slots
+
+
+def split_v_dma(rows, target):
+    """Each V panel spans 32 columns across all positions of all stage layers."""
+    # Match CanUse2DDescriptor in hexagon/op/dma.cc. Use the narrow
+    # limit if the caller has not fixed the target yet.
+    arch = hexagon_arch(target)
+    limit = 0xFFFFFF if arch and int(arch[1:]) >= 75 else 0xFFFF
+    return rows * TILE * 2 > limit
 
 
 def schedule(c, shapes, tb, workers):
@@ -81,9 +93,11 @@ def _panels(work, width, count):
     return SimpleNamespace(tile=tile, w=weights)
 
 
-def buffers(plan, w, x, hid, partial, eps, profile):
+def buffers(plan, w, x, hid, partial, eps, profile, split_v):
     width = max(plan.d, plan.f)
-    work = T.alloc_shared((PRIVATE_BYTES,), "uint8", align=2048)
+    # A split V load has its own allocation, carved out of the same budget.
+    size = PRIVATE_BYTES - V_BYTES if split_v else PRIVATE_BYTES
+    work = T.alloc_shared((size,), "uint8", align=2048)
     return SimpleNamespace(
         plan=plan,
         worker=w,
@@ -386,7 +400,7 @@ def qkv(bf, W, S, layer, valid, base, io):
             T.sync_grid()
 
 
-def flash_workspace(work, group):
+def flash_workspace(work, group, split_v=False):
     offset = group * ATT * HD * 4
 
     def half(shape):
@@ -399,7 +413,11 @@ def flash_workspace(work, group):
         acc_o=workspace_view(work, (group, ATT, HD), "float32"),
         q=half((group, ATT, HD)),
         k=half((2, KEYS, HD)),
-        v=half((2, KEYS, HD)),
+        # A split DMA uses nonzero column offsets. LowerTileOp remaps
+        # those through the Crouton layout for allocated buffers. An
+        # address-based workspace view would advance just 32 elements
+        # per descriptor instead of a whole KEYS x 32 panel.
+        v=T.alloc_shared((2, KEYS, HD), "float16", align=2048) if split_v else half((2, KEYS, HD)),
         s=half((ATT, KEYS)),
         p=half((ATT, KEYS)),
         staging=half((2, ATT, HD)),
@@ -483,8 +501,12 @@ def flash(bf, io, fa, layer, base, valid, group: int, heads: int, max_pos: int):
         T.sync_grid()
 
 
-def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, profile=False):
-    """One token batch per pipeline step. Only the first stage embeds."""
+def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, profile=False, target=None):
+    """One token batch per pipeline step. Only the first stage embeds.
+
+    Pass the compilation target to reuse the workspace for a single 2D
+    V transfer. With no target we assume the narrower v73 stride limit.
+    """
     layers = range(c.layers) if layers is None else layers
     sh = stage_shapes(c, shapes, layers)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
@@ -495,6 +517,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     group = H // KH
     rope = RopeLayout(c)
     rows = kv_plan(c, max_pos, layers)[2]
+    split_v = split_v_dma(rows, target)
     batches = -(-max_tokens // tb)
 
     @T.macro
@@ -542,11 +565,11 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
         with T.Kernel(workers, num_workers=workers, cooperative=True) as w:
             T.annotate_dma_only(x, hid, partial)
             T.annotate_write_through(kv_k, kv_v, queries)
-            bf = buffers(plan, w, x, hid, partial, c.eps, profile)
+            bf = buffers(plan, w, x, hid, partial, c.eps, profile, split_v)
             io = SimpleNamespace(
                 k=kv_k, v=kv_v, queries=queries, cos=rope_cos, sin=rope_sin, span=rope.spans[FULL].start, q_norm=q_norm, k_norm=k_norm
             )
-            fa = flash_workspace(bf.work, group)
+            fa = flash_workspace(bf.work, group, split_v)
             mapping = layouts(bf, (qkv_w, out_w, w13_w, w2_w))
             mapping.update(kv_layouts(kv_k, kv_v))
             mapping.update(kv_layouts(fa.k, fa.v))

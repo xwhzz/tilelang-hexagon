@@ -56,12 +56,21 @@ def test_sliced_preparations():
         pp.schedule(c, sh, 1024, 6)
 
 
+@pytest.mark.parametrize("arch,bits", [(None, 16), ("v73", 16), ("v75", 24), ("v79", 24)])
+def test_v_dma_stride_limit(arch, bits):
+    target = {"kind": "hexagon", "mcpu": "hexagon" + arch} if arch else None
+    rows = (1 << bits) // 64
+    assert not pp.split_v_dma(rows - 1, target)
+    assert pp.split_v_dma(rows, target)
+
+
 @pytest.mark.parametrize(
     ("arch", "workers", "tb", "start", "stop", "profile"),
     [
         ("v79", 6, 512, 0, 18, False),
         ("v73", 4, 512, 18, 36, True),
         ("v73", 4, 1024, 11, 25, True),
+        ("v79", 4, 1024, 11, 25, True),
         ("v79", 4, 1024, 0, 1, False),
     ],
 )
@@ -70,8 +79,8 @@ def test_sliced_arena(arch, workers, tb, start, stop, profile):
 
     c = _wide(1 if stop == 1 else 36)
     capacity = 32768 if start == 11 else 4096
-    fn = make_prefill(c, _shapes(c), tb, capacity, 4096, range(start, stop), workers=workers, profile=profile)
     target = {"kind": "hexagon", "mcpu": "hexagon" + arch, "vtcm-capacity": 8 << 20}
+    fn = make_prefill(c, _shapes(c), tb, capacity, 4096, range(start, stop), workers=workers, profile=profile, target=target)
     ((_, src, _, _),) = lower_kernels([(fn, [])], target=target)
     assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 2048,") == 12
     assert "tl_hexagon_hmx_gemm_int<" not in src
@@ -80,6 +89,18 @@ def test_sliced_arena(arch, workers, tb, start, stop, profile):
     assert "TL_HEXAGON_USES_COOPERATIVE" in src
     assert ("embed_s_w[" in src) == (start == 0)
     assert "tl_hexagon_cache_writeback((&(kv_k_w[" in src and "tl_hexagon_cache_writeback((&(kv_v_w[" in src
+    # Initial V load and lookahead. A 2D stride beyond the descriptor
+    # limit needs four contiguous 8 KiB destinations in each fp16 slot.
+    loads = [line for line in src.splitlines() if "dma_async_submit(" in line and "kv_v_w[" in line]
+    stride = 64 * capacity * (stop - start)
+    if stride > (0xFFFF if arch == "v73" else 0xFFFFFF):
+        assert len(loads) == 8
+        assert all("(uint32_t)8192, (uint32_t)8192, (uint32_t)8192, (uint32_t)1," in line for line in loads)
+        for i, line in enumerate(loads[:4]):
+            assert f"[{i * 4096}]" in line.split("kv_v_w")[0]
+    else:
+        assert len(loads) == 2
+        assert all(f"(uint32_t)8192, (uint32_t){stride}, (uint32_t)8192, (uint32_t)4," in line for line in loads)
     worker, grid = map(int, re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", src).groups())
     assert grid == 2 * tb * (2048 + 4)
     assert -(-worker // 2048) * 2048 * workers + grid <= 8 << 20
@@ -93,8 +114,9 @@ def test_single_slice_tiny_lowers(dim):
     from prefill_int8 import make_prefill
 
     c = replace(_wide(3), dim=dim, heads=dim // 128, kv_heads=4, ff=2048, vocab=1409)
-    fn = make_prefill(c, _shapes(c), 512, 1536, 1536, workers=6)
-    ((_, src, _, _),) = lower_kernels([(fn, [])], target={"kind": "hexagon", "mcpu": "hexagonv79", "vtcm-capacity": 8 << 20})
+    target = {"kind": "hexagon", "mcpu": "hexagonv79", "vtcm-capacity": 8 << 20}
+    fn = make_prefill(c, _shapes(c), 512, 1536, 1536, workers=6, target=target)
+    ((_, src, _, _),) = lower_kernels([(fn, [])], target=target)
     assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 1024,") == (5 if dim == 1024 else 0)
     assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 2048,") == (1 if dim == 1024 else 6)
     assert src.count("tl_hexagon_hmx_gemm<") == 2
@@ -138,11 +160,13 @@ def _append(d, prefix, prompt):
     end = len(prefix) + len(prompt)
     after = d.kv_positions(d.max_pos)
     cache = []
-    for old, new in zip(before, after, strict=True):
-        for a, b in zip(old[:2], new[:2], strict=True):
-            assert torch.equal(a[:, : len(prefix)], b[:, : len(prefix)])
-            assert torch.isnan(b[:, end:]).all()
-            assert torch.isfinite(b[:, :end]).all()
+    for layer, (old, new) in enumerate(zip(before, after, strict=True)):
+        for kind, a, b in zip(("K", "V"), old[:2], new[:2], strict=True):
+            where = f"{len(d.stages)} stage(s), layer {layer} {kind}, append [{len(prefix)}, {end})"
+            assert torch.equal(a[:, : len(prefix)], b[:, : len(prefix)]), where
+            assert torch.isnan(b[:, end:]).all(), where
+            finite = torch.isfinite(b[:, :end]).all(dim=-1)
+            assert finite.all(), f"{where}, first nonfinite (head, position) {(~finite).nonzero()[0].tolist()}"
             cache.append(b[:, :end])
     rows = (len(prompt) - 1) % d.prefill_rows + 1
     x = torch.frombuffer(bytearray(d.batch_x.read(rows * d.c.dim * 4)), dtype=torch.float32).reshape(rows, d.c.dim)

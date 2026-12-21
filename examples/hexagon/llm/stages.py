@@ -674,7 +674,7 @@ def open_qwen3(
             batch_key = (*key, len(st.layers))
             if batch_key not in batch_indices:
                 batch_indices[batch_key] = len(prefills)
-                fn = make_prefill(c, shapes, rows, max_pos, max_tokens, st.layers, workers=workers, profile=profile)
+                fn = make_prefill(c, shapes, rows, max_pos, max_tokens, st.layers, workers=workers, profile=profile, target=target)
                 prefills.extend(lower_kernels([(fn, [])], target))
             st.prefill_kernel = batch_indices[batch_key]
 

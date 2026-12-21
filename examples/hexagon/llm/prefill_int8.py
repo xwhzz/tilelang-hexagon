@@ -760,7 +760,7 @@ def flash(bf, fa, ai, base, valid, group: int, heads: int, nw: int, max_pos: int
         flash_stamp(clock, "attention wait")
 
 
-def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, profile=False, adaptive=False):
+def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, profile=False, adaptive=False, target=None):
     """The prefill of `tb`-row token batches on a cooperative grid of
     `workers` programs. LFM2 accepts any worker count from 1 up to the
     DSP capacity. Qwen3 runs a layer range with four or six workers."""
@@ -769,7 +769,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
 
         if adaptive:
             raise ValueError("Qwen3 uses a fixed batch size per pipeline step")
-        return qwen3_prefill(c, shapes, tb, max_pos, max_tokens, layers, workers=workers, profile=profile)
+        return qwen3_prefill(c, shapes, tb, max_pos, max_tokens, layers, workers=workers, profile=profile, target=target)
     if layers is not None:
         raise ValueError("LFM2 W8A8 prefill runs all layers")
     if not is_lfm2(c) or c.head_dim != B or c.heads * B != c.dim or c.heads % c.kv_heads:

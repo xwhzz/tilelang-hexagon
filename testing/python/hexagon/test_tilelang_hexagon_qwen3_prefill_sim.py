@@ -199,6 +199,42 @@ def test_valid_tiled_append(arch, tmp_path):
         assert torch.equal(v, crouton_weight(want.T))
 
 
+def test_flash_kv_dma(arch, tmp_path):
+    from convert import crouton_weight
+
+    split_v = pp.split_v_dma(4608, {"kind": "hexagon", "mcpu": "hexagon" + arch})
+    work_bytes = pp.PRIVATE_BYTES - pp.V_BYTES if split_v else pp.PRIVATE_BYTES
+
+    # Three layers of 1536 rows put V panels 294912 bytes apart. A v73
+    # 2D descriptor cannot encode the stride, so the four 8 KiB pieces
+    # must still land next to one another in the actual flash workspace.
+    @T.prim_func
+    def fetch(
+        K: T.Tensor((1, 4608, 128), "float16"),
+        V: T.Tensor((1, 4608, 128), "float16"),
+        Keys: T.Tensor((2, 128, 128), "float16"),
+        Values: T.Tensor((2, 128, 128), "float16"),
+    ):
+        with T.Kernel(1):
+            work = T.alloc_shared((work_bytes,), "uint8", align=2048)
+            fa = pp.flash_workspace(work, 2, split_v)
+            io = SimpleNamespace(k=K, v=V)
+            T.annotate_layout({**pp.kv_layouts(K, V), **pp.kv_layouts(fa.k, fa.v)})
+            for b in T.serial(2):
+                pp.fetch_kv(io, fa, 2, 0, b, 1536)
+            T.dma_wait()
+            for b, i, j in T.Parallel(2, 128, 128):
+                Keys[b, i, j] = fa.k[b, i, j]
+                Values[b, i, j] = fa.v[b, i, j]
+
+    torch.manual_seed(53)
+    k, v = torch.randn(2, 4608, 128).half()
+    blank = torch.empty(2, 128, 128).half()
+    ((keys, values),) = _simulate(tmp_path, arch, fetch, [[crouton_weight(k), crouton_weight(v.T), blank, blank]], 2)
+    torch.testing.assert_close(keys, k[3072:3328].view_as(keys), rtol=0, atol=0)
+    torch.testing.assert_close(values, v[3072:3328].view_as(values), rtol=0, atol=0)
+
+
 def test_mask_and_online_softmax(arch, tmp_path):
     from convert import crouton_weight
 
