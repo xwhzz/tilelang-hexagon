@@ -119,9 +119,18 @@ converted 64-channel panels across the batch. For the 8B model, each
 activation row gets two independent scales after RMSNorm. The down
 projection visits six slices in pairs and carries the fp32 sum through DDR.
 Only the final pass adds the residual. Each group of four query heads
-shares a 128-position K/V tile. `--profile-prefill` reports phase cycles
-for every batch and layer across stages. With overlap, cycles on different
-cDSPs can coincide. Use the benchmark's elapsed time for throughput.
+shares a 128-position K/V tile.
+
+For Qwen3, `--profile-prefill` prints the last run's device time and a
+summary before the raw phase and worker rows. Each stage and phase total
+sums the layers and batches and averages the parallel workers, including
+both ranks in tensor-parallel mode. With overlap, cycles on different
+cDSPs can coincide.
+Shares use the sum of layer intervals, including barriers. Embedding,
+stage handoffs and RPC are outside the layer marks. The gate timers
+overlap the epilogue, and I/O waits can fall inside the epilogue or
+quantization. Chunk counts sum all workers. Measure throughput separately
+without profiling, using the median in the benchmark table.
 
 The host reference `StreamedW8A8Model` converts one layer at a time and
 uses the SDK simulator for binary16 math tables. The Qwen3 kernel and

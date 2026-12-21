@@ -45,6 +45,40 @@ def prefill_name(decoder) -> str:
     return "fp16" if decoder.fp16 else "4-bit"
 
 
+def print_qwen3_prefill_profile(stages, rows, n, seconds, workers, counters):
+    """Sum layer work across batches, then average concurrent workers."""
+    from prefill_int8 import COUNTERS, PHASES
+
+    print(f"Qwen3 pp{n} last run {seconds * 1000:.3f} ms including embedding, handoffs and RPC")
+    print("Layer intervals in Mcycles per worker, including barriers. Embedding and RPC are outside the marks.")
+    cycles = workers.double() / 1e6
+    for b, batch in enumerate(cycles):
+        valid = min(rows, n - b * rows)
+        # Tensor-parallel ranks cover the same layers. Their workers
+        # already share the worker axis of the profile.
+        for lo, hi in dict.fromkeys((st.layers.start, st.layers.stop) for st in stages):
+            elapsed = batch[lo:hi].sum(dim=(0, 2)).mean().item()
+            print(f"batch {b} rows {valid} layers [{lo},{hi}) {elapsed:.3f}")
+
+    phases = cycles.sum(dim=(0, 1))  # worker, phase
+    total = phases.sum(dim=1).mean().item()
+    if total <= 0:
+        raise ValueError("no positive layer cycles in the prefill profile")
+    print(f"all layers {total:.3f} Mcycles per worker")
+    print("phase mean share min max | counter means in Mcycles, chunk counts summed over workers")
+    print("Timers overlap. Epilogue includes gate work. Both epilogue and quantize can include I/O waits.")
+    totals = counters.sum(dim=(0, 1, 2))
+    for i, name in enumerate(PHASES):
+        times = phases[:, i]
+        avg = times.mean().item()
+        fields = []
+        for label, value in zip(COUNTERS, totals[i].tolist(), strict=True):
+            if value:
+                amount = str(value) if label.endswith(" chunks") else f"{value / workers.shape[2] / 1e6:.3f}"
+                fields.append(f"{label}={amount}")
+        print(f"{name} {avg:.3f} {avg / total:.2%} {times.min():.3f} {times.max():.3f} | " + " ".join(fields))
+
+
 def print_decode_profile(decoder, n):
     """Use each rank's leader for an additive timeline. Keep worker skew visible."""
     import decode_profile as prof
@@ -146,7 +180,7 @@ def _run(decoder, args, seconds):
         else:
             decoder.run(tokens, pos0, len(tokens), len(tokens))
 
-    def median(run) -> float:
+    def measure(run) -> tuple[float, float]:
         times = []
         for _ in range(args.runs):
             decoder.reset()
@@ -154,18 +188,20 @@ def _run(decoder, args, seconds):
                 prefill(prompt[:depth])
             run()
             times.append(decoder.last_run_seconds())
-        return statistics.median(times)
+        return statistics.median(times), times[-1]
 
     at = f" @ d{depth}" if depth else ""
 
     print("| test | ms | t/s |\n|---|---:|---:|")
     for n in pp:
-        s = median(lambda n=n: prefill(prompt[depth : depth + n], depth))
+        s, last = measure(lambda n=n: prefill(prompt[depth : depth + n], depth))
         print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
         if args.profile_prefill:
             from prefill_int8 import COUNTERS, PHASES
 
             workers, counters = decoder.prefill_profile(n, details=True)
+            if decoder.qwen3:
+                print_qwen3_prefill_profile(decoder.stages, decoder.prefill_rows, n, last, workers, counters)
             cycles = workers.amax(2)
             print("Last run, maximum worker cycles per batch and layer")
             print("batch layer " + " | ".join(PHASES))
@@ -182,7 +218,7 @@ def _run(decoder, args, seconds):
                         for w, phases in enumerate(layer):
                             print(b, l, name, w, phases[phase], *counters[b, l, w, phase].tolist())
     for n in tg:
-        s = median(lambda n=n: decoder.run([start], depth, n, 1, args.temperature))
+        s, _ = measure(lambda n=n: decoder.run([start], depth, n, 1, args.temperature))
         print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
         if args.profile_decode:
             print_decode_profile(decoder, n)

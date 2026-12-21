@@ -225,7 +225,8 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
         d.close()
 
 
-def test_qwen3_tensor_parallel_prefill_binding(model, host_session):
+def test_qwen3_tensor_parallel_prefill_binding(model, host_session, capsys):
+    from bench import print_qwen3_prefill_profile
     from prefill_int8 import PHASES, PROFILE_WORDS
 
     d = Decoder(model, max_pos=1536, max_tokens=1536, tensor_parallel=True, profile_decode=True, profile_prefill=True)
@@ -266,6 +267,9 @@ def test_qwen3_tensor_parallel_prefill_binding(model, host_session):
         phases = d.prefill_profile(1026)
         assert phases.shape == (3, d.c.layers, 8, len(PHASES))
         assert (phases[:, :, :4] == 1).all() and (phases[:, :, 4:] == 2).all()
+        print_qwen3_prefill_profile(d.stages, 512, 1026, d.last_run_seconds(), *d.prefill_profile(1026, details=True))
+        summary = capsys.readouterr().out
+        assert summary.count(f"layers [0,{d.c.layers})") == 3  # One line per batch across both ranks.
         d.run([7], 1029, 2, 1)
         assert d.session.calls == [(True, 0, 2), (True, 2, 1), (False, 0, 2)]
     finally:
@@ -733,6 +737,39 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(sys, "argv", ["ppl", "host", "device", "ckpt", "--text", str(corpus), "--streamed-kv"])
     ppl.main()
     assert make.call_args.kwargs == {"prefill_rows": None, "streamed_kv": True}
+
+
+def test_qwen3_prefill_summary(monkeypatch, capsys):
+    import bench
+    from prefill_int8 import PHASES, COUNTERS
+
+    # Two batches, uneven stages, two workers. Phase maxima on different
+    # workers must not count the same time twice. Waits can be nested.
+    phases = torch.full((2, 3, 2, len(PHASES)), 1_000_000, dtype=torch.int64)
+    phases[1, 2, :, :2] = torch.tensor([[3, 1], [1, 3]]) * 1_000_000
+    counts = torch.zeros((*phases.shape, len(COUNTERS)), dtype=torch.int64)
+    for key, cycles in (("epilogue", 800000), ("I/O wait", 400000)):
+        counts[..., -1, COUNTERS.index(key)] = cycles
+    counts[..., -2, COUNTERS.index("FP32 chunks")] = 10
+    d = Mock(qwen3=True, w8a8=True, prefill_workers=2, prefill_rows=512)
+    d.c.bos, d.c.vocab, d.c.attention_layers = None, 1409, range(3)
+    d.stages = [Mock(layers=range(2)), Mock(layers=range(2, 3))]
+    d.last_run_seconds.side_effect = [0.030, 0.032, 0.040]
+    d.prefill_profile.return_value = (phases, counts)
+    monkeypatch.setattr(bench, "Decoder", Mock(return_value=d))
+    monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--pp", "513", "--tg", "0", "--runs", "3", "--profile-prefill"])
+    bench.main()
+    d.prefill_profile.assert_called_once_with(513, details=True)
+    output = capsys.readouterr().out
+    assert "| pp513 | 32.0 |" in output
+    assert "pp513 last run 40.000 ms" in output
+    assert "batch 1 rows 1 layers [2,3) 10.000" in output
+    assert "all layers 50.000" in output
+    assert "operator norm 7.000 14.00%" in output
+    assert "down + residual 6.000 12.00%" in output
+    assert "epilogue=4.800" in output and "I/O wait=2.400" in output
+    assert "FP32 chunks=120" in output
+    assert "phase_cycles" in output  # retain the raw worker rows
 
 
 def _device_result(path, **options):
