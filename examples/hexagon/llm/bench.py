@@ -14,9 +14,9 @@ after D positions of context, a random prompt prefilled outside its timing
 The bundle is read on the host for its header and on the device for its
 tensors (push it there once). Without a prefill kernel (`--prefill-rows
 none`), ppN runs the prompt through the decode, a token a step. Qwen3 defaults
-to W8A8 with 512 rows for layer stages. Add ``--w8a8`` to tensor-parallel mode
-for batched prefill across both ranks. Use 1024 rows with four workers or ``--no-w8a8``
-for forced decode. A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
+to 512-row W8A8 prefill on all placements, including `--tensor-parallel`.
+Use four workers for 1024 rows or `--no-w8a8` for forced decode.
+A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
 auto`), its layers split among them (decode_fp16.plan_stages).

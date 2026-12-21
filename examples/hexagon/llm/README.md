@@ -49,15 +49,16 @@ can use a header copy when the device has the full bundle.
         --prompt "Why is the sky blue?" --no-think --show-ids --max-new 32
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024 --tg 0 --processes 2
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024,2048,4096 --tg 0 --domains 3,4 --overlap
-    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024,2048,4096 --tg 128 --tensor-parallel --w8a8
+    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024,2048,4096 --tg 128 --tensor-parallel
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024 --tg 0 --prefill-rows 1024 --profile-prefill
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 0 --tg 128 --streamed --prefill-rows none
     python ppl.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B --text wikitext2_test.txt --windows 1
 
 Qwen3 W8A8 uses six workers on v79 and four on v73. Use `--workers 4`
 for a smaller grid on v79. A 1024-row batch uses four workers on either
-target. To run prompts through decode, pass `--no-w8a8` or set
-`prefill_rows=None` in Python. `ppl.py` always scores with forced decode.
+target. For decode only, pass `--no-w8a8` or set `w8a8=False` or
+`prefill_rows=None` in Python. `bench.py` also accepts `--prefill-rows none`.
+`ppl.py` always scores with forced decode.
 
 Each pipeline step passes one batch or one decode token through the
 stages in order. By default each step finishes before the next begins.
@@ -82,9 +83,9 @@ stages in order. By default each step finishes before the next begins.
 - `--tensor-parallel` runs a single gang stage on SA8650 domains 3 and 4.
   Each cDSP holds half the output rows of every projection, half the KV
   heads with their query groups, and half the padded vocabulary for both
-  embedding and classification. Add `--w8a8` or an explicit batch size
-  to prefill with four workers per cDSP, using the same weights and KV as
-  decode. With just `--tensor-parallel`, the prompt runs through decode.
+  embedding and classification. By default both cDSPs prefill each 512-token
+  batch together using W8A8, four workers per cDSP and the same weight
+  shards and KV as decode. Use `--tensor-parallel --no-w8a8` for decode only.
   Use a 4096-position context for Qwen3-8B. Both halves stay resident, so
   a 32K cache exceeds the per-process budget.
 

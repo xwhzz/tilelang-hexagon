@@ -216,10 +216,20 @@ def test_tensor_parallel_8b_lowers():
     panels = [int(params[i].shape[1] * params[i].shape[2]) // 64 for i in (0, 2, 4, 6)]
     assert panels == [96, 64, 384, 192]
     assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(") == 12
-    assert src.count("tl_gang_barrier(") == 5 and "tl_gang_ok()" in src
+    # Drain each worker's DMA queue before worker zero publishes. Peers
+    # must pass the next grid checkpoint before launching dependent DMAs.
+    phases = src.split("tl_gang_barrier(")
+    assert len(phases) == 6 and "tl_gang_ok()" in src
+    for before, after in zip(phases[:-1], phases[1:], strict=True):
+        drain = before.rindex("tl_hexagon_dma_async_wait(tl_dma_async, 0)")
+        assert before.rindex("dma_async_submit(") < drain < before.rindex("tl_cooperative_checkpoint(")
+        assert "dma_async_submit(" not in after[: after.index("tl_cooperative_checkpoint(")]
     for name in ("x_w[", "hid_w["):
         accesses = [line for line in src.splitlines() if name in line]
-        assert accesses and all("dma_async_submit(" in line for line in accesses)
+        # Directions 3 and 4 bypass the DDR endpoint's L2 for reads and writes.
+        assert all("dma_async_submit(" in line and re.search(r", [34]\)\)", line) for line in accesses)
+        for direction in (3, 4):
+            assert any(f", {direction}))" in line for line in accesses), name
 
 
 def _peak(got, expected, tolerance):
@@ -369,8 +379,10 @@ def test_tensor_parallel_prefill_device(tmp_path, wide):
     prefix = [11, 1408, 19]
     baseline = {}
     for tp in (False, True):
-        d = Decoder(path, max_pos=1536, max_tokens=1536, processes=2 if tp else 1, tensor_parallel=tp, w8a8=True, prefill_workers=4)
+        print(f"tensor_parallel={tp} opening decoder", flush=True)
+        d = Decoder(path, max_pos=1536, max_tokens=1536, processes=2 if tp else 1, tensor_parallel=tp)
         try:
+            assert d.w8a8 and (d.prefill_rows, d.prefill_workers) == (512, 4)
             if wide:
                 assert (d.c.dim, d.c.ff, d.c.heads, d.c.kv_heads, d.c.layers, d.c.vocab) == (4096, 12288, 32, 8, 1, 1409)
             for n in lengths:

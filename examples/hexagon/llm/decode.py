@@ -632,8 +632,8 @@ class Decoder:
     requires it. Its `prefill_workers` default to the DSP's worker capacity
     (prefill_worker_count). Qwen3 defaults to 512 rows and six v79 or
     four v73 workers. Its 1024-row schedule uses four workers on either.
-    Tensor-parallel Qwen3 runs prompts through decode unless W8A8 or an
-    explicit prefill batch size is requested.
+    Tensor-parallel Qwen3 uses four workers per cDSP. For any Qwen3
+    placement, set w8a8=False or prefill_rows=None for decode only.
     Set profile_prefill to record phase cycles."""
 
     w8a8 = False
@@ -669,7 +669,7 @@ class Decoder:
         self.profile_decode = profile_decode
         if self.qwen3:
             # The opt-out is forced decode. There is no legacy Qwen3 Q4 prefill.
-            if w8a8 is False or (tensor_parallel and w8a8 is None and prefill_rows == "auto"):
+            if w8a8 is False:
                 prefill_rows = None
             elif prefill_rows == "auto":
                 prefill_rows = 512

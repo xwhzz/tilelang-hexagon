@@ -156,7 +156,7 @@ def test_qwen3_bindings_and_feedback(model, options, host_session, tmp_path):
 @pytest.mark.parametrize("device_file", [False, True])
 def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
     h = bundle.read_header(model)
-    d = Decoder(model, model if device_file else None, max_pos=512, max_tokens=300, tensor_parallel=True)
+    d = Decoder(model, model if device_file else None, max_pos=512, max_tokens=300, tensor_parallel=True, prefill_rows=None)
     try:
         assert d.prefill_rows is None and not d.w8a8
         assert d.session.domains == (3, 4) and len(d.session.kernels) == 1
@@ -220,7 +220,7 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
 def test_qwen3_tensor_parallel_prefill_binding(model, host_session):
     from prefill_int8 import PHASES, PROFILE_WORDS
 
-    d = Decoder(model, max_pos=1536, max_tokens=1536, tensor_parallel=True, w8a8=True, profile_decode=True, profile_prefill=True)
+    d = Decoder(model, max_pos=1536, max_tokens=1536, tensor_parallel=True, profile_decode=True, profile_prefill=True)
     try:
         assert d.session.domains == (3, 4) and d.prefill_rows == 512 and d.prefill_workers == 4
         assert len(d.session.kernels) == 2 and d.prefill_first == 1
@@ -428,6 +428,11 @@ def test_streamed_window_wrap_and_handle_limit():
         ("v73", {}, 512, 4),
         ("v79", {"prefill_rows": 1024}, 1024, 4),
         ("v79", {"w8a8": False}, None, None),
+        ("v73", {"tensor_parallel": True}, 512, 4),
+        ("v73", {"tensor_parallel": True, "w8a8": True}, 512, 4),
+        ("v73", {"tensor_parallel": True, "prefill_rows": 1024}, 1024, 4),
+        ("v73", {"tensor_parallel": True, "w8a8": False}, None, None),
+        ("v73", {"tensor_parallel": True, "prefill_rows": None}, None, None),
     ],
 )
 def test_qwen3_prefill_defaults(model, host_session, monkeypatch, arch, kwargs, rows, workers):
@@ -448,7 +453,7 @@ def test_qwen3_prefill_defaults(model, host_session, monkeypatch, arch, kwargs, 
 def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, monkeypatch):
     monkeypatch.setattr(runtime.Session, "__init__", lambda *a, **kw: pytest.fail("opened a session"))
     with pytest.raises(ValueError, match="four workers per cDSP"):
-        Decoder(model, tensor_parallel=True, w8a8=True, prefill_workers=6)
+        Decoder(model, tensor_parallel=True, prefill_workers=6)
     with pytest.raises(ValueError, match="at most 512"):
         Decoder(model, prefill_rows=1024, prefill_workers=6)
     with pytest.raises(ValueError, match="W8A8 prefill is unavailable"):
@@ -494,7 +499,7 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(sys, "argv", [*args, "--tensor-parallel"])
     generate.main()
     assert make.call_args.kwargs["domains"] == [3, 4]
-    assert make.call_args.kwargs["tensor_parallel"]
+    assert make.call_args.kwargs["tensor_parallel"] and make.call_args.kwargs["w8a8"] is None
     text.chat.assert_called_once_with([{"role": "user", "content": "hi"}], enable_thinking=False)
     assert "reply IDs [17, 18]" in capsys.readouterr().out
     monkeypatch.setattr(sys, "argv", [*args, "--overlap"])
@@ -502,12 +507,16 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     assert make.call_args.kwargs["overlap"] and make.call_args.kwargs["domains"] == [3, 4]
 
     monkeypatch.setattr(bench, "Decoder", make)
-    monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--tensor-parallel", "--w8a8", "--pp", "512", "--tg", "0", "--runs", "1"])
+    tp_args = ["bench", "host", "device", "--tensor-parallel", "--pp", "512", "--tg", "0", "--runs", "1"]
+    monkeypatch.setattr(sys, "argv", tp_args)
     decoder.prefill_rows, decoder.w8a8 = 512, True
     bench.main()
-    assert make.call_args.kwargs["tensor_parallel"] and make.call_args.kwargs["w8a8"]
+    assert make.call_args.kwargs["tensor_parallel"] and make.call_args.kwargs["w8a8"] is None
     decoder.prefill.assert_called_once()
     decoder.prefill_rows, decoder.w8a8 = None, False
+    monkeypatch.setattr(sys, "argv", [*tp_args, "--no-w8a8"])
+    bench.main()
+    assert make.call_args.kwargs["tensor_parallel"] and make.call_args.kwargs["w8a8"] is False
     monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--streamed", "--pp", "0", "--tg", "128", "--runs", "1"])
     bench.main()
     assert make.call_args.kwargs["streamed"]
