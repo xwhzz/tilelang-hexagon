@@ -170,6 +170,44 @@ def test_overlap_8b_plan():
     assert plan.check() == [n + extra for n in strict.check()]
 
 
+def test_tensor_parallel_8b_plan():
+    import stages
+    from test_tilelang_hexagon_qwen3_decode import _header
+
+    c = _wide(36)
+    h = _header(c)
+    args = c, h, 4096, "auto", 4096
+    _, decode = stages.plan_qwen3(*args, tensor_parallel=True)
+    for rows in (512, 1024):
+        parts, plan = stages.plan_qwen3(*args, tensor_parallel=True, rows=rows)
+        assert [st.layers for st in parts] == [range(36)] * 2
+        assert all(plan.views[key] == view for key, view in decode.views.items())
+        assert plan.buffers.keys() - decode.buffers.keys() == {"batch_x", "hid", (0, "prefill"), (1, "prefill")}
+        extra = rows * (c.dim * 4 + c.ff * 2 + c.dim * 3) + 4096
+        assert plan.check() == [n + extra for n in decode.check()]
+        assert max(plan.check()) < plan.budget == 3584 << 20
+    # Check a plan above the bank limit but below the default process limit.
+    _, smaller = stages.plan_qwen3(c, h, 16384, "auto", 4096, tensor_parallel=True, rows=512)
+    assert max(smaller.check()) < smaller.budget
+    with pytest.raises(ValueError, match="budget"):
+        stages.plan_qwen3(c, h, 17408, "auto", 4096, tensor_parallel=True, rows=512)
+
+
+def test_tensor_parallel_8b_lowers():
+    c = _wide(36)
+    target = {"kind": "hexagon", "mcpu": "hexagonv73", "vtcm-capacity": 8 << 20}
+    fn = pp.make_prefill(c, _shapes(c), 512, 4096, 4096, workers=4, target=target, tensor_parallel=True)
+    ((_, src, params, _),) = lower_kernels([(fn, [])], target=target)
+    # Per rank, in 64-column panels per layer, with all input slices.
+    panels = [int(params[i].shape[1] * params[i].shape[2]) // 64 for i in (0, 2, 4, 6)]
+    assert panels == [96, 64, 384, 192]
+    assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(") == 12
+    assert src.count("tl_gang_barrier(") == 5 and "tl_gang_ok()" in src
+    for name in ("x_w[", "hid_w["):
+        accesses = [line for line in src.splitlines() if name in line]
+        assert accesses and all("dma_async_submit(" in line for line in accesses)
+
+
 def _peak(got, expected, tolerance):
     error = float((got - expected).abs().max() / expected.abs().max().clamp_min(1e-8))
     assert error <= tolerance, error
@@ -289,6 +327,55 @@ def test_overlap_prefill_device(tmp_path):
                     assert ids == want, n
                     for index, (a, b) in enumerate(zip([x, logits, *cache], tensors, strict=True)):
                         assert torch.equal(a, b), (n, index)
+        finally:
+            d.close()
+
+
+@device
+@pytest.mark.skipif(os.environ.get("TL_HEXAGON_DOMAINS") != "3,4", reason="requires both SA8650 cDSPs")
+@pytest.mark.parametrize("wide", [False, True], ids=["tiny", "exact-width"])
+def test_tensor_parallel_prefill_device(tmp_path, wide):
+    """One process and P4 share the same model, prompt and greedy continuation."""
+    from decode import Decoder
+    from test_tilelang_hexagon_qwen3_decode import _write_model
+
+    path = str(tmp_path / "model.bundle")
+    if wide:
+        # Allow reusing the one-layer fixture from the decode checks.
+        existing = os.environ.get("TL_HEXAGON_QWEN3_WIDE_BUNDLE")
+        if existing:
+            path = existing
+        else:
+            _write_model(path, True)
+        lengths = (128, 513)
+    else:
+        c, w, q = tiny_qwen3(vocab=1409, layers=3)
+        bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+        lengths = (5, 129, 512, 513, 1025)
+    prefix = [11, 1408, 19]
+    baseline = {}
+    for tp in (False, True):
+        d = Decoder(path, max_pos=1536, max_tokens=1536, processes=2 if tp else 1, tensor_parallel=tp, w8a8=True, prefill_workers=4)
+        try:
+            if wide:
+                assert (d.c.dim, d.c.ff, d.c.heads, d.c.kv_heads, d.c.layers, d.c.vocab) == (4096, 12288, 32, 8, 1, 1409)
+            for n in lengths:
+                print(f"tensor_parallel={tp} append={n}", flush=True)
+                # Visit both embedding owners, including the last real row.
+                prompt = [(7, 1408, 767, 768, 11)[i] if i < 5 else (i * 37) % d.c.vocab for i in range(n)]
+                d.CALL_STEPS = 2 if tp else Decoder.CALL_STEPS
+                x, kv = _append(d, prefix, prompt)
+                d.CALL_STEPS = Decoder.CALL_STEPS
+                ids, logits = d.run([40], len(prefix) + n, 4, 1)
+                tensors = [x, *kv, logits]
+                if not tp:
+                    baseline[n] = ids, tensors
+                else:
+                    expected, ref = baseline[n]
+                    assert ids == expected, n
+                    names = ["residual", *(f"{key}{i}" for i in range(d.c.layers) for key in ("K", "V")), "logits"]
+                    for name, a, b in zip(names, tensors, ref, strict=True):
+                        assert torch.equal(a, b), (n, name, (a.float() - b.float()).abs().max().item())
         finally:
             d.close()
 

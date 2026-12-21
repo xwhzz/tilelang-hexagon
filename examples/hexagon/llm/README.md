@@ -49,6 +49,7 @@ can use a header copy when the device has the full bundle.
         --prompt "Why is the sky blue?" --no-think --show-ids --max-new 32
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024 --tg 0 --processes 2
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024,2048,4096 --tg 0 --domains 3,4 --overlap
+    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024,2048,4096 --tg 128 --tensor-parallel --w8a8
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024 --tg 0 --prefill-rows 1024 --profile-prefill
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 0 --tg 128 --streamed --prefill-rows none
     python ppl.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B --text wikitext2_test.txt --windows 1
@@ -81,8 +82,9 @@ stages in order. By default each step finishes before the next begins.
 - `--tensor-parallel` runs a single gang stage on SA8650 domains 3 and 4.
   Each cDSP holds half the output rows of every projection, half the KV
   heads with their query groups, and half the padded vocabulary for both
-  embedding and classification. The two processes run each token together,
-  including the prompt. For W8A8 prefill on both cDSPs, use `--domains 3,4`.
+  embedding and classification. Add `--w8a8` or an explicit batch size
+  to prefill with four workers per cDSP, using the same weights and KV as
+  decode. With just `--tensor-parallel`, the prompt runs through decode.
   Use a 4096-position context for Qwen3-8B. Both halves stay resident, so
   a 32K cache exceeds the per-process budget.
 
@@ -139,7 +141,17 @@ logits and either scores a forced next token or generates it. The untied
 int8 head uses one scale per row across all columns. Padding never enters
 the softmax or the sampling distribution.
 
-For tensor parallelism both members share one kernel. `GANG_ARGS` replaces
+For tensor-parallel prefill, each rank embeds the rows it owns and converts
+its half of each projection once per batch. On 8B this takes 736 panels per
+rank per layer. Both ranks write directly to disjoint columns of two DMA-only
+buffers. Attention and SwiGLU use fp16 `[tb, max(dim, ff)]`. The O and down
+residuals use fp32 `[tb, dim]`. After each barrier the next input pack reads
+full rows with DMA lookahead. Alternating the buffers puts a barrier between
+each read and the next overwrite. Partial down sums and queries stay local.
+With `--profile-prefill` the first four workers belong to domain 3 and the
+next four to domain 4. The maximum includes time waiting for the other rank.
+
+For tensor-parallel decode both members share one kernel. `GANG_ARGS` replaces
 `xs` with the resident control page passed to `Session.pipeline`. The rank
 precedes the four step scalars. Each member keeps all K slices of its rows
 and caches only its own KV heads. The vocabulary owner broadcasts the

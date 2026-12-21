@@ -217,6 +217,53 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
         d.close()
 
 
+def test_qwen3_tensor_parallel_prefill_binding(model, host_session):
+    from prefill_int8 import PHASES, PROFILE_WORDS
+
+    d = Decoder(model, max_pos=1536, max_tokens=1536, tensor_parallel=True, w8a8=True, profile_decode=True, profile_prefill=True)
+    try:
+        assert d.session.domains == (3, 4) and d.prefill_rows == 512 and d.prefill_workers == 4
+        assert len(d.session.kernels) == 2 and d.prefill_first == 1
+        shared = (*qwen.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v")
+        page = d.stages[0].control
+        for rank, st in enumerate(d.stages):
+            assert st.prefill_kernel == 0 and st.prefill[-1] == rank
+            decode = dict(zip((*qwen.GANG_ARGS, "times"), st.decode[:-2], strict=True))
+            assert all(st.prefill[i] is decode[k] for i, k in enumerate(shared))
+            assert [b.nbytes for b in st.prefill[:-1]] == [p.nbytes for p in d.session.kernels[1].plans[:-4]]
+            x, hid, partial, queries, times, tokens, control = st.prefill[-8:-1]
+            assert control is page is decode["control"] and tokens is decode["tokens"]
+            assert x is d.batch_x and hid is d.stages[0].prefill[-7]
+            assert x.processes == hid.processes == (0, 1) and x.id != hid.id
+            assert partial.processes == queries.processes == times.processes == (rank,)
+            assert times is d.phase_times[rank] and times.id != decode["times"].id
+            assert partial.nbytes == 512 * (d.c.dim // 2) * 4 and queries.nbytes == partial.nbytes // 2
+            ticks = torch.arange(PROFILE_WORDS, dtype=torch.int64) * (rank + 1)
+            times.write(ticks.repeat(3 * d.c.layers * 4))
+
+        def record(calls, steps, *, control):
+            records, groups, depths = d.session._pipeline_plan(calls)
+            assert control is page and depths == [0]
+            assert [(r.index, r.process) for r in records] == [(0, 0), (0, 1)]
+            for p, local in groups.items():
+                runtime._stage_schedule(p, local, steps, 0)
+            first, second = calls[0]
+            assert first[0] is second[0] and first[2][-1].first == second[2][-1].first
+            d.session.calls.append((first[0] is d.session.kernels[1], first[2][-1].first, steps))
+
+        d.session.pipeline = record
+        d.CALL_STEPS = 2
+        d.prefill([7, 1408] * 513, pos0=3)
+        assert d.last_run_seconds() == 0.5
+        phases = d.prefill_profile(1026)
+        assert phases.shape == (3, d.c.layers, 8, len(PHASES))
+        assert (phases[:, :, :4] == 1).all() and (phases[:, :, 4:] == 2).all()
+        d.run([7], 1029, 2, 1)
+        assert d.session.calls == [(True, 0, 2), (True, 2, 1), (False, 0, 2)]
+    finally:
+        d.close()
+
+
 def test_qwen3_decode_profile(model, host_session, capsys):
     import bench
     import decode_profile as prof
@@ -400,8 +447,8 @@ def test_qwen3_prefill_defaults(model, host_session, monkeypatch, arch, kwargs, 
 
 def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, monkeypatch):
     monkeypatch.setattr(runtime.Session, "__init__", lambda *a, **kw: pytest.fail("opened a session"))
-    with pytest.raises(ValueError, match="tensor-parallel Qwen3 runs prompts through decode"):
-        Decoder(model, tensor_parallel=True, w8a8=True)
+    with pytest.raises(ValueError, match="four workers per cDSP"):
+        Decoder(model, tensor_parallel=True, w8a8=True, prefill_workers=6)
     with pytest.raises(ValueError, match="at most 512"):
         Decoder(model, prefill_rows=1024, prefill_workers=6)
     with pytest.raises(ValueError, match="W8A8 prefill is unavailable"):
@@ -455,6 +502,12 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     assert make.call_args.kwargs["overlap"] and make.call_args.kwargs["domains"] == [3, 4]
 
     monkeypatch.setattr(bench, "Decoder", make)
+    monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--tensor-parallel", "--w8a8", "--pp", "512", "--tg", "0", "--runs", "1"])
+    decoder.prefill_rows, decoder.w8a8 = 512, True
+    bench.main()
+    assert make.call_args.kwargs["tensor_parallel"] and make.call_args.kwargs["w8a8"]
+    decoder.prefill.assert_called_once()
+    decoder.prefill_rows, decoder.w8a8 = None, False
     monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--streamed", "--pp", "0", "--tg", "128", "--runs", "1"])
     bench.main()
     assert make.call_args.kwargs["streamed"]

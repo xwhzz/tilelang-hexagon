@@ -115,8 +115,8 @@ def test_gate_and_six_slice_down(arch, tmp_path):
         Sw: T.Tensor((4, 64), "float32"),
         Sa: T.Tensor((128,), "float32"),
         Partial: T.Tensor((64, 64), "float32"),
-        Hid: T.Tensor((64, 64), "float16"),
-        X: T.Tensor((128, 64), "float32"),
+        Hid: T.Tensor((64, 128), "float16"),
+        X: T.Tensor((128, 128), "float32"),
     ):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(1):
@@ -136,6 +136,8 @@ def test_gate_and_six_slice_down(arch, tmp_path):
                 residual=T.alloc_shared((64, 64), "float32"),
                 x=X,
                 x_base=64,
+                d_col=64,
+                f_col=64,
                 hid=Hid,
                 partial=Partial,
             )
@@ -165,16 +167,21 @@ def test_gate_and_six_slice_down(arch, tmp_path):
     sw[0, 3] = sw[2, 3] = 0.5
     dots[0, 0, 3], dots[1, 0, 3] = -24576, 0
     dots[2, 0, 3], dots[3, 0, 3] = 24576, 0
-    ring = torch.cat((torch.zeros_like(x), x))
-    ((hid, got),) = _simulate(tmp_path, arch, consume, [[dots, sw, sa, torch.zeros_like(x), x.half(), ring]], 2)
+    # Write only rank one's half and index the partial buffer locally.
+    ring = torch.full((128, 128), 7.0)
+    ring[64:, 64:] = x
+    initial = torch.full((64, 128), 9.0, dtype=torch.float16)
+    ((hid, got),) = _simulate(tmp_path, arch, consume, [[dots, sw, sa, torch.zeros_like(x), initial, ring]], 2)
     parts = [d.float() * sa.reshape(2, 64, 1)[p % 2] * sw[p if p < 4 else p % 2] for p, d in enumerate(dots)]
     gate, up = (parts[0] + parts[1]).half(), (parts[2] + parts[3]).half()
     sigmoid = backend_half_tables(arch)[0][gate.view(torch.int16).int() & 65535]
-    assert hid[0, 3] == 0
+    assert hid[0, 67] == 0
     sigmoid[gate.float().sigmoid() < 2**-14] = 0
-    torch.testing.assert_close(hid, gate * sigmoid * up, rtol=0, atol=0)
+    assert (hid[:, :64] == 9).all()
+    torch.testing.assert_close(hid[:, 64:], gate * sigmoid * up, rtol=0, atol=0)
     assert torch.equal(got[:64], ring[:64])
-    torch.testing.assert_close(got[64:], x + sum(parts[4:]), rtol=0, atol=0)
+    assert (got[:, :64] == 7).all()
+    torch.testing.assert_close(got[64:, 64:], x + sum(parts[4:]), rtol=0, atol=0)
 
 
 def test_valid_tiled_append(arch, tmp_path):

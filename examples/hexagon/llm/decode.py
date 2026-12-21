@@ -632,7 +632,8 @@ class Decoder:
     requires it. Its `prefill_workers` default to the DSP's worker capacity
     (prefill_worker_count). Qwen3 defaults to 512 rows and six v79 or
     four v73 workers. Its 1024-row schedule uses four workers on either.
-    Tensor-parallel Qwen3 runs prompts through decode.
+    Tensor-parallel Qwen3 runs prompts through decode unless W8A8 or an
+    explicit prefill batch size is requested.
     Set profile_prefill to record phase cycles."""
 
     w8a8 = False
@@ -668,9 +669,7 @@ class Decoder:
         self.profile_decode = profile_decode
         if self.qwen3:
             # The opt-out is forced decode. There is no legacy Qwen3 Q4 prefill.
-            if tensor_parallel and (w8a8 or prefill_rows not in ("auto", None)):
-                raise ValueError("tensor-parallel Qwen3 runs prompts through decode, use staged domains for W8A8")
-            if tensor_parallel or w8a8 is False:
+            if w8a8 is False or (tensor_parallel and w8a8 is None and prefill_rows == "auto"):
                 prefill_rows = None
             elif prefill_rows == "auto":
                 prefill_rows = 512
@@ -692,7 +691,7 @@ class Decoder:
                 from tilelang.hexagon.target import hexagon_arch
 
                 arch = hexagon_arch(determine_target("hexagon", return_object=True))
-                self.prefill_workers = 6 if arch == "v79" and self.prefill_rows <= 512 else 4
+                self.prefill_workers = 6 if arch == "v79" and self.prefill_rows <= 512 and not tensor_parallel else 4
             self.session, self.stages, bufs = stages.open_qwen3(
                 c,
                 header,
@@ -717,7 +716,7 @@ class Decoder:
                 size = self.prefill_rows * c.dim * 4
                 self._batch_slots = [root.at(i, size) for i in range(0, root.nbytes, size)] if overlap else [root]
                 self.batch_x = self._batch_slots[0]
-                self.phase_times = [bufs[st.index, "times"] for st in self.stages]
+                self.phase_times = [bufs[st.index, "prefill_times" if tensor_parallel else "times"] for st in self.stages]
             if profile_decode:
                 self.decode_times = [bufs[st.index, "times"] for st in self.stages]
             self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
@@ -1052,7 +1051,7 @@ class Decoder:
                     read(buf, (len(st.layers), self.prefill_workers, PROFILE_WORDS))
                     for buf, st in zip(self.phase_times, self.stages, strict=True)
                 ],
-                dim=1,
+                dim=2 if self.tensor_parallel else 1,
             )
         else:
             words = read(self.phase_times, self.profile_shape[1:])

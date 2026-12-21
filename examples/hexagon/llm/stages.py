@@ -490,6 +490,19 @@ def _qwen3_buffers(
         plan.add(key, rope.nbytes(max_pos), fill=lambda buf, path, device, j=j: buf.write(tables()[j]))
     if tensor_parallel:
         _gang_buffers(plan, c, header, max_pos, max_tokens, tensor)
+        if rows:
+            from prefill_int8 import PROFILE_WORDS
+
+            # SA8650 has about 3.5 GiB of IOVA in each cDSP's context bank.
+            plan.budget = min(plan.budget, 3584 << 20)
+            plan.add("batch_x", rows * c.dim * 4)
+            # Attention and SwiGLU publish into the same shared rows, with
+            # the O exchange between them. Only local columns need partials.
+            plan.add("hid", rows * max(c.dim, c.ff) * 2)
+            words = -(-max_tokens // rows) * c.layers * workers * PROFILE_WORDS if profile else 1
+            for p in range(2):
+                scratch = {"partial": rows * (c.dim // 2) * 4, "queries": rows * (c.dim // 2) * 2, "prefill_times": words * 8}
+                plan.pack((p, "prefill"), [((p, k), size, None) for k, size in scratch.items()], [p])
         return plan
     plan.add("xs", c.dim * 4)
     if rows:
@@ -573,13 +586,19 @@ def plan_qwen3(
         domains = [3, 4]
     if profile_decode and not tensor_parallel:
         raise ValueError("decode profiling requires tensor parallelism")
+    if rows is not None:
+        from prefill_qwen3 import schedule
+
+        schedule(c, {k: t["shape"] for k, t in header["tensors"].items()}, rows, workers)
     if tensor_parallel:
-        if rows is not None:
-            raise ValueError("tensor-parallel Qwen3 runs prompts through decode")
+        if rows and workers != 4:
+            raise ValueError("tensor-parallel W8A8 prefill needs four workers per cDSP")
         if streamed or processes not in ("auto", 2) or (domains is not None and list(domains) != [3, 4]):
             raise ValueError("tensor-parallel Qwen3 needs two resident processes on domains 3,4")
         parts = [Stage(p, range(c.layers), p, first=True, last=True) for p in range(2)]
-        plan = _qwen3_buffers(c, header, max_pos, max_tokens, parts, False, tensor_parallel=True)
+        plan = _qwen3_buffers(
+            c, header, max_pos, max_tokens, parts, False, tensor_parallel=True, rows=rows, workers=workers, profile=profile
+        )
         if profile_decode:
             import decode_profile as prof
 
@@ -588,10 +607,6 @@ def plan_qwen3(
                 plan.add((st.index, "times"), size, [st.process])
         plan.check()
         return parts, plan
-    if rows is not None:
-        from prefill_qwen3 import schedule
-
-        schedule(c, {k: t["shape"] for k, t in header["tensors"].items()}, rows, workers)
     limit = Session.MAX_PROCESSES
     if domains is not None:
         if not domains or processes not in ("auto", len(domains)):
@@ -696,7 +711,17 @@ def open_qwen3(
                 batch_indices[batch_key] = len(prefills)
                 slots = PREFILL_SLOTS if overlap else 1
                 fn = make_prefill(
-                    c, shapes, rows, max_pos, max_tokens, st.layers, workers=workers, profile=profile, target=target, slots=slots
+                    c,
+                    shapes,
+                    rows,
+                    max_pos,
+                    max_tokens,
+                    st.layers,
+                    workers=workers,
+                    profile=profile,
+                    target=target,
+                    slots=slots,
+                    tensor_parallel=tensor_parallel,
                 )
                 prefills.extend(lower_kernels([(fn, [])], target))
             st.prefill_kernel = batch_indices[batch_key]
@@ -734,8 +759,11 @@ def open_qwen3(
             st.decode.append(len(st.layers))
             if rows:
                 st.prefill = [local(k) for k in (*q.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "batch_x")]
-                st.prefill += [bufs[st.process, k] for k in ("hid", "partial", "queries")]
-                st.prefill += [local("times"), local("tokens")]
+                st.prefill += [bufs["hid"] if tensor_parallel else bufs[st.process, "hid"]]
+                st.prefill += [bufs[st.process, k] for k in ("partial", "queries")]
+                st.prefill += [local("prefill_times" if tensor_parallel else "times"), local("tokens")]
+                if tensor_parallel:
+                    st.prefill += [st.control, st.process]
         if tensor_parallel:
             # DMA publishes whole worker stripes. Hide the padded last rows.
             bufs["logits"] = bufs["logits"].at(0, c.vocab * 4)

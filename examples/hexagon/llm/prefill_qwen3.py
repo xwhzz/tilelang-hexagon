@@ -16,7 +16,7 @@ from tilelang.hexagon.target import hexagon_arch
 
 from convert import TILE
 from decode_fp16 import POS_BLOCK, RopeLayout, kv_layouts, kv_plan
-from decode_qwen3 import stage_shapes
+from decode_qwen3 import gang_barrier, stage_shapes
 from model import FULL
 from prefill import KEYS, LOG2E, flash_softmax, flash_stamp, normalize_flash_head
 from w8a8 import SIGMOID_MIN_INPUT
@@ -93,7 +93,7 @@ def _panels(work, width, count):
     return SimpleNamespace(tile=tile, w=weights)
 
 
-def buffers(plan, w, x, hid, partial, eps, profile, split_v, x_base):
+def buffers(plan, w, x, hid, partial, eps, profile, split_v, x_base, tp, d_col, f_col):
     width = max(plan.d, plan.f)
     # A split V load has its own allocation, carved out of the same budget.
     size = PRIVATE_BYTES - V_BYTES if split_v else PRIVATE_BYTES
@@ -119,6 +119,9 @@ def buffers(plan, w, x, hid, partial, eps, profile, split_v, x_base):
         eps=eps,
         x=x,
         x_base=x_base,
+        tp=tp,
+        d_col=d_col,
+        f_col=f_col,
         hid=hid,
         partial=partial,
     )
@@ -141,8 +144,8 @@ def pack_rows(bf, src, col, norm, layer, valid, parts: int, K: int, normalize: b
     n = 8
     nw = bf.plan.workers
     width = parts * K
-    # Only the normalized inputs come from the shared residual. The hidden
-    # rows and the partial sums are private, one batch per process.
+    # Both ranks gather full rows directly from the shared DMA buffers.
+    # Only the residual has multiple slots in a pipelined placement.
     src_base = bf.x_base if normalize else 0
     ring = workspace_view(bf.work, (2, n, width), "float32" if normalize else "float16")
     codes = workspace_view(bf.work, (n, K), "uint8", 12 * n * width)
@@ -256,7 +259,13 @@ def gate_chunk(bf, row, col):
             sig = T.if_then_else(g < T.float16(SIGMOID_MIN_INPUT), T.float16(0), T.sigmoid(g))
             out[i, j] = (g * sig) * u
     finish(bf, 2, GATE_MAP)
-    store_hidden(bf, out, row, col, R)
+    store_hidden(bf, out, row, bf.f_col + col, R)
+
+
+def ready(bf):
+    # On cancellation skip the dependent DMAs and compute. All workers
+    # must still reach the same cooperative checkpoints, including idle ones.
+    return T.call_extern("int32", "tl_gang_ok") != 0 if bf.tp else True
 
 
 @T.macro
@@ -265,7 +274,7 @@ def gate_up(bf, W, S, layer, valid):
     nw = bf.plan.workers
     for wave in T.serial(T.ceildiv(F // B, nw)):
         col = (wave * nw + bf.worker) * B
-        if col < F:
+        if col < F and ready(bf):
             project(bf, W, S, layer, 0, T.min(col, F - B), F, bf.plan.parts, valid, gate_chunk, ())
         if wave % 4 == 3:
             T.sync_grid()
@@ -278,6 +287,7 @@ def add_chunk(bf, row, col, step, down: bool):
     acc = bf.acc
     x = bf.residual
     x_row = bf.x_base + row
+    x_col = bf.d_col + col
     last = step == bf.plan.passes - 1 if down else True
     parts = bf.plan.pair if down else bf.plan.parts
     if down and step > 0:
@@ -286,7 +296,7 @@ def add_chunk(bf, row, col, step, down: bool):
         wait(bf)
         T.dma_copy(bf.partial[row : row + R, col : col + B], acc)
     if last:
-        T.dma_copy(bf.x[x_row : x_row + R, col : col + B], x)
+        T.dma_copy(bf.x[x_row : x_row + R, x_col : x_col + B], x)
     wait(bf)
     if down:
         if step == 0:
@@ -305,7 +315,7 @@ def add_chunk(bf, row, col, step, down: bool):
         if down:
             for i, j in T.Parallel(R, B):
                 acc[i, j] += x[i, j]
-        T.dma_copy(acc, bf.x[x_row : x_row + R, col : col + B])
+        T.dma_copy(acc, bf.x[x_row : x_row + R, x_col : x_col + B])
     else:
         T.dma_copy(acc, bf.partial[row : row + R, col : col + B])
 
@@ -317,7 +327,7 @@ def residual_columns(bf, W, S, layer, valid, step, down: bool):
     parts = bf.plan.pair if down else bf.plan.parts
     for wave in T.serial(T.ceildiv(D // B, nw)):
         col = (wave * nw + bf.worker) * B
-        if col < D:
+        if col < D and ready(bf):
             project(bf, W, S, layer, step * parts, T.min(col, D - B), 0, parts, valid, add_chunk, (step, down))
         if wave % 8 == 7:
             T.sync_grid()
@@ -326,7 +336,8 @@ def residual_columns(bf, W, S, layer, valid, step, down: bool):
 @T.macro
 def down_projection(bf, W, S, layer, valid):
     for step in T.serial(bf.plan.passes):
-        pack_rows(bf, bf.hid, step * bf.plan.pair * bf.plan.f, None, layer, valid, bf.plan.pair, bf.plan.f, False)
+        if ready(bf):
+            pack_rows(bf, bf.hid, step * bf.plan.pair * bf.plan.f, None, layer, valid, bf.plan.pair, bf.plan.f, False)
         T.sync_grid()
         residual_columns(bf, W, S, layer, valid, step, True)
         T.sync_grid()
@@ -399,7 +410,7 @@ def qkv(bf, W, S, layer, valid, base, io):
     nw = bf.plan.workers
     for wave in T.serial(T.ceildiv(heads, nw)):
         head = wave * nw + bf.worker
-        if head < heads:
+        if head < heads and ready(bf):
             project(bf, W, S, layer, 0, head * HD, B, bf.plan.parts, valid, head_chunk, (io, layer, base, valid))
         if wave % 4 == 3:
             T.sync_grid()
@@ -463,7 +474,7 @@ def flash(bf, io, fa, layer, base, valid, group: int, heads: int, max_pos: int):
         job = wave * nw + T.if_then_else(wave % 2 == 0, bf.worker, nw - 1 - bf.worker)
         row = T.min(T.max(tiles - 1 - job // heads, 0), bf.plan.tb // ATT - 1) * ATT
         kvh = job % heads
-        active = job < heads * tiles
+        active = job < heads * tiles and ready(bf)
         blocks = T.ceildiv(base + T.min(valid, row + ATT), KEYS)
         if active:
             for h in T.serial(group):
@@ -500,13 +511,13 @@ def flash(bf, io, fa, layer, base, valid, group: int, heads: int, max_pos: int):
                 if h >= 2:
                     wait(bf, 1)
                 T.copy(fa.acc_o[h, :, :], fa.staging[h % 2, :, :])
-                col = (kvh * group + h) * HD
+                col = bf.d_col + (kvh * group + h) * HD
                 T.dma_copy(fa.staging[h % 2, :, :], bf.hid[row : row + ATT, col : col + HD])
         wait(bf)
         T.sync_grid()
 
 
-def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, profile=False, target=None, slots=1):
+def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, profile=False, target=None, slots=1, tensor_parallel=False):
     """One token batch per pipeline step. Only the first stage embeds.
 
     Use one residual slot for strict turns or the edge's ring depth for
@@ -514,15 +525,19 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     Pass the compilation target to reuse the workspace for a single 2D
     V transfer. With no target we assume the narrower v73 stride limit.
     """
+    tp = tensor_parallel
+    if tp and slots != 1:
+        raise ValueError("tensor-parallel prefill uses one shared batch")
     if slots < 1:
         raise ValueError("prefill needs at least one residual slot")
     layers = range(c.layers) if layers is None else layers
-    sh = stage_shapes(c, shapes, layers)
+    sh = stage_shapes(c, shapes, layers, tensor_parallel=tp)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
         raise ValueError("Qwen3 needs a positive token capacity and 256-aligned context up to 40960")
     plan = schedule(c, sh, tb, workers)
     first = layers.start == 0
-    D, F, H, KH, L = c.dim, c.ff, c.heads, c.kv_heads, len(layers)
+    ranks = 2 if tp else 1
+    D, F, H, KH, L = c.dim, c.ff, c.heads // ranks, c.kv_heads // ranks, len(layers)
     group = H // KH
     rope = RopeLayout(c)
     rows = kv_plan(c, max_pos, layers)[2]
@@ -530,9 +545,12 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     batches = -(-max_tokens // tb)
 
     @T.macro
-    def boundary(bf, times, batch, layer, index: int):
-        wait(bf)
-        T.sync_grid()
+    def boundary(bf, times, batch, layer, index: int, page=None):
+        if page is not None:
+            gang_barrier(page, bf.worker, None)
+        else:
+            wait(bf)
+            T.sync_grid()
         if profile:
             w = bf.worker
             times[batch, layer, w, index] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
@@ -562,10 +580,12 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
         kv_v: T.Tensor((KH, rows, HD), "float16"),
         x: T.Tensor((slots * tb, D), "float32"),
         hid: T.Tensor((tb, max(D, F)), "float16"),
-        partial: T.Tensor((tb, D), "float32"),
+        partial: T.Tensor((tb, D // ranks), "float32"),
         queries: T.Tensor((H, tb, HD), "float16"),
         times: T.Tensor((batches, L, workers, PROFILE_WORDS) if profile else (1, 1, 1, 1), "int64"),
         tokens: T.Tensor((max_tokens,), "int32"),
+        control: T.Tensor((1024,), "int32"),
+        rank: T.int32,
         pos0: T.int32,
         n: T.int32,
         batch: T.int32,
@@ -577,7 +597,11 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
             # Both stages address the same slot for the entire batch. The
             # Session edge protects it through the last consumer DMA wait.
             x_base = batch % slots * tb
-            bf = buffers(plan, w, x, hid, partial, c.eps, profile, split_v, x_base)
+            # Project in rank-local coordinates. Scatter each result straight
+            # into its global columns while the next chunk runs on HMX.
+            member = T.max(0, T.min(rank, 1)) if tp else 0
+            page = control if tp else None
+            bf = buffers(plan, w, x, hid, partial, c.eps, profile, split_v, x_base, tp, member * (D // ranks), member * (F // ranks))
             io = SimpleNamespace(
                 k=kv_k, v=kv_v, queries=queries, cos=rope_cos, sin=rope_sin, span=rope.spans[FULL].start, q_norm=q_norm, k_norm=k_norm
             )
@@ -596,35 +620,57 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
                 for wave in T.serial(T.ceildiv(T.ceildiv(valid, ATT) * ATT - w, workers)):
                     row = T.min(wave * workers + w, tb - 1)
                     token = T.min(T.max(tokens[T.min(batch * tb + row, n - 1)], 0), c.vocab - 1)
-                    T.copy(embed[token, :], ew)
-                    for k in T.Parallel(D):
-                        erow[k] = T.Cast("float32", ew[k]) * embed_s[token]
-                    T.dma_copy(erow, x[x_base + row, :])
+                    shard = sh["embed"][0]
+                    owner = token // shard == member if tp else True
+                    if owner:
+                        local = token % shard if tp else token
+                        T.copy(embed[local, :], ew)
+                        for k in T.Parallel(D):
+                            erow[k] = T.Cast("float32", ew[k]) * embed_s[local]
+                        T.dma_copy(erow, x[x_base + row, :])
+                    # Keep the queue bounded even when only some rows belong
+                    # to this embedding shard. The next row reuses erow.
                     T.dma_wait()
-                T.sync_grid()
+                if tp:
+                    gang_barrier(control, w, None)
+                else:
+                    T.sync_grid()
+            # Each gather completes before the next publication. Alternating
+            # hid and x keeps either rank from overwriting a peer's input.
             for layer in T.serial(L):
                 if profile:
                     for k in T.unroll(len(COUNTERS)):
                         bf.cycles[k] = T.int64(0)
                     times[batch, layer, w, 0] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
-                pack_rows(bf, x, 0, op_norm, layer, valid, plan.parts, plan.d, True)
+                if ready(bf):
+                    pack_rows(bf, x, 0, op_norm, layer, valid, plan.parts, plan.d, True)
                 boundary(bf, times, batch, layer, 1)
                 qkv(bf, qkv_w, qkv_s, layer, valid, base, io)
                 boundary(bf, times, batch, layer, 2)
                 flash(bf, io, fa, layer, base, valid, group, KH, max_pos)
-                boundary(bf, times, batch, layer, 3)
-                pack_rows(bf, hid, 0, None, layer, valid, plan.parts, plan.d, False)
+                boundary(bf, times, batch, layer, 3, page)
+                if ready(bf):
+                    pack_rows(bf, hid, 0, None, layer, valid, plan.parts, plan.d, False)
                 boundary(bf, times, batch, layer, 4)
                 residual_columns(bf, out_w, out_s, layer, valid, 0, False)
-                boundary(bf, times, batch, layer, 5)
-                pack_rows(bf, x, 0, ffn_norm, layer, valid, plan.parts, plan.d, True)
+                boundary(bf, times, batch, layer, 5, page)
+                if ready(bf):
+                    pack_rows(bf, x, 0, ffn_norm, layer, valid, plan.parts, plan.d, True)
                 boundary(bf, times, batch, layer, 6)
                 gate_up(bf, w13_w, w13_s, layer, valid)
-                boundary(bf, times, batch, layer, 7)
+                boundary(bf, times, batch, layer, 7, page)
                 down_projection(bf, w2_w, w2_s, layer, valid)
-                boundary(bf, times, batch, layer, 8)
+                boundary(bf, times, batch, layer, 8, page)
 
     # Session compiles the stages in one translation unit. Give their
     # outlined helpers distinct names even when the stage lengths match.
+    if tp:
+        return prefill.with_attr("global_symbol", "prefill_qwen3_tp")
+    # Keep the existing staged ABI without the gang control page and rank.
+    params = list(prefill.params)
+    page = params[-5]
+    del params[-5:-3]
+    buf_map = {k: v for k, v in prefill.buffer_map.items() if not k.same_as(page)}
+    prefill = type(prefill)(params, prefill.body, prefill.ret_type, buf_map, prefill.attrs)
     role = "first" if first else "last" if layers.stop == c.layers else "middle"
     return prefill.with_attr("global_symbol", f"prefill_qwen3_{role}_{L}")
