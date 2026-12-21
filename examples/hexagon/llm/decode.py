@@ -573,7 +573,8 @@ def add_placement_arguments(parser, *, scoring=False) -> None:
     parser.add_argument("--max-pos", type=int, help="set both context and token capacity (default 4096)")
     parser.add_argument("--processes", type=_auto_or_count, default="auto", help="DSP processes (auto chooses the fewest that fit)")
     parser.add_argument("--domains", type=_domains, help="Qwen3 FastRPC domains in process order, e.g. 3,4")
-    parser.add_argument("--streamed", action="store_true", help="Qwen3: stream layer weights on a single process")
+    parser.add_argument("--streamed", action="store_true", help="Qwen3: stream weights and, if needed, KV on one process")
+    parser.add_argument("--streamed-kv", action="store_true", help="Qwen3: stream both weights and KV even at short contexts")
     parser.add_argument(
         "--overlap",
         action="store_true",
@@ -592,6 +593,8 @@ def placement_options(args) -> dict:
         opts["domains"] = args.domains
     if args.streamed:
         opts["streamed"] = True
+    if args.streamed_kv:
+        opts["streamed_kv"] = True
     if args.overlap:
         opts["overlap"] = True
     if args.tensor_parallel:
@@ -601,7 +604,7 @@ def placement_options(args) -> dict:
 
 class Decoder:
     """A model on the device, in one session: its decode and prefill kernels,
-    with the bundle, the KV cache and the conv state resident across calls.
+    with the bundle, the KV cache and the conv state kept across calls.
     A tied 4-bit bundle runs LFM2. An untied Qwen3 Q4 bundle runs one
     prompt batch or one decode token per pipeline step. The fp16 kernels run
     LFM2 and LFM3.
@@ -618,12 +621,13 @@ class Decoder:
     FP16 and Qwen3 run on `processes` DSP processes ("auto": the fewest
     that fit at max_pos). Each step goes through the stages in strict
     order. Qwen3 can assign one FastRPC domain per process via `domains`,
-    or map only the current and next stages' layer weights on one process
-    via `streamed=True`. With `overlap=True`, two resident stages on domains
-    3 and 4 pipeline successive W8A8 batches and decode in strict turns.
-    With `tensor_parallel=True` the two cDSPs instead
-    run every layer together on domains 3 and 4. Embedding, head and KV
-    stay resident.
+    or map only the current and next stages' weights on one process via
+    `streamed=True`. KV follows the weights if it cannot stay resident or
+    `streamed_kv=True` forces both to stream. Embedding and head stay
+    resident. With `overlap=True`, two resident stages on domains 3 and 4
+    pipeline successive W8A8 batches and decode in strict turns. With
+    `tensor_parallel=True` the two cDSPs run every layer
+    together on domains 3 and 4.
 
     An LFM2 bundle of group-64 Q4 projections prefills with the token-batch
     W8A8 kernel (prefill_int8.py) unless `w8a8` is False (select_w8a8); True
@@ -647,6 +651,7 @@ class Decoder:
         processes: int | str = "auto",
         *,
         streamed: bool = False,
+        streamed_kv: bool = False,
         domains: list[int] | None = None,
         overlap: bool = False,
         tensor_parallel: bool = False,
@@ -666,6 +671,7 @@ class Decoder:
             processes,
             domains=domains,
             streamed=streamed,
+            streamed_kv=streamed_kv,
             overlap=overlap,
             tensor_parallel=tensor_parallel,
             prefill_rows=prefill_rows,

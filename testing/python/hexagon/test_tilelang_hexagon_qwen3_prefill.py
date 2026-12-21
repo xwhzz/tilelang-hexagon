@@ -323,6 +323,38 @@ def test_staged_prefill_device(tmp_path):
 
 
 @device
+def test_streamed_kv_device(tmp_path):
+    """Check remaps across batches, the prefill/decode switch and split calls."""
+    from decode import Decoder
+
+    c, w, q = tiny_qwen3(vocab=1409, layers=3)
+    path = str(tmp_path / "tiny.bundle")
+    bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+    prefix = [11, 23, 19]
+    prompt = [(i * 17) % c.vocab for i in range(513)]
+    end = len(prefix) + len(prompt)
+
+    def run(streamed_kv):
+        d = Decoder(path, max_pos=1024, max_tokens=1024, prefill_rows=512, streamed=True, streamed_kv=streamed_kv)
+        try:
+            assert len(d.stages) == 3
+            assert all(buf.streamed == streamed_kv for st in d.stages for buf in st.kv)
+            d.CALL_STEPS = 3
+            hidden, cache = _append(d, prefix, prompt)
+            ids, logits = d.run([40], end, 8, 1)
+            final = [buf for k, v, _ in d.kv_positions(end + 8) for buf in (k, v)]
+            return ids, [hidden, logits, *cache, *final]
+        finally:
+            d.close()
+
+    expected_ids, expected = run(False)
+    ids, actual = run(True)
+    assert ids == expected_ids
+    for a, b in zip(actual, expected, strict=True):
+        assert torch.isfinite(a).all() and torch.equal(a, b)
+
+
+@device
 @pytest.mark.skipif(os.environ.get("TL_HEXAGON_DOMAINS") != "3,4", reason="requires both SA8650 cDSPs")
 def test_overlap_prefill_device(tmp_path):
     """Compare every live KV row and the exact greedy continuation with strict turns."""

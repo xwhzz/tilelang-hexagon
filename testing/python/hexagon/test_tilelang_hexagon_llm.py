@@ -331,6 +331,7 @@ def test_lfm2_legacy_header_and_placement(tiny_bundle, monkeypatch):
     monkeypatch.setattr(session.Session, "_open", fail)
     for kwargs, message in [
         ({"processes": 2}, "--processes auto or 1"),
+        ({"streamed_kv": True}, "--streamed-kv"),
         ({"domains": [3]}, "--domains"),
         ({"tensor_parallel": True}, "--tensor-parallel"),
         ({"prefill_rows": 0}, "--prefill-rows"),

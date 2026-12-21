@@ -130,8 +130,9 @@ def _run(decoder, args, seconds):
         stages += f" on domains {decoder.session.domains}"
         if args.overlap:
             stages += ", overlapped prefill (two slots), strict decode"
-        if args.streamed:
-            stages += f", {decoder.session.streamed_budget} streamed bytes at once"
+        if args.streamed or args.streamed_kv:
+            kv = "streamed" if decoder.stages[0].kv[0].streamed else "resident"
+            stages += f", {kv} KV, {decoder.session.streamed_budget} streamed bytes at once"
     print(f"session ready in {seconds:.0f} s; prefill: {prefill_name(decoder)}" + (f"; the layers' stages: {stages}" if stages else ""))
     torch.manual_seed(0)
     depth = args.depth

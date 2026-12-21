@@ -4,12 +4,18 @@ from dataclasses import dataclass
 
 from model import Config
 
+# A 3734 MiB peak on v79 failed to map the next stage's V at 33024
+# positions. Allow space for runtime allocations and gaps between mappings.
+V79_STREAMED_KV_LIMIT = 3072 << 20
+
 
 @dataclass(frozen=True)
 class Placement:
     processes: int | str
     domains: tuple[int, ...] | None
     streamed: bool
+    streamed_kv: bool
+    streamed_kv_limit: int | None
     overlap: bool
     tensor_parallel: bool
     rows: int | None
@@ -55,10 +61,11 @@ def select_w8a8(header: dict, prefill_rows, w8a8: bool | None, *, config=None) -
     return True
 
 
-def _qwen3_processes(c, processes, domains, *, streamed, overlap, tensor_parallel, rows):
+def _qwen3_processes(c, processes, domains, *, streamed, streamed_kv, overlap, tensor_parallel, rows):
     """Validate physical placement before choosing layer cuts."""
     from tilelang.hexagon.runtime.session import Session
 
+    stream_flag = "--streamed-kv" if streamed_kv else "--streamed"
     if domains is not None:
         if not isinstance(domains, (tuple, list)) or not domains or any(type(d) is not int or d not in (3, 4) for d in domains):
             raise ValueError(f"--domains must list cDSP IDs 3 or 4 in process order, got {domains!r}")
@@ -72,7 +79,7 @@ def _qwen3_processes(c, processes, domains, *, streamed, overlap, tensor_paralle
             mode = "--overlap" if overlap else "--tensor-parallel"
             raise ValueError(
                 f"{mode} requires two resident processes on --domains 3,4. "
-                f"Use --processes auto or 2 without --streamed, got --processes {processes}, --domains {domains}, --streamed={streamed}"
+                f"Use --processes auto or 2 without {stream_flag}, got --processes {processes}, --domains {domains}, {stream_flag}={streamed}"
             )
         domains = (3, 4)
     if domains is not None:
@@ -82,7 +89,7 @@ def _qwen3_processes(c, processes, domains, *, streamed, overlap, tensor_paralle
             raise ValueError(f"--domains {domains} exceeds {Session.MAX_PROCESSES} processes per cDSP")
         processes = len(domains)
     if streamed and processes not in ("auto", 1):
-        raise ValueError(f"--streamed uses one process, got --processes {processes} and --domains {domains}")
+        raise ValueError(f"{stream_flag} uses one process, got --processes {processes} and --domains {domains}")
     most = min(c.layers, Session.MAX_PROCESSES * (len(set(domains)) if domains else 1))
     if not tensor_parallel and processes != "auto" and processes > most:
         raise ValueError(f"Qwen3 --processes must be auto or 1 to {most}, got {processes}")
@@ -98,6 +105,7 @@ def normalize_placement(
     *,
     domains=None,
     streamed=False,
+    streamed_kv=False,
     overlap=False,
     tensor_parallel=False,
     prefill_rows="auto",
@@ -106,6 +114,7 @@ def normalize_placement(
     profile_prefill=False,
     profile_decode=False,
     offline=False,
+    target=None,
 ) -> Placement:
     """Resolve one Decoder request. Offline plans can describe another target."""
     from tilelang.hexagon.runtime.session import Session
@@ -115,6 +124,7 @@ def normalize_placement(
     qwen3 = c.model_type == "qwen3"
     for name, value in (
         ("streamed", streamed),
+        ("streamed_kv", streamed_kv),
         ("overlap", overlap),
         ("tensor_parallel", tensor_parallel),
         ("profile_prefill", profile_prefill),
@@ -123,6 +133,7 @@ def normalize_placement(
     ):
         if type(value) is not bool and not (name == "w8a8" and value is None):
             raise ValueError(f"{name} must be a bool" + (" or None" if name == "w8a8" else ""))
+    streamed = streamed or streamed_kv
     if processes != "auto" and (type(processes) is not int or processes < 1):
         raise ValueError(f"--processes must be auto or a positive integer, got {processes!r}")
     if type(max_tokens) is not int or max_tokens < 2:
@@ -135,7 +146,7 @@ def normalize_placement(
         raise ValueError("--profile-decode requires --tensor-parallel")
     if not qwen3:
         if streamed or domains is not None or tensor_parallel or overlap:
-            raise ValueError("--streamed, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4")
+            raise ValueError("--streamed, --streamed-kv, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4")
         if not fp16 and processes not in ("auto", 1):
             raise ValueError(f"LFM2 Q4 supports --processes auto or 1, got {processes}")
     elif w8a8 is False:
@@ -163,16 +174,16 @@ def normalize_placement(
 
     if qwen3:
         processes, domains = _qwen3_processes(
-            c, processes, domains, streamed=streamed, overlap=overlap, tensor_parallel=tensor_parallel, rows=rows
+            c, processes, domains, streamed=streamed, streamed_kv=streamed_kv, overlap=overlap, tensor_parallel=tensor_parallel, rows=rows
         )
 
     workers = prefill_workers
     arch = None
-    if not offline and (qwen3 or workers is not None):
+    if streamed or (not offline and (qwen3 or workers is not None)):
         from tilelang.backend.target import determine_target
         from tilelang.hexagon.target import hexagon_arch
 
-        arch = hexagon_arch(determine_target("hexagon", return_object=True))
+        arch = hexagon_arch(target if target is not None else determine_target("hexagon", return_object=True))
     if qwen3 and rows:
         from prefill_qwen3 import schedule
 
@@ -181,7 +192,7 @@ def normalize_placement(
         if tensor_parallel and workers != 4:
             raise ValueError(f"--tensor-parallel W8A8 prefill needs four workers per cDSP, got --workers {workers}")
         schedule(c, {k: t["shape"] for k, t in header["tensors"].items()}, rows, workers)
-    if arch in ("v73", "v79") and workers is not None:
+    if not offline and arch in ("v73", "v79") and workers is not None:
         capacity = 4 if arch == "v73" else 6
         if workers > capacity:
             allowed = "4" if qwen3 else f"1 to {capacity}"
@@ -199,5 +210,17 @@ def normalize_placement(
             )
         Session._placement(1 if processes == "auto" else processes, None, domains)
     return Placement(
-        processes, domains, streamed, overlap, tensor_parallel, rows, workers, use_int8, adaptive, profile_prefill, profile_decode
+        processes=processes,
+        domains=domains,
+        streamed=streamed,
+        streamed_kv=streamed_kv,
+        streamed_kv_limit=V79_STREAMED_KV_LIMIT if streamed and arch == "v79" else None,
+        overlap=overlap,
+        tensor_parallel=tensor_parallel,
+        rows=rows,
+        workers=workers,
+        w8a8=use_int8,
+        adaptive=adaptive,
+        profile_prefill=profile_prefill,
+        profile_decode=profile_decode,
     )

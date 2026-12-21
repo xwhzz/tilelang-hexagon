@@ -52,6 +52,7 @@ can use a header copy when the device has the full bundle.
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024,2048,4096 --tg 128 --tensor-parallel
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024 --tg 0 --prefill-rows 1024 --profile-prefill
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 0 --tg 128 --streamed --prefill-rows none
+    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --streamed-kv --max-pos 33024 --depth 32768 --pp 0 --tg 128
     python ppl.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B --text wikitext2_test.txt --windows 1
 
 Qwen3 W8A8 uses six workers on v79 and four on v73. Use `--workers 4`
@@ -75,11 +76,12 @@ stages in order. By default each step finishes before the next begins.
   for k+2. Each stage keeps its own KV and scratch. A single batch and
   all decode tokens still run in strict turns. Omit `--overlap` and keep
   `--domains 3,4` for a strict comparison with the same layer split.
-- `--streamed` uses a single process. Each stage's layer weights share one
-  allocation with aligned views. The current and next allocations fit
-  together, including the transition to the next token. At 4096 positions
-  Qwen3-8B uses four stages of nine layers. The embedding, head, KV cache
-  and scratch stay mapped, so this mode cannot fit the 32K cache.
+- `--streamed` uses one process and maps each stage's packed weights on
+  demand. It keeps KV resident when possible. At 4096 positions Qwen3-8B
+  uses four stages of nine layers. For longer contexts where no such plan
+  fits, it also streams each stage's K and V. Use `--streamed-kv` to force
+  this placement even for a small model. Both keep the embedding, head,
+  rotary tables and scratch resident.
 - `--tensor-parallel` runs a single gang stage on SA8650 domains 3 and 4.
   Each cDSP holds half the output rows of every projection, half the KV
   heads with their query groups, and half the padded vocabulary for both
@@ -89,9 +91,21 @@ stages in order. By default each step finishes before the next begins.
   Use a 4096-position context for Qwen3-8B. Both halves stay resident, so
   a 32K cache exceeds the per-process budget.
 
-In Python, pass `processes=2`, `domains=[3, 4]`, `overlap=True`, `streamed=True`
-or `tensor_parallel=True` to `Decoder`. The planner checks the mapping
-budget before opening a session.
+In Python, pass `processes=2`, `domains=[3, 4]`, `overlap=True`, `streamed=True`,
+`streamed_kv=True` or `tensor_parallel=True` to `Decoder`. The planner
+checks the mapping budget before opening a session. With streamed KV,
+each stage has a read-only weight allocation and two writable cache
+allocations shared by prefill and decode. The current and next stage must
+fit together, including the wrap between steps. The full cache still
+occupies device memory. The runtime flushes writable data before unmapping.
+
+On v79 the planner allows 3072 MiB total when streaming writable KV. This
+leaves address space for the runtime and for gaps between mappings. The
+weights-only plan keeps its existing budget. With 512-row W8A8 prefill,
+Qwen3-8B uses nine four-layer stages at both 32768 and 33024 positions.
+Use 33024 positions for tg128 after a 32768-token prefix to allow room for
+generation and the 256-position alignment.
+
 Qwen3 has no initial BOS. The generation benchmark starts from token 0.
 Perplexity scores tokens 1 through 1023 in each 1024-token text window.
 

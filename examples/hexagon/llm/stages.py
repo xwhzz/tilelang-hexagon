@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache
-from itertools import accumulate, combinations, pairwise
+from itertools import accumulate, combinations, pairwise, product
 from math import prod
 from typing import TYPE_CHECKING
 
@@ -81,7 +81,12 @@ class Buffer:
     nbytes: int
     processes: list[int] | None
     fill: Callable[[DeviceBuffer, str, str | None], None] | None
-    streamed: bool = False
+    stream_stage: int | None = None
+    writable: bool = False
+
+    @property
+    def streamed(self) -> bool:
+        return self.stream_stage is not None
 
 
 class BufferPlan:
@@ -96,14 +101,16 @@ class BufferPlan:
         # Extra allocations with disjoint lifetimes, outside the resident set.
         self.temporary = [0] * processes
 
-    def add(self, key, nbytes: int, processes=None, fill=None, *, streamed=False) -> None:
+    def add(self, key, nbytes: int, processes=None, fill=None, *, stream_stage: int | None = None, writable: bool = False) -> None:
         if key in self.buffers or key in self.views:
             raise ValueError(f"duplicate buffer {key}")
-        if streamed and self.processes != 1:
+        if stream_stage is not None and self.processes != 1:
             raise ValueError("streamed stages share one process")
-        self.buffers[key] = Buffer(nbytes, processes, fill, streamed)
+        if writable and stream_stage is None:
+            raise ValueError("writable requires a streamed stage")
+        self.buffers[key] = Buffer(nbytes, processes, fill, stream_stage, writable)
 
-    def pack(self, key, parts, processes, *, streamed=False):
+    def pack(self, key, parts, processes, *, stream_stage: int | None = None):
         """Pack (key, bytes, initializer) triples into one fd with HVX-aligned views."""
         end = 0
         initializers = []
@@ -119,15 +126,24 @@ class BufferPlan:
             for start, size, init in initializers:
                 init(buf.at(start, size), path, device_path)
 
-        self.add(key, self._mapped(end), processes, fill, streamed=streamed)
+        self.add(key, self._mapped(end), processes, fill, stream_stage=stream_stage)
 
     def _mapped(self, nbytes):
         return -(-nbytes // self.page_size) * self.page_size
 
     @property
     def streamed_budget(self) -> int:
-        """One streamed root per stage in declaration order, including the wrap."""
-        sizes = [self._mapped(b.nbytes) for b in self.buffers.values() if b.streamed]
+        """Peak current plus next stage, including the wrap between steps.
+
+        Each streamed root belongs to one stage. Charge its whole mapping
+        once, regardless of how many views either kernel uses.
+        """
+        totals = {}
+        for b in self.buffers.values():
+            if b.stream_stage is not None:
+                i = b.stream_stage
+                totals[i] = totals.get(i, 0) + self._mapped(b.nbytes)
+        sizes = [totals[i] for i in sorted(totals)]
         if len(sizes) < 2:
             return sum(sizes)
         return max(size + sizes[i - 1] for i, size in enumerate(sizes))
@@ -166,7 +182,7 @@ class BufferPlan:
         self.check()
         result = {}
         for key, buf in sorted(self.buffers.items(), key=lambda item: -item[1].nbytes):
-            options = {"streamed": True} if buf.streamed else {}
+            options = {"streamed": True, "writable": buf.writable} if buf.streamed else {}
             result[key] = session.buffer(buf.nbytes, buf.processes, **options)
             if buf.fill is not None:
                 buf.fill(result[key], path, device_path)
@@ -461,13 +477,14 @@ def _qwen3_buffers(
     stages: list[Stage],
     streamed: bool,
     *,
+    streamed_kv=False,
     tensor_parallel=False,
     overlap=False,
     rows=None,
     workers=4,
     profile=False,
 ) -> BufferPlan:
-    """Pack the stacks by layer range. Only these roots can be streamed."""
+    """Pack the read-only stacks separately from each stage's K and V."""
     import decode_fp16 as fp
     import decode_qwen3 as q
 
@@ -529,10 +546,11 @@ def _qwen3_buffers(
 
     for st in stages:
         i, procs = st.index, [st.process]
-        plan.pack((i, "weights"), [tensor(k, st) for k in q.STACKS], procs, streamed=streamed)
+        plan.pack((i, "weights"), [tensor(k, st) for k in q.STACKS], procs, stream_stage=i if streamed else None)
         positions = fp.kv_plan(c, max_pos, st.layers)[2]
+        cache_bytes = c.kv_heads * positions * c.head_dim * 2
         for key in ("kv_k", "kv_v"):
-            plan.add((i, key), c.kv_heads * positions * c.head_dim * 2, procs)
+            plan.add((i, key), cache_bytes, procs, stream_stage=i if streamed_kv else None, writable=streamed_kv)
 
         # Absent arguments are never accessed but still need their full
         # formal extents. Keep them private to avoid extra endpoint mappings.
@@ -558,7 +576,9 @@ def plan_qwen3(
     processes,
     max_tokens: int,
     *,
+    target=None,
     streamed=False,
+    streamed_kv=False,
     domains=None,
     overlap=False,
     tensor_parallel=False,
@@ -569,8 +589,9 @@ def plan_qwen3(
 ):
     """P1 balances equal-cost FULL layers plus the two resident endpoints.
 
-    P2 keeps endpoints, scratch and all KV in one process. Space successive
-    cuts evenly to minimize the largest cyclic pair of weight mappings.
+    P2 keeps endpoints and scratch resident. Prefer resident KV when it
+    fits, unless explicitly streaming KV with the weights. Space cuts
+    evenly to minimize the largest cyclic pair of stage mappings.
     P3 overlaps batches of two resident stages on separate cDSPs.
     P4 runs one gang with a resident half of every layer on each domain.
     """
@@ -582,6 +603,7 @@ def plan_qwen3(
         processes,
         domains=domains,
         streamed=streamed,
+        streamed_kv=streamed_kv,
         overlap=overlap,
         tensor_parallel=tensor_parallel,
         prefill_rows=rows,
@@ -589,6 +611,7 @@ def plan_qwen3(
         profile_prefill=profile,
         profile_decode=profile_decode,
         offline=True,
+        target=target,
     )
     return _plan_qwen3(c, header, max_pos, max_tokens, placement)
 
@@ -623,7 +646,10 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
         counts = range(1, most + 1) if processes == "auto" else [processes]
 
     per_layer = sum(bundle.part_nbytes(header, k, 1) for k in q.STACKS) + c.kv_heads * c.head_dim * max_pos * 4
-    for count in counts:
+    # Writable mappings need a cache flush at retirement. Keep the short
+    # context path free of that cost even when it needs more weight stages.
+    cache_modes = (False, True) if streamed and not placement.streamed_kv else (placement.streamed_kv,)
+    for stream_cache, count in product(cache_modes, counts):
         if streamed:
             bounds = [i * c.layers // count for i in range(count + 1)]
         else:
@@ -636,7 +662,21 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
                 sizes[min(range(count), key=lambda i: sizes[i] * per_layer + extra[i])] += 1
             bounds = accumulate(sizes, initial=0)
         parts = _stages([range(a, b) for a, b in pairwise(bounds)], streamed)
-        plan = _qwen3_buffers(c, header, max_pos, max_tokens, parts, streamed, overlap=overlap, rows=rows, workers=workers, profile=profile)
+        plan = _qwen3_buffers(
+            c,
+            header,
+            max_pos,
+            max_tokens,
+            parts,
+            streamed,
+            streamed_kv=stream_cache,
+            overlap=overlap,
+            rows=rows,
+            workers=workers,
+            profile=profile,
+        )
+        if stream_cache and placement.streamed_kv_limit is not None:
+            plan.budget = min(plan.budget, placement.streamed_kv_limit)
         try:
             plan.check()
         except ValueError as error:

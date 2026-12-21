@@ -48,10 +48,10 @@ class HostSession(runtime.Session):
     def worker_capacities(self):
         return (4,) * self.processes
 
-    def buffer(self, nbytes, processes=None, *, streamed=False):
+    def buffer(self, nbytes, processes=None, *, streamed=False, writable=False):
         bid = len(self.storage)
         procs = tuple(range(self.processes) if processes is None else processes)
-        a = runtime._BufferAllocation(bid, nbytes, 1, processes=procs, streamed=streamed)
+        a = runtime._BufferAllocation(bid, nbytes, 1, processes=procs, streamed=streamed, writable=writable)
         self._allocations[bid] = a
         self.storage.append(bytearray(nbytes))
         return runtime.DeviceBuffer(self, bid, nbytes, processes=procs, _allocation=a)
@@ -108,7 +108,7 @@ def host_session(monkeypatch):
     monkeypatch.setattr(runtime, "lower_kernels", lambda kernels, target: [("decode", "", extrac_params(f), out) for f, out in kernels])
 
 
-@pytest.mark.parametrize("options", [{"processes": 1}, {"domains": [3, 4]}, {"processes": 3}, {"streamed": True}])
+@pytest.mark.parametrize("options", [{"processes": 1}, {"domains": [3, 4]}, {"processes": 3}, {"streamed": True}, {"streamed_kv": True}])
 def test_qwen3_bindings_and_feedback(model, options, host_session, tmp_path):
     h = bundle.read_header(model)
     # Exercise both host writes and device file loads into nonzero offsets.
@@ -131,7 +131,8 @@ def test_qwen3_bindings_and_feedback(model, options, host_session, tmp_path):
             assert len({a.id for a in args[: len(qwen.STACKS)]}) == 1
             with open(model, "rb") as f:
                 for k, buf in zip(qwen.BUNDLE_ARGS, args):
-                    assert buf.streamed == (k in qwen.STACKS and bool(options.get("streamed")))
+                    assert buf.streamed == (k in qwen.STACKS and bool(options.get("streamed") or options.get("streamed_kv")))
+                    assert not buf._allocation.writable
                     start = h["data_offset"] + h["tensors"][k]["offset"]
                     if k in qwen.STACKS:
                         start += bundle.part_nbytes(h, k, st.layers.start)
@@ -416,7 +417,7 @@ def test_qwen3_short_load_closes_before_dispatch(model, tmp_path, monkeypatch, h
 def test_streamed_window_wrap_and_handle_limit():
     plan = stages.BufferPlan(1, budget=100)
     for i, size in enumerate((40, 10, 50)):
-        plan.add(i, size, streamed=True)
+        plan.add(i, size, stream_stage=i)
     plan.add("resident", 10)
     assert plan.streamed_budget == 90 and plan.check() == [100]
     plan = stages.BufferPlan(1, budget=4096)
@@ -426,6 +427,52 @@ def test_streamed_window_wrap_and_handle_limit():
     plan.add(256, 1)
     with pytest.raises(ValueError, match="buffer limit"):
         plan.check()
+
+
+def test_streamed_kv_schedules(model, host_session):
+    d = Decoder(model, max_pos=1024, max_tokens=1024, prefill_workers=4, streamed_kv=True)
+    try:
+        for st in d.stages:
+            assert st.kv == st.decode[19:21] == st.prefill[16:18]
+            assert all(kv.streamed and kv._allocation.writable for kv in st.kv)
+            assert st.decode[0].streamed and not st.decode[0]._allocation.writable
+
+        def check(calls, steps):
+            records, _, _ = d.session._pipeline_plan(calls)
+            for rec, st in zip(records, d.stages, strict=True):
+                assert rec.streamed == {b.id: b._allocation.nbytes for b in (st.decode[0], *st.kv)}
+            runtime._stage_schedule(0, records, steps, d.session.streamed_budget)
+            with pytest.raises(ValueError, match="successor"):
+                runtime._stage_schedule(0, records, steps, d.session.streamed_budget - 1)
+            d.session.calls.append(steps)
+
+        d.session.pipeline = check
+        d.prefill([17] * 513)
+        d.run([0], 513, 8, 1)
+        assert d.session.calls == [2, 8]
+    finally:
+        d.close()
+
+
+def test_streamed_roots_share_a_stage_budget():
+    plan = stages.BufferPlan(1, budget=128, page_size=8)
+    plan.add("resident", 1)
+    with pytest.raises(ValueError, match="writable"):
+        plan.add("bad", 1, writable=True)
+    # With a single stage the wrap reuses all its allocations.
+    plan.add((0, "weights"), 31, stream_stage=0)
+    plan.add((0, "kv"), 15, stream_stage=0, writable=True)
+    assert plan.streamed_budget == 48
+    # Group by stage even when roots were declared out of order. The largest
+    # adjacent pair wraps from stage 3 (72) back to stage 0 (48).
+    for i, size in ((3, 55), (1, 7), (2, 17)):
+        plan.add((i, "weights"), size, stream_stage=i)
+    for i in (1, 2, 3):
+        plan.add((i, "kv"), 9, stream_stage=i, writable=True)
+    assert plan.streamed_budget == 120 and plan.check() == [128]
+    plan.budget -= 1
+    with pytest.raises(ValueError, match="including scratch"):
+        plan.allocate(None, "", None)
 
 
 @pytest.mark.parametrize(
@@ -483,7 +530,9 @@ def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, no
         Decoder(model, prefill_rows=None, w8a8=True)
     with pytest.raises(ValueError, match="256-aligned"):
         Decoder(model, max_pos=384)
-    for options in ({"domains": [3, 3]}, {"domains": [3]}, {"processes": 1}, {"streamed": True}):
+    with pytest.raises(ValueError, match="one process"):
+        Decoder(model, processes=2, streamed_kv=True)
+    for options in ({"domains": [3, 3]}, {"domains": [3]}, {"processes": 1}, {"streamed": True}, {"streamed_kv": True}):
         with pytest.raises(ValueError, match="two resident processes"):
             Decoder(model, tensor_parallel=True, **options)
     for options in (
@@ -491,6 +540,7 @@ def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, no
         {"domains": [4, 3]},
         {"processes": 1},
         {"streamed": True},
+        {"streamed_kv": True},
         {"tensor_parallel": True},
         {"w8a8": False},
     ):
@@ -507,6 +557,8 @@ def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, no
         ({"processes": True}, "--processes"),
         ({"processes": 0}, "--processes"),
         ({"streamed": True, "domains": [3, 4]}, "--streamed.*--domains"),
+        ({"streamed_kv": True, "domains": [3, 4]}, "--streamed-kv.*--domains"),
+        ({"streamed_kv": 1}, "streamed_kv must be a bool"),
         ({"streamed": True, "tensor_parallel": True}, "--tensor-parallel.*--streamed"),
         ({"overlap": True, "tensor_parallel": True}, "--overlap.*--tensor-parallel"),
         ({"w8a8": False, "prefill_rows": 128}, "--no-w8a8.*--prefill-rows"),
@@ -560,6 +612,7 @@ def test_tied_qwen3_is_host_only(model, no_build, tmp_path):
         ("--prefill-rows nope", "--prefill-rows"),
         ("--no-w8a8 --prefill-rows 256", "--no-w8a8"),
         ("--streamed --overlap", "--streamed"),
+        ("--streamed-kv --overlap", "--streamed-kv"),
         ("--pp -1", "--pp"),
         ("--tg 4096", "--tg needs one extra token"),
         ("--depth 4096 --pp 1", "--depth"),
@@ -637,6 +690,9 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     generate.main()
     assert make.call_args.kwargs["overlap"] and make.call_args.kwargs["domains"] == [3, 4]
     assert make.call_args.kwargs["prefill_rows"] == 256
+    monkeypatch.setattr(sys, "argv", ["generate", "host", "device", "ckpt", "--prompt", "hi", "--streamed-kv"])
+    generate.main()
+    assert make.call_args.kwargs["streamed_kv"]
 
     monkeypatch.setattr(bench, "Decoder", make)
     tp_args = ["bench", "host", "device", "--tensor-parallel", "--pp", "512", "--tg", "0", "--runs", "1"]
@@ -653,6 +709,9 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     bench.main()
     assert make.call_args.kwargs["streamed"]
     decoder.run.assert_called_once_with([0], 0, 128, 1, 0.0)
+    monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--streamed-kv", "--pp", "0", "--tg", "128", "--runs", "1"])
+    bench.main()
+    assert make.call_args.kwargs["streamed_kv"]
 
     corpus = tmp_path / "text"
     corpus.write_text("two windows")
@@ -664,6 +723,9 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     ppl.main()
     assert make.call_args.kwargs == {"prefill_rows": None, "processes": 2}
     assert [call.args[0] for call in decoder.score.call_args_list] == [list(range(1024)), list(range(1024, 2048))]
+    monkeypatch.setattr(sys, "argv", ["ppl", "host", "device", "ckpt", "--text", str(corpus), "--streamed-kv"])
+    ppl.main()
+    assert make.call_args.kwargs == {"prefill_rows": None, "streamed_kv": True}
 
 
 def _device_result(path, **options):
@@ -694,7 +756,7 @@ def _device_result(path, **options):
 def test_qwen3_placements_device(model):
     """Bitwise equality across resident processes and one streamed process."""
     ids, sampled, scores, tensors = _device_result(model, processes=1)
-    for options in ({"processes": 2}, {"processes": 3}, {"streamed": True}):
+    for options in ({"processes": 2}, {"processes": 3}, {"streamed": True}, {"streamed_kv": True}):
         actual, sampled2, scores2, tensors2 = _device_result(model, **options)
         assert (actual, sampled2, scores2) == (ids, sampled, scores), options
         for a, b in zip(tensors, tensors2, strict=True):
@@ -749,7 +811,14 @@ def test_qwen3_tensor_parallel_profile_device(model):
 
 
 @pytest.mark.parametrize(
-    ("rows", "options"), [(512, {"processes": 1}), (512, {"domains": [3, 4]}), (1024, {"processes": 3}), (1024, {"streamed": True})]
+    ("rows", "options"),
+    [
+        (512, {"processes": 1}),
+        (512, {"domains": [3, 4]}),
+        (1024, {"processes": 3}),
+        (1024, {"streamed": True}),
+        (512, {"streamed_kv": True}),
+    ],
 )
 def test_qwen3_batch_pipeline(model, host_session, monkeypatch, rows, options):
     from prefill_int8 import PHASES, PROFILE_WORDS
