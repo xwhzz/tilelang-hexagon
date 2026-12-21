@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
 // Exercise the generated ARM pipeline handler, with real pthread launch/join.
 // FastRPC and wire I/O are injected; this does not model DSP turn visibility.
 #include <assert.h>

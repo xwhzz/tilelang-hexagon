@@ -1,6 +1,7 @@
 // Streamed Session stages. Included by the generated skel after its dispatch
 // and turn helpers. One pipeline RPC owns this PD's table until it returns.
 #pragma once
+#include <tl_templates/hexagon/gang.h>
 
 struct tl_stream_buffer {
   int fd;
@@ -256,8 +257,7 @@ static AEEResult tl_stage_run(tl_stage stage, tl_stage next, uint32_t step,
   return mapper.ok ? rc : AEE_EFAILED;
 }
 
-// Strict dependencies live here, separate from buffer mapping and dispatch.
-// A future schedule can wait on and publish per-stage counters instead.
+// Simple schedules retain their original single turn word.
 struct tl_stage_turns {
   volatile uint32_t *word;
   uint32_t total;
@@ -287,6 +287,100 @@ struct tl_stage_turns {
   }
 };
 
+// A member's completion is both an input-ready counter for its successor
+// and a slot-free counter for its predecessor. Every counter has one writer.
+// All members of a stage must complete before its output can be consumed.
+struct tl_stage_edges {
+  tl_gang::page control;
+  const int32_t *depth, *mask;
+  unsigned total, rank, first, last;
+
+  tl_gang::page done(unsigned stage, unsigned domain) const {
+    return tl_gang::line(control, 6 + 2 * stage + domain);
+  }
+
+  tl_gang::result completed(unsigned stage, uint32_t epoch) const {
+    for (unsigned d = 0; d < 2; ++d) {
+      if (!(mask[stage] & (1 << d)))
+        continue;
+      auto rc = tl_gang::wait(control, done(stage, d), epoch);
+      if (rc != tl_gang::ok)
+        return rc;
+    }
+    return tl_gang::ok;
+  }
+
+  tl_gang::result start(uint32_t k, unsigned s) const {
+    using namespace tl_gang;
+    if (load(line(control, 1)))
+      return cancelled;
+    if (s) {
+      auto rc = completed(s - 1, k + 1);
+      if (rc != ok)
+        return rc;
+    }
+    if (!depth[0]) {
+      // Strict steps wrap the dependency chain back to stage zero.
+      if (!s && k) {
+        auto rc = completed(total - 1, k);
+        if (rc != ok)
+          return rc;
+      }
+    } else {
+      // Intra-step edges already order every PD on this cDSP. Also order
+      // the last local stage of k-1 before the first local stage of k.
+      if (s == first && k) {
+        auto rc = completed(last, k);
+        if (rc != ok)
+          return rc;
+      }
+      unsigned slots = depth[s];
+      if (slots && k >= slots) {
+        auto rc = completed(s + 1, k - slots + 1);
+        if (rc != ok)
+          return rc;
+      }
+    }
+    if (mask[s] == 3) {
+      // A gang spans both domains. Reset each member's own epoch before
+      // announcing arrival. The preceding gang joined before this reset.
+      publish(line(control, 2 + rank), 0);
+      uint32_t ticket = k * total + s + 1;
+      publish(line(control, 4 + rank), ticket);
+      auto rc = tl_gang::wait(control, line(control, 5 - rank), ticket);
+      if (rc != ok)
+        return rc;
+      active = {control, rank, 0, ok};
+    }
+    return ok;
+  }
+
+  static AEEResult status(tl_gang::result rc) {
+    if (rc == tl_gang::ok)
+      return AEE_SUCCESS;
+    if (rc == tl_gang::cancelled)
+      return TL_STAGE_GAVE_UP;
+    return rc == tl_gang::expired ? TL_STAGE_TIMEOUT : AEE_EFAILED;
+  }
+
+  AEEResult finish(uint32_t k, unsigned s, AEEResult rc) const {
+    using namespace tl_gang;
+    if (mask[s] == 3) {
+      if (!rc)
+        rc = status(active.status);
+      active = {};
+    }
+    if (rc) {
+      cancel(control, cancelled);
+      return rc;
+    }
+    publish(done(s, rank), k + 1);
+    if (mask[s] == 3)
+      return status(tl_gang::wait(control, done(s, 1 - rank), k + 1));
+    return AEE_SUCCESS;
+  }
+};
+
 static AEEResult tl_session_stages(const int32_t *schedule, int words,
                                    int steps, int total, int turn,
                                    uint32_t budget, int flags) {
@@ -296,11 +390,34 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       (uint64_t)steps * total > UINT32_MAX || !budget)
     return AEE_EBADPARM;
   const int32_t *end = schedule + words;
+  bool advanced = flags & TL_EDGE_SCHEDULE;
+  unsigned rank = !!(flags & TL_SECOND_DSP);
+  tl_stage_edges edges{word, schedule,        nullptr, (unsigned)total,
+                       rank, (unsigned)total, 0};
+  if (advanced) {
+    if (!word || total > TL_MAX_EDGE_STAGES || words < 2 * total + 3)
+      return AEE_EBADPARM;
+    edges.mask = schedule + total;
+    for (int i = 0; i < total; ++i) {
+      if (edges.mask[i] < 1 || edges.mask[i] > 3 || edges.depth[i] < 0 ||
+          (i + 1 == total ? edges.depth[i] != 0
+                          : !!edges.depth[i] != !!edges.depth[0]))
+        return AEE_EBADPARM;
+      if (edges.mask[i] & (1 << rank)) {
+        if (edges.first == (unsigned)total)
+          edges.first = i;
+        edges.last = i;
+      }
+    }
+    schedule += 2 * total;
+  }
   int last = -1;
   for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
     if (end - s.words < 3 || s.index() <= last || s.index() >= total ||
         s.kernel() < 0 || s.count() < 0 || s.count() > TL_STAGE_PARAMS ||
         s.count() > (end - s.words - 3) / 3)
+      return AEE_EBADPARM;
+    if (advanced && !(edges.mask[s.index()] & (1 << rank)))
       return AEE_EBADPARM;
     last = s.index();
   }
@@ -311,7 +428,8 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
   AEEResult rc = AEE_SUCCESS;
   for (int step = 0; !rc && step < steps; ++step) {
     for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
-      rc = turns.wait(step, s);
+      rc = advanced ? edges.status(edges.start(step, s.index()))
+                    : turns.wait(step, s);
       if (rc)
         break;
       tl_stage next{s.arg(s.count())};
@@ -320,10 +438,14 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       rc = tl_stage_run(s, next, step, mapper, (flags & 1) != 0);
       // Dispatch has joined workers and drained their DMA contexts. The
       // mapper is idle, including on kernel and speculative map failures.
-      bool handoff = turns.handoff(s, next);
+      // Advanced schedules may have a peer even at the same index.
+      bool handoff = advanced || turns.handoff(s, next);
       if (!maps.retire(rc ? tl_stage{} : next, handoff ? s : tl_stage{}))
         rc = AEE_EFAILED;
-      turns.finish(step, s, rc);
+      if (advanced)
+        rc = edges.finish(step, s.index(), rc);
+      else
+        turns.finish(step, s, rc);
       if (rc)
         break;
     }

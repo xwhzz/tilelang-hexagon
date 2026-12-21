@@ -149,7 +149,7 @@ def agent(native_agent, request):
         instance.close()
         error = proc.stderr.read().decode()
         proc.stderr.close()
-        assert proc.returncode == 0, error
+        assert proc.returncode == (124 if fault == "HUNG_RPC" else 0), error
         assert "ERROR:" not in error and "runtime error:" not in error, error
 
 
@@ -797,3 +797,85 @@ def test_streamed_buffers_require_stages_and_explicit_writes(agent):
 def test_bad_streamed_budget_fails_before_build(budget):
     with pytest.raises(ValueError, match="streamed_budget"):
         session.Session.of_lowered([], streamed_budget=budget)
+
+
+@pytest.mark.parametrize("agent", [[4, 3, 4]], indirect=True)
+def test_gang_and_ring_protocol(agent):
+    k = agent.kernels[0]
+    page = agent.buffer(4096)
+    page.write(b"\x01" * 4096)
+    weight = agent.buffer(128, streamed=True)
+    a, b, c = ((k, p, [weight, agent.STEP]) for p in range(3))
+    agent.pipeline([a, [b, c], b], 4, control=page)
+    assert page.read(128) == bytes(128)
+    agent.pipeline([agent.Stage([b, a], ring_depth=2), agent.Stage(c, ring_depth=3), b], 6, prefetch=False)
+    assert len(agent._allocations) == 2  # automatically allocated page released
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    for p in range(3):
+        assert [line for line in trace if line.startswith(f"edge {p} ")] == [
+            f"edge {p} {i} {depth} {mask}"
+            for depths, masks in [([0, 0, 0], [2, 3, 1]), ([2, 3, 0], [3, 2, 1])]
+            for i, (depth, mask) in enumerate(zip(depths, masks))
+        ]
+
+
+@pytest.mark.parametrize("agent", [[3, 4, 3]], indirect=True)
+def test_gang_rejects_invalid_schedules_before_launch(agent):
+    k = agent.kernels[0]
+    buf = agent.buffer(128)
+    a, b, c = ((k, p, [buf, 1]) for p in range(3))
+    for invalid in ([], [a, a], [a, c], [a, b, c]):
+        with pytest.raises(ValueError, match="gang"):
+            agent.pipeline([invalid], 1)
+    for depth in (0, -1, True, 2**31, 1.5):
+        with pytest.raises(ValueError, match="ring_depth"):
+            agent.pipeline([agent.Stage(a, depth), b], 2)
+    for invalid in ([agent.Stage(a, 2)], [agent.Stage(a, 2), b, a], [agent.Stage(a, 2), c]):
+        with pytest.raises(ValueError, match="ring_depth|both cDSPs"):
+            agent.pipeline(invalid, 2)
+    for page in (buf, agent.buffer(4096, [0]), agent.buffer(4096, streamed=True), agent.buffer(8192).at(128)):
+        with pytest.raises(ValueError, match="control"):
+            agent.pipeline([[a, b]], 1, control=page)
+    with pytest.raises(ValueError, match="control"):
+        agent.pipeline([a, b], 1, control=buf)
+    for size in (0, True, 2.5, 1025):
+        with pytest.raises(ValueError):
+            agent.control_bytes(size)
+    assert agent.control_bytes(20) >= (6 + 2 * 20) * 128
+    assert _ints(buf) == [0] * 32
+
+
+@pytest.mark.parametrize("agent", [[3, 4, 3]], indirect=True)
+def test_agent_rejects_two_gang_members_on_same_domain(agent):
+    page = agent.buffer(4096)
+    # Bypass host validation. Stage 0 illegally names PDs 0 and 2.
+    wire = struct.pack("<BiiiIiiii", session._OP_EDGES, 2, 1, 1, 4096, 0, 45000, page.id, 0)
+    for p in (0, 2):
+        wire += struct.pack("<11i", p, 9, 0, 0, 2, 0, page.id, 0, 3, 1, 0)
+    agent._sock.sendall(wire)
+    assert agent._sock.recv(1) == b""
+    agent._broken = True
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "LATE_RPC")], indirect=True)
+def test_gang_agent_deadline_allows_rpc_cleanup(agent, monkeypatch):
+    monkeypatch.setattr(session, "CALL_TIMEOUT", 6.1)
+    buf = agent.buffer(128)
+    with pytest.raises(RuntimeError, match="DSP state unknown.*timed out"):
+        agent.pipeline([[(agent.kernels[0], p, [buf, 1]) for p in range(2)]], 1)
+    assert agent._closed
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace[-2:] == ["close 0", "close 1"]
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "HUNG_RPC")], indirect=True)
+def test_gang_stuck_driver_exits_without_freeing_live_arguments(agent, monkeypatch):
+    monkeypatch.setattr(session, "CALL_TIMEOUT", 6.1)
+    agent._sock.settimeout(8)
+    buf = agent.buffer(128)
+    with pytest.raises(RuntimeError, match="DSP state unknown"):
+        agent.pipeline([[(agent.kernels[0], p, [buf, 1]) for p in range(2)]], 1)
+    assert agent._closed and agent._proc.returncode == 124
+    trace = agent._proc.stderr.read().decode()
+    assert "FastRPC did not return after abort" in trace and "unmap " not in trace

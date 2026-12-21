@@ -504,7 +504,7 @@ barrier and does not release resources or drain DMA. See the
     on the next map. Unchanged weights incur no repeated cache maintenance.
   - **Stage order and budget.** `s.pipeline([(kernel, process, args), ...], steps)`
     permits repeated process indices. Each process runs its stages in list order
-    within each step. The global turn is `step * stage_count + stage_index`.
+    within each step. For ordinary stages the global turn is `step * stage_count + stage_index`.
     A single participating process needs no peer wait. The Session option
     `streamed_budget` defaults to 512 MiB per process, separate from resident
     buffers and runtime overhead. Before sending the pipeline, the host checks
@@ -586,12 +586,81 @@ barrier and does not release resources or drain DMA. See the
     pipeline stages. The agent synchronizes host accesses in each affected PD.
   - **Cross-domain pipelines.** The two cDSPs have independent VTCM, addresses
     and caches. Use `T.annotate_dma_only` for buffers exchanged by kernels.
-    Stages execute one at a time, in global order, including across domains.
+    By default stages execute one at a time in global order across domains.
     Only a pipeline with multiple participants needs a shared turn page in
     a mixed-domain Session. A DSP waiting 30 seconds for its turn signals
     abort. The Session closes on the resulting fatal reply. A stuck kernel or
     FastRPC operation may still prevent a reply. To run independent kernels
-    concurrently, use two Sessions, one per domain, from two threads.
+    concurrently from two threads, use two Sessions, one per domain.
+
+### Gang stages and overlapped steps on SA8650
+
+A list of member triples in one stage is a gang. Two members must use
+different cDSPs. Both wait for admission, run concurrently and join before
+the next stage consumes their results. One Session still has one caller.
+For example, with processes 0 and 1 on domains 3 and 4, the following is
+one stage with two members.
+
+```python
+control = s.buffer(s.control_bytes(1))
+members = [(left, 0, [control, a, b]), (right, 1, [control, b, a])]
+s.pipeline([members], steps=64, control=control)
+```
+
+Use a dedicated resident buffer starting at offset zero, mapped by every
+participant. Pass the same buffer both as `control=` and to each kernel
+that uses the barrier. `s.control_bytes(number_of_stages)` returns at least
+4096 bytes. The agent resets the counters each call. Without an in-kernel
+barrier, omit `control=` to allocate and free a temporary page automatically.
+Gang and ring schedules support up to 1024 stages.
+
+The Session includes `tl_templates/hexagon/gang.h`. A cooperative kernel
+declares the page as e.g. `control: T.Tensor((1024,), "int32")`. Use
+`T.annotate_dma_only` on the **payload** and complete the DMA writes. Call
+the helper once per cDSP between two local grid checkpoints.
+
+```python
+T.dma_wait()
+T.sync_grid()
+if w == 0:
+    T.evaluate(T.call_extern("int32", "tl_gang_barrier", control.access_ptr("rw")))
+T.sync_grid()
+if T.call_extern("int32", "tl_gang_ok") != 0:
+    T.dma_copy(peer[w, :], tile)
+    T.dma_wait()
+```
+
+Both kernels execute the same number of barriers in the same order. Barrier
+failure is sticky until dispatch returns. Keep the grid checkpoints uniform
+on error. Synchronize again before reusing a payload within the same kernel.
+The barrier orders completed DMA transfers. Ordinary cached loads of payload
+data have no cross-cDSP coherence guarantee.
+
+For a pipelined handoff, specify the outgoing `ring_depth` on **every**
+nonfinal stage. The final stage has no outgoing ring. Kernels receive the
+full handoff buffer and index slot `step % ring_depth` with `s.STEP`.
+Allocate the slots explicitly and keep all other inter-step state independent.
+
+```python
+ring = s.buffer(2 * vector_bytes)
+a = (produce, 0, [ring, s.STEP])
+b = (consume, 1, [ring, output, s.STEP])
+s.pipeline([s.Stage(a, ring_depth=2), b], steps=64)
+```
+
+The consumer waits for every producer of this step. Slot reuse waits for
+every consumer of the previous occupant. Stages on one cDSP remain ordered
+across steps, even across PDs. A stage can wrap a gang with `s.Stage(members,
+ring_depth=2)`. The runtime enforces these dependencies. The caller must
+match kernel indexing and buffer sizes to the declared depth.
+
+Each cross-device wait in these schedules has a five-second DSP deadline.
+Each member publishes its own epoch on a separate cache line. Failure
+signals abort to the other participants. The agent reserves five seconds
+for cleanup and one for the reply within the Session timeout. If a FastRPC
+caller still has not returned after abort, the agent exits with status 124.
+This cannot preempt a driver or kernel. Treat a timeout or lost connection
+as unknown DSP state and confirm recovery before further work.
 
 ---
 

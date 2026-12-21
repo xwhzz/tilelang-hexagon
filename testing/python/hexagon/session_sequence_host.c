@@ -162,8 +162,33 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
                     int32_t steps, int32_t total, int32_t turn, uint32_t budget,
                     int32_t flags) {
   assert(steps >= 0 && budget > 0);
-  assert((flags & ~1) == (g_multiple_domains && turn >= 0 ? 2 : 0));
-  assert(turn == -1 || turn == g_turn_fd);
+  if (flags & 4) {
+    struct allocation *page = by_fd(turn);
+    int rank = g_placement[h].domain == 4;
+    assert(page && page->mapped[h] && !page->delayed[h]);
+    assert((flags & ~1) == (rank ? 14 : 6));
+    assert(total >= 1 && words > 2 * total);
+    if (getenv("TL_TEST_HUNG_RPC")) {
+      struct timespec delay = {10, 0};
+      nanosleep(&delay, NULL);
+      abort(); // the agent must have exited before this
+    }
+    if (getenv("TL_TEST_LATE_RPC")) {
+      struct timespec delay = {0, 250000000};
+      nanosleep(&delay, NULL);
+      assert(__atomic_load_n((uint32_t *)page->host + 32, __ATOMIC_ACQUIRE) ==
+             1);
+    } else {
+      assert(((uint32_t *)page->host)[32] == 0);
+    }
+    for (int i = 0; i < total; ++i)
+      TRACE("edge %d %d %d %d\n", (int)h, i, schedule[i], schedule[total + i]);
+    words -= 2 * total;
+    schedule += 2 * total;
+  } else {
+    assert((flags & ~1) == (g_multiple_domains && turn >= 0 ? 2 : 0));
+    assert(turn == -1 || turn == g_turn_fd);
+  }
   if (getenv("TL_TEST_TURN_TIMEOUT"))
     return h == 0 ? 0x10ff : 0x10fd; // peer gave up, waiter timed out
   __atomic_add_fetch(&pipeline_calls, 1, __ATOMIC_SEQ_CST);

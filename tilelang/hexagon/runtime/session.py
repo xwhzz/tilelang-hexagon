@@ -92,6 +92,9 @@ _OP_CLOSE, _OP_RUN, _OP_SHUTDOWN, _OP_ALLOC, _OP_FREE, _OP_WRITE, _OP_READ, _OP_
 _OP_WORKER_CAPACITY = 11
 _OP_STREAM, _OP_STAGES = 12, 13
 _OP_PROCESS_CAPACITY = 14
+_OP_EDGES = 15  # grouped schedules with a shared control fd and per-edge depths
+_EDGE_SCHEDULE, _SECOND_DSP = 4, 8  # grouped RPC flags
+_MAX_EDGE_STAGES = 1024
 _PROCESSES_PER_DOMAIN = 4
 _BOUND_TURN_WAIT = 2  # grouped RPC flags, bit zero enables prefetch
 _STREAMED = 6  # (fd, byte offset) resolved again on each use
@@ -257,7 +260,9 @@ def _kernel_args(plans) -> str:
 def _skel_headers(iface: str) -> str:
     return (
         "#include <AEEStdErr.h>\n#include <HAP_mem.h>\n#include <HAP_perf.h>\n#include <qurt.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <type_traits>\n"
-        f'#include "{iface}.h"\n\n' + fastrpc.SKEL_INCLUDES + "#include <tl_templates/hexagon/worker_capacity.h>\n"
+        f'#include "{iface}.h"\n\n'
+        + fastrpc.SKEL_INCLUDES
+        + "#include <tl_templates/hexagon/worker_capacity.h>\n#include <tl_templates/hexagon/gang.h>\n"
     )
 
 
@@ -359,6 +364,9 @@ static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* 
 }}
 
 #define TL_STAGE_PARAMS {max_params}
+#define TL_EDGE_SCHEDULE {_EDGE_SCHEDULE}
+#define TL_SECOND_DSP {_SECOND_DSP}
+#define TL_MAX_EDGE_STAGES {_MAX_EDGE_STAGES}
 #define TL_BOUND_TURN_WAIT {_BOUND_TURN_WAIT}
 #define TL_STAGE_TIMEOUT {fastrpc.KERNEL_STATUS_BASE + _TURN_TIMEOUT:#x}
 #define TL_STAGE_GAVE_UP {_TURN_GAVE_UP:#x}
@@ -686,7 +694,12 @@ static int open_turn(void) {{
 // One FastRPC call per participating process for all its stages and steps.
 // Workers do not enter FastRPC until every caller thread exists. Otherwise a
 // started DSP stage could wait forever for a turn assigned to a missing one.
-struct launch_gate {{ pthread_mutex_t mutex; int run; }};
+struct launch_gate {{
+  pthread_mutex_t mutex;
+  int run;
+  pthread_cond_t done;
+  int remaining;
+}};
 struct stage {{
   int32_t kernel, process, n, steps, index, stages;
   int32_t* args;
@@ -694,6 +707,8 @@ struct stage {{
   struct launch_gate* gate;
   // For a grouped call, args holds all this process's stages in turn order.
   int words, flags, turn;
+  int deadline_ms;
+  uint8_t* control;  // explicit resident page for gang and ring schedules
   uint32_t budget;
 }};
 static void* run_stage(void* arg) {{
@@ -707,16 +722,35 @@ static void* run_stage(void* arg) {{
                                 s->turn, s->budget, s->flags);
     // A transport failure can prevent a PD from publishing its failed turn.
     // Keep a separate abort line so a completing peer cannot overwrite it.
-    if (s->result && s->turn >= 0) __atomic_store_n((uint32_t*)(g_turn + 128), 1, __ATOMIC_RELEASE);
+    if (s->result && s->turn >= 0) {{
+      uint8_t* page = s->control ? s->control : g_turn;
+      __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
+    }}
+    if (s->control) {{
+      pthread_mutex_lock(&s->gate->mutex);
+      if (!--s->gate->remaining) pthread_cond_signal(&s->gate->done);
+      pthread_mutex_unlock(&s->gate->mutex);
+    }}
     return 0;
   }}
   s->result = {iface}_pipeline(g_handles[s->process], s->kernel, s->args, 3 * s->n, s->steps, s->index, s->stages, g_turn_fd);
   return 0;
 }}
 
+// Wait for RPC completion before joining caller threads. Never cancel a
+// thread that still owns a FastRPC request or free its schedule underneath it.
+static int wait_callers(struct launch_gate* gate, struct timespec start, int ms) {{
+  start.tv_sec += ms / 1000;
+  start.tv_nsec += (long)(ms % 1000) * 1000000L;
+  if (start.tv_nsec >= 1000000000L) {{ ++start.tv_sec; start.tv_nsec -= 1000000000L; }}
+  while (gate->remaining)
+    if (pthread_cond_timedwait(&gate->done, &gate->mutex, &start)) return gate->remaining;
+  return 0;
+}}
+
 static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   int grouped = st[0].words != 0;
-  int turns = !grouped || count > 1;
+  int turns = !st[0].control && (!grouped || count > 1);
   if (grouped && turns) *(volatile uint32_t*)(g_turn + 128) = 0;
   if (turns) *(volatile uint32_t*)g_turn = 0;
   for (int p = 0; turns && p < g_processes; ++p) {{
@@ -728,8 +762,16 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   }}
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
-  struct launch_gate gate = {{PTHREAD_MUTEX_INITIALIZER, 0}};
-  int started = 0;
+  struct launch_gate gate = {{.mutex = PTHREAD_MUTEX_INITIALIZER}};
+  int started = 0, expired = 0, guarded = 0;
+  if (st[0].control) {{
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {{
+      guarded = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 && pthread_cond_init(&gate.done, &attr) == 0;
+      pthread_condattr_destroy(&attr);
+    }}
+    if (!guarded) ok = 0;
+  }}
   if (ok && count == 1) {{
     // Reuse this caller's FastRPC thread for a single process. Repeatedly
     // creating callers can exhaust the DSP's mirrored thread resources.
@@ -745,9 +787,23 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
       if (pthread_create(&threads[started], 0, run_stage, &st[started]) != 0) break;
     }}
     gate.run = ok && started == count;
+    gate.remaining = started;
+    // timedwait releases the launch gate. Keep five seconds to retire the
+    // mappings and one second to send the reply before the socket timeout.
+    if (guarded && gate.run && wait_callers(&gate, t0, st[0].deadline_ms - 6000)) {{
+      expired = 1;
+      __atomic_store_n((uint32_t*)(st[0].control + 128), 1, __ATOMIC_RELEASE);
+      if (wait_callers(&gate, t0, st[0].deadline_ms - 1000)) {{
+        // A blocked driver cannot safely be unwound here. Let process
+        // teardown reclaim the handles, never issue another DSP call.
+        fprintf(stderr, "FastRPC did not return after abort, DSP state unknown\\n");
+        _exit(124);
+      }}
+    }}
     pthread_mutex_unlock(&gate.mutex);
     for (int i = 0; i < started; ++i) pthread_join(threads[i], 0);
   }}
+  if (guarded) pthread_cond_destroy(&gate.done);
   pthread_mutex_destroy(&gate.mutex);
   clock_gettime(CLOCK_MONOTONIC, &t1);
   g_last_run_ns = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000 + (t1.tv_nsec - t0.tv_nsec);
@@ -777,6 +833,7 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     }}
   }}
   for (int i = 0; i < count; ++i) free(st[i].args);
+  if (expired) status = {_TURN_TIMEOUT};
   int rc = reply(cli, status, 0, 0);
   return rc || (grouped && (status == {_STREAM_ERROR} || (status == {_TURN_TIMEOUT} && (st[0].flags & {_BOUND_TURN_WAIT}))));
 }}
@@ -819,13 +876,30 @@ static void free_buffer(int id) {{
 // Each group is a process and a flat list of (turn index, kernel, arity,
 // argument triples). Validate the merged order before starting any RPC:
 // a missing or duplicate turn could leave every process blocked.
-static int serve_stages(int cli) {{
+static int serve_stages(int cli, int edges) {{
   uint32_t h[5]; // processes, steps, stages, budget, prefetch
   if (read_full(cli, h, sizeof(h)) || !h[0] || h[0] > (unsigned)g_processes ||
       h[1] > INT32_MAX || !h[2] || h[2] > INT32_MAX || (uint64_t)h[1] * h[2] > UINT32_MAX ||
       !h[3] || h[4] > 1) return 1;
   struct stage st[MAX_PROCESSES] = {{0}};
   int used = 0, at[MAX_PROCESSES] = {{0}};
+  int32_t control = -1, *plan = 0;
+  int prefix = 0;
+  if (edges) {{
+    if (!g_multiple_domains || h[0] < 2 || h[2] > {_MAX_EDGE_STAGES} ||
+        read_full(cli, &st[0].deadline_ms, 4) || st[0].deadline_ms <= 6000 ||
+        read_full(cli, &control, 4) || control < 0 || control >= MAX_BUFFERS ||
+        !g_buffers[control].ptr || g_buffers[control].streamed ||
+        g_buffers[control].size < (6 + 2 * h[2]) * {_ALIGN}u) return 1;
+    // Prefix each PD's local schedule with depths and domain masks. The
+    // agent derives the masks from the actual placements and member lists.
+    prefix = 2 * (int)h[2];
+    plan = (int32_t*)calloc(prefix, sizeof(int32_t));
+    if (!plan || read_full(cli, plan, 4u * h[2])) goto invalid;
+    for (unsigned j = 0; j < h[2]; ++j) {{
+      if (plan[j] < 0 || (j + 1 == h[2] ? plan[j] != 0 : !!plan[j] != !!plan[0])) goto invalid;
+    }}
+  }}
   for (unsigned i = 0; i < h[0]; ++i) {{
     int32_t group[2];
     if (read_full(cli, group, sizeof(group))) goto invalid;
@@ -834,46 +908,72 @@ static int serve_stages(int cli) {{
     used |= 1 << p;
     st[i].process = p; st[i].words = n; st[i].steps = h[1]; st[i].stages = h[2];
     st[i].budget = h[3]; st[i].flags = h[4];
-    st[i].args = (int32_t*)malloc(4u * n);
-    if (!st[i].args || read_full(cli, st[i].args, 4u * n)) goto invalid;
+    st[i].args = (int32_t*)malloc(4u * (n + prefix));
+    if (!st[i].args || read_full(cli, st[i].args + prefix, 4u * n)) goto invalid;
   }}
+  int active = 0;
   for (int index = 0; index < (int)h[2]; ++index) {{
-    unsigned i = 0;
-    while (i < h[0] && (at[i] == st[i].words || st[i].args[at[i]] != index)) ++i;
-    if (i == h[0] || st[i].words - at[i] < 3) goto invalid;
-    int32_t* record = st[i].args + at[i];
-    unsigned kernel = record[1], n = record[2];
-    if (kernel >= TL_SEQ_KERNELS || n != tl_seq_kernels[kernel].count ||
-        n > (unsigned)(st[i].words - at[i] - 3) / 3) goto invalid;
-    for (unsigned j = 0; j < n; ++j) {{
-      int32_t* arg = record + 3 + j * 3;
-      unsigned param = tl_seq_kernels[kernel].first + j;
-      if (tl_seq_params[param].scalar) {{
-        if (arg[0] != {_SCALAR} && arg[0] != {_STEP}) goto invalid;
-        continue;
+    int mask = 0;
+    for (unsigned i = 0; i < h[0]; ++i) {{
+      int32_t* record = st[i].args + prefix + at[i];
+      if (at[i] == st[i].words || record[0] != index) continue;
+      if (st[i].words - at[i] < 3 || (!edges && mask)) goto invalid;
+      int bit = g_placement[st[i].process].domain == CDSP1_DOMAIN_ID ? 2 : 1;
+      if (mask & bit) goto invalid;
+      mask |= bit;
+      unsigned kernel = record[1], n = record[2];
+      if (kernel >= TL_SEQ_KERNELS || n != tl_seq_kernels[kernel].count ||
+          n > (unsigned)(st[i].words - at[i] - 3) / 3) goto invalid;
+      for (unsigned j = 0; j < n; ++j) {{
+        int32_t* arg = record + 3 + j * 3;
+        unsigned param = tl_seq_kernels[kernel].first + j;
+        if (tl_seq_params[param].scalar) {{
+          if (arg[0] != {_SCALAR} && arg[0] != {_STEP}) goto invalid;
+          continue;
+        }}
+        unsigned id = arg[1], offset = arg[2];
+        if (id >= MAX_BUFFERS || !g_buffers[id].ptr || !(g_buffers[id].procs >> st[i].process & 1) ||
+            arg[0] != (g_buffers[id].streamed ? {_STREAMED} : {_RESIDENT}) ||
+            offset % {_ALIGN} || offset > g_buffers[id].size ||
+            tl_seq_params[param].bytes > g_buffers[id].size - offset) goto invalid;
+        arg[1] = g_buffers[id].fd;
       }}
-      unsigned id = arg[1], offset = arg[2];
-      if (id >= MAX_BUFFERS || !g_buffers[id].ptr || !(g_buffers[id].procs >> st[i].process & 1) ||
-          arg[0] != (g_buffers[id].streamed ? {_STREAMED} : {_RESIDENT}) ||
-          offset % {_ALIGN} || offset > g_buffers[id].size ||
-          tl_seq_params[param].bytes > g_buffers[id].size - offset) goto invalid;
-      arg[1] = g_buffers[id].fd;
+      at[i] += 3 + 3 * n;
     }}
-    at[i] += 3 + 3 * n;
+    if (!mask) goto invalid;
+    if (edges) plan[h[2] + index] = mask;
+    active |= mask;
   }}
   for (unsigned i = 0; i < h[0]; ++i)
     if (at[i] != st[i].words) goto invalid;
-  // No shared control fd for open/close, ordinary runs or a lone participant.
-  if (h[0] > 1 && !g_turn && open_turn()) {{
+  if (edges) {{
+    if (active != 3 || (g_buffers[control].procs & used) != (unsigned)used) goto invalid;
+    uint32_t bytes = (6 + 2 * h[2]) * {_ALIGN}u;
+    if (sync_buffer(control, 0, bytes, 0) != AEE_SUCCESS) {{
+      reply(cli, {_STREAM_ERROR}, 0, 0);
+      goto invalid;
+    }}
+    memset(g_buffers[control].ptr, 0, bytes);
+  }} else if (h[0] > 1 && !g_turn && open_turn()) {{
     reply(cli, {_STREAM_ERROR}, 0, 0);
     goto invalid;
   }}
   for (unsigned i = 0; i < h[0]; ++i) {{
     st[i].turn = h[0] == 1 ? -1 : g_turn_fd;
     if (g_multiple_domains && h[0] > 1) st[i].flags |= {_BOUND_TURN_WAIT};
+    if (edges) {{
+      memcpy(st[i].args, plan, 4u * prefix);
+      st[i].words += prefix;
+      st[i].turn = g_buffers[control].fd;
+      st[i].control = g_buffers[control].ptr;
+      st[i].flags |= {_EDGE_SCHEDULE};
+      if (g_placement[st[i].process].domain == CDSP1_DOMAIN_ID) st[i].flags |= {_SECOND_DSP};
+    }}
   }}
+  free(plan);
   return launch_pipeline(cli, st, h[0], 1);
 invalid:
+  free(plan);
   for (unsigned i = 0; i < h[0]; ++i) free(st[i].args);
   return 1;
 }}
@@ -987,7 +1087,7 @@ static int serve(int cli, unsigned char op, int* running) {{
     }}
     return write_full(cli, &id, 4);
   }}
-  if (op == {_OP_STAGES}) return serve_stages(cli);
+  if (op == {_OP_STAGES} || op == {_OP_EDGES}) return serve_stages(cli, op == {_OP_EDGES});
   if (op == {_OP_FREE}) {{
     int32_t id;
     if (read_full(cli, &id, 4)) return 1;
@@ -1370,11 +1470,7 @@ def lower_kernels(kernels, target="hexagon") -> list[tuple[str, str, list, list]
 
 @dataclass
 class _PipelineStage:
-    """One process's work at a global stage index.
-
-    Strict turns have one member per index. Group by process independently
-    of the global index so a later gang can supply several members there.
-    """
+    """One process's work at a global stage index."""
 
     index: int
     kernel: int
@@ -1839,8 +1935,62 @@ class Session:
                 raise TypeError(f"argument {i} of {kernel.name}: a pipeline takes device buffers and scalars")
         return _PipelineStage(index, kernel.index, process, needed, words)
 
-    def pipeline(self, stages, steps: int, *, prefetch: bool | None = None) -> None:
+    @dataclass(frozen=True)
+    class Stage:
+        """A member triple or list of triples with an outgoing handoff ring.
+
+        Supply the depth on every edge except the final stage, which has
+        no outgoing edge. Kernels use STEP modulo the depth to address slots.
+        """
+
+        members: Sequence
+        ring_depth: int | None = None
+
+    @staticmethod
+    def control_bytes(stages: int) -> int:
+        """Size of the dedicated resident control buffer for this many stages."""
+        if type(stages) is not int or not 1 <= stages <= _MAX_EDGE_STAGES:
+            raise ValueError(f"expected 1 to {_MAX_EDGE_STAGES} stages for a shared control buffer")
+        return max(4096, (6 + 2 * stages) * _ALIGN)
+
+    def _pipeline_plan(self, stages):
+        records = []
+        depths = []
+        for index, stage in enumerate(stages):
+            depth = None
+            if isinstance(stage, Session.Stage):
+                depth = stage.ring_depth
+                stage = stage.members
+            if depth is not None and (type(depth) is not int or not 1 <= depth < 1 << 31):
+                raise ValueError("ring_depth must be a positive int32")
+            depths.append(depth or 0)
+            if not stage:
+                raise ValueError("an empty gang has no members")
+            members = stage if isinstance(stage[0], (list, tuple)) else [stage]
+            if len(members) > 2:
+                raise ValueError("a gang has at most two members on distinct cDSPs")
+            local = [self._pipeline_member(index, *member) for member in members]
+            if len(local) == 2 and (not self._multiple_domains or self.domains[local[0].process] == self.domains[local[1].process]):
+                raise ValueError("gang members must run on distinct cDSPs")
+            records.extend(local)
+        if any(depths) and (depths[-1] or not all(depths[:-1])):
+            raise ValueError("set ring_depth on every stage except the last")
+        groups = {}
+        for record in records:
+            groups.setdefault(record.process, []).append(record)
+        if any(depths) and (not self._multiple_domains or len({self.domains[p] for p in groups}) < 2):
+            raise ValueError("overlapped steps require both cDSPs")
+        return records, groups, depths
+
+    def pipeline(self, stages, steps: int, *, prefetch: bool | None = None, control: DeviceBuffer | None = None) -> None:
         """Run ordered ``(kernel, process, args)`` stages for each of ``steps`` steps.
+
+        A list of triples at one stage runs as a gang on distinct cDSPs.
+        Pass a dedicated shared resident buffer as both ``control=`` and an
+        argument to members calling ``tl_gang_barrier``. The Session resets
+        its counters on each call. Without a kernel barrier it can allocate
+        the page automatically. Use :class:`Stage` with outgoing ring depths
+        to overlap steps. Otherwise stages and steps run in strict order.
 
         Each participating process gets one FastRPC call. Arguments are device
         buffers, scalars and ``Session.STEP + k`` for the step index plus k.
@@ -1848,9 +1998,9 @@ class Session:
         consecutive stages on a process must fit its streamed budget together,
         including the last and first across steps. Views count their entire
         allocation once. ``prefetch=False`` maps inline for this invocation.
-        A mapping failure retires the Session. In a multi-domain Session,
-        a DSP wait for a peer's turn is limited to 30 seconds. Expiration
-        aborts the pipeline and retires the Session.
+        Each gang or ring wait has a five-second DSP deadline. Ordinary
+        multi-domain turns retain their 30-second limit. Expiration or a
+        mapping failure aborts the pipeline and retires the Session.
         """
         stages = list(stages)
         if not stages:
@@ -1864,10 +2014,10 @@ class Session:
             raise ValueError("pipeline steps or turn numbers overflow the wire format")
         if steps < 0:
             raise ValueError(f"a pipeline runs 0 steps or more, not {steps}")
-        records = [self._pipeline_member(index, *stage) for index, stage in enumerate(stages)]
-        groups = {}
-        for record in records:
-            groups.setdefault(record.process, []).append(record)
+        records, groups, depths = self._pipeline_plan(stages)
+        edges = len(records) != len(stages) or any(depths)
+        if control is not None and not edges:
+            raise ValueError("control requires gang stages or a ring")
         # The grouped protocol has a separate abort line for peers that
         # lose a FastRPC call before the DSP can publish its failed turn.
         grouped = self._multiple_domains or len(groups) != len(stages) or any(record.streamed for record in records)
@@ -1878,13 +2028,37 @@ class Session:
                 words = stage.words
                 wire.append(struct.pack(f"<iii{len(words)}i", stage.kernel, stage.process, len(words) // 3, *words))
         else:
-            wire = [struct.pack("<BiiiIi", _OP_STAGES, len(groups), steps, len(stages), self.streamed_budget, prefetch)]
+            op = _OP_EDGES if edges else _OP_STAGES
+            wire = [struct.pack("<BiiiIi", op, len(groups), steps, len(stages), self.streamed_budget, prefetch)]
             for process, local in groups.items():
                 wire.append(_stage_schedule(process, local, steps, self.streamed_budget))
-        # One write: adb relays each as a packet (see the agent's reply()).
-        with self._exchange():
-            self._sock.sendall(b"".join(wire))
-            self._status("a pipeline", grouped=grouped)
+        temporary = None
+        if edges:
+            size = self.control_bytes(len(stages))
+            if control is None:
+                temporary = control = self.buffer(size, processes=list(groups))
+            elif (
+                not isinstance(control, DeviceBuffer)
+                or control.session is not self
+                or control.streamed
+                or control.offset
+                or control.nbytes < size
+                or not groups.keys() <= set(control.processes)
+            ):
+                raise ValueError(f"control must be a shared resident buffer of at least {size} bytes at offset zero")
+            wire.insert(1, struct.pack(f"<ii{len(depths)}i", math.ceil(CALL_TIMEOUT * 1000), control.id, *depths))
+        try:
+            # One write: adb relays each as a packet (see the agent's reply()).
+            with self._exchange():
+                self._sock.sendall(b"".join(wire))
+                self._status("a pipeline", grouped=grouped)
+        except (OSError, RuntimeError) as exc:
+            if edges and self._closed and not isinstance(exc, _KernelError):
+                raise RuntimeError(f"Hexagon pipeline stopped, DSP state unknown: {exc}") from exc
+            raise
+        finally:
+            if temporary is not None and not self._closed:
+                temporary.free()
 
     def _status(self, what: str, *, grouped: bool = False) -> None:
         status = self._recv(1)[0]
