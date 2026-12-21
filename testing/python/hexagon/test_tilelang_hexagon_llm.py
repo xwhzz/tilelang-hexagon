@@ -1,4 +1,4 @@
-"""LFM2 and LFM3 on Hexagon (examples/hexagon/lfm): the reference, the
+"""LFM2 and LFM3 on Hexagon (examples/hexagon/llm): the reference, the
 bundles, and the 4-bit decode and prefill kernels, on small random models
 with the real ones' structures (tiny.py)."""
 
@@ -22,7 +22,7 @@ from tilelang.hexagon.runtime.device import AdbConnection
 from tilelang.hexagon.runtime.linux_runtime import LinuxConnection
 from tilelang.hexagon.runtime.session import lower_kernels
 
-LFM = Path(__file__).resolve().parents[3] / "examples/hexagon/lfm"
+LFM = Path(__file__).resolve().parents[3] / "examples/hexagon/llm"
 sys.path.insert(0, str(LFM))
 import bundle  # noqa: E402
 import convert  # noqa: E402

@@ -569,17 +569,17 @@ tests, and the examples), and on **v73** (SA8650, Linux):
 
 Unrecoverable device conditions (a VTCM grant too small, a DMA error, too few workers for
 a grid) reach the host as an error naming the kernel's status, not as silent wrong
-output. LFM2-1.2B ([`examples/hexagon/lfm`](../examples/hexagon/lfm/)) decodes at
+output. LFM2-1.2B ([`examples/hexagon/llm`](../examples/hexagon/llm/)) decodes at
 80-81 t/s on v79 in one kernel call per generation, 96-98% of the DMA roofline, and prefills a
 1024-token prompt in 176 ms (5813 t/s) on HMX, in one kernel call too (how they got there:
-[`OPTIMIZATION.md`](../examples/hexagon/lfm/OPTIMIZATION.md)). It chats from text
+[`OPTIMIZATION.md`](../examples/hexagon/llm/OPTIMIZATION.md)). It chats from text
 to text (`generate.py`), sampling on the device, and its WikiText-2 perplexity on the
 device (16.684) is that of the host reference with the device's arithmetic (16.683).
 LFM3-1.7B, unquantized in fp16, decodes at 16.6 t/s, the DMA's rate for its 3.46 GB a
 token. (These figures predate the cooperative resource checkpoints that the LFM kernels
 now enable by default; see the LFM example.) It runs to its checkpoint's 262144 positions over two DSP processes, which a
 model past one process's 4 GB of addresses splits its layers over. The
-[LFM example](../examples/hexagon/lfm/README.md#lfm3s-long-contexts) gives the
+[LFM example](../examples/hexagon/llm/README.md#lfm3s-long-contexts) gives the
 long-context prefill and decode measurements.
 
 **Not yet:** autotuning (`num_workers` and tile sizes as knobs).

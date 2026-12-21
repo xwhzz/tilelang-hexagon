@@ -13,7 +13,7 @@ import tilelang.language as T
 from tilelang.hexagon.runtime.session import lower_kernels
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "examples/hexagon/lfm"))
+sys.path.insert(0, str(ROOT / "examples/hexagon/llm"))
 from decode import attend  # noqa: E402
 
 SIMULATOR = pytest.mark.skipif(
