@@ -143,6 +143,33 @@ def test_prefill_8b_placements():
         assert max(plan.check()) <= plan.budget
 
 
+@pytest.mark.parametrize("start", [0, 18])
+def test_overlap_residual_dma(start):
+    c = _wide(36)
+    target = {"kind": "hexagon", "mcpu": "hexagonv73", "vtcm-capacity": 8 << 20}
+    fn = pp.make_prefill(c, _shapes(c), 512, 4096, 4096, range(start, start + 18), workers=4, target=target, slots=2)
+    ((_, src, _, _),) = lower_kernels([(fn, [])], target=target)
+    # Both normalized packs (first and lookahead), O and down (read and
+    # write), and the producer's embedding must all select the same slot.
+    accesses = [line for line in src.splitlines() if "x_w[" in line]
+    assert len(accesses) == (9 if start == 0 else 8)
+    assert all("dma_async_submit(" in line and f"(batch_w & 1) * {512 * c.dim}" in line for line in accesses)
+
+
+def test_overlap_8b_plan():
+    import stages
+    from test_tilelang_hexagon_qwen3_decode import _header
+
+    c = _wide(36)
+    args = c, _header(c), 4096, "auto", 4096
+    _, strict = stages.plan_qwen3(*args, domains=[3, 4], rows=512)
+    parts, plan = stages.plan_qwen3(*args, domains=[3, 4], rows=512, overlap=True)
+    assert [len(st.layers) for st in parts] == [18, 18]
+    assert plan.buffers["batch_x"].nbytes == 2 * 512 * c.dim * 4
+    extra = 512 * c.dim * 4 + plan.buffers["prefill_control"].nbytes
+    assert plan.check() == [n + extra for n in strict.check()]
+
+
 def _peak(got, expected, tolerance):
     error = float((got - expected).abs().max() / expected.abs().max().clamp_min(1e-8))
     assert error <= tolerance, error
@@ -229,6 +256,39 @@ def test_staged_prefill_device(tmp_path):
                         split = [buf for k, v, _ in d.kv_positions(len(prefix) + n) for buf in (k, v)]
                         assert all(torch.equal(a, b) for a, b in zip(whole, split, strict=True))
                         assert d.batch_x.read(c.dim * 4) == tail.numpy().tobytes()
+        finally:
+            d.close()
+
+
+@device
+@pytest.mark.skipif(os.environ.get("TL_HEXAGON_DOMAINS") != "3,4", reason="requires both SA8650 cDSPs")
+def test_overlap_prefill_device(tmp_path):
+    """Compare every live KV row and the exact greedy continuation with strict turns."""
+    from decode import Decoder
+
+    c, w, q = tiny_qwen3(vocab=1409, layers=3)
+    path = str(tmp_path / "tiny.bundle")
+    bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+    prefix = [11, 23, 19]
+    baseline = {}
+    for overlap in (False, True):
+        d = Decoder(path, max_pos=2560, max_tokens=2560, domains=[3, 4], overlap=overlap, prefill_rows=512, prefill_workers=4)
+        try:
+            # One batch, either final slot, reuse after two steps, and an
+            # odd split between RPCs. The nonzero prefix crosses KV tiles.
+            for n in (129, 513, 1024, 1025, 2049):
+                print(f"overlap={overlap} append={n}", flush=True)
+                d.CALL_STEPS = 3 if overlap and n == 2049 else Decoder.CALL_STEPS
+                x, cache = _append(d, prefix, [i % c.vocab for i in range(n)])
+                d.CALL_STEPS = Decoder.CALL_STEPS
+                ids, logits = d.run([40], len(prefix) + n, 4, 1)
+                if not overlap:
+                    baseline[n] = ids, [x, logits, *cache]
+                else:
+                    want, tensors = baseline[n]
+                    assert ids == want, n
+                    for index, (a, b) in enumerate(zip([x, logits, *cache], tensors, strict=True)):
+                        assert torch.equal(a, b), (n, index)
         finally:
             d.close()
 

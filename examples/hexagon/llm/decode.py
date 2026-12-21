@@ -580,6 +580,7 @@ def add_placement_arguments(parser) -> None:
     parser.add_argument("--processes", default="auto", help="DSP processes for staged bundles (default: fewest that fit)")
     parser.add_argument("--domains", type=lambda s: [int(d) for d in s.split(",")], help="Qwen3 FastRPC domains in process order, e.g. 3,4")
     parser.add_argument("--streamed", action="store_true", help="Qwen3: stream layer weights on a single process")
+    parser.add_argument("--overlap", action="store_true", help="Qwen3: overlap W8A8 prompt batches on domains 3,4 (strict decode)")
     parser.add_argument("--tensor-parallel", action="store_true", help="Qwen3: split every layer across cDSP domains 3 and 4")
 
 
@@ -593,6 +594,8 @@ def placement_options(args) -> dict:
         opts["domains"] = args.domains
     if args.streamed:
         opts["streamed"] = True
+    if args.overlap:
+        opts["overlap"] = True
     if args.tensor_parallel:
         opts["tensor_parallel"] = True
     return opts
@@ -618,7 +621,9 @@ class Decoder:
     that fit at max_pos). Each step goes through the stages in strict
     order. Qwen3 can assign one FastRPC domain per process via `domains`,
     or map only the current and next stages' layer weights on one process
-    via `streamed=True`. With `tensor_parallel=True` the two cDSPs instead
+    via `streamed=True`. With `overlap=True`, two resident stages on domains
+    3 and 4 pipeline successive W8A8 batches and decode in strict turns.
+    With `tensor_parallel=True` the two cDSPs instead
     run every layer together on domains 3 and 4. Embedding, head and KV
     stay resident.
 
@@ -644,6 +649,7 @@ class Decoder:
         *,
         streamed: bool = False,
         domains: list[int] | None = None,
+        overlap: bool = False,
         tensor_parallel: bool = False,
         profile_decode: bool = False,
         w8a8: bool | None = None,
@@ -669,8 +675,8 @@ class Decoder:
             elif prefill_rows == "auto":
                 prefill_rows = 512
         else:
-            if streamed or domains is not None or tensor_parallel:
-                raise ValueError("streamed weights, domain placement and tensor parallelism are only available for Qwen3 Q4")
+            if streamed or domains is not None or tensor_parallel or overlap:
+                raise ValueError("streamed weights, domain placement, overlap and tensor parallelism are only available for Qwen3 Q4")
             assert max_pos % POS_BLOCK == 0
         self.w8a8 = w8a8 = select_w8a8(header, prefill_rows, w8a8)
         if prefill_workers is not None and not w8a8:
@@ -697,6 +703,7 @@ class Decoder:
                 processes,
                 streamed=streamed,
                 domains=domains,
+                overlap=overlap,
                 tensor_parallel=tensor_parallel,
                 profile_decode=profile_decode,
                 rows=self.prefill_rows,
@@ -705,7 +712,11 @@ class Decoder:
             )
             if w8a8:
                 self.prefill_first = len({st.kernel for st in self.stages})
-                self.batch_x = bufs["batch_x"]
+                # Keep batch_x a view of the last batch for diagnostics.
+                root = bufs["batch_x"]
+                size = self.prefill_rows * c.dim * 4
+                self._batch_slots = [root.at(i, size) for i in range(0, root.nbytes, size)] if overlap else [root]
+                self.batch_x = self._batch_slots[0]
                 self.phase_times = [bufs[st.index, "times"] for st in self.stages]
             if profile_decode:
                 self.decode_times = [bufs[st.index, "times"] for st in self.stages]
@@ -974,7 +985,9 @@ class Decoder:
                 raise ValueError("prompt exceeds the context or token capacity")
             self._write_tokens(tokens, n)
             if R:
-                self._pipeline(self.prefill_first, [[*st.prefill, pos0, n] for st in self.stages], -(-n // R))
+                batches = -(-n // R)
+                self._pipeline(self.prefill_first, [[*st.prefill, pos0, n] for st in self.stages], batches)
+                self.batch_x = self._batch_slots[(batches - 1) % len(self._batch_slots)]
             else:
                 self.sampling.write(bytes(8))
                 self._staged_decode_steps(pos0, n, n)

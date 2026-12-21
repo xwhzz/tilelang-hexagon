@@ -259,6 +259,56 @@ def test_qwen3_decode_profile(model, host_session, capsys):
         d.close()
 
 
+def test_qwen3_overlap_binding(model, host_session):
+    d = Decoder(model, max_pos=1024, max_tokens=1024, prefill_rows=128, prefill_workers=4, overlap=True, profile_prefill=True)
+    try:
+        assert d.session.domains == (3, 4)
+        page = d.stages[0].prefill_control
+        assert page.processes == (0, 1) and page.nbytes == runtime.Session.control_bytes(2)
+        size = 128 * d.c.dim * 4
+        for st in d.stages:
+            params = d.session.kernels[d.prefill_first + st.prefill_kernel].plans
+            assert [b.nbytes for b in st.prefill] == [p.nbytes for p in params[:-3]]
+        # Both stages share one double-size root. Workspaces and profile
+        # counters have one writer each and must stay private.
+        a, b = d.stages
+        root = a.prefill[-6]
+        assert root is b.prefill[-6] and root.nbytes == 2 * size and root.processes == (0, 1)
+        assert page.id != root.id
+        for st in d.stages:
+            assert all(buf.processes == (st.process,) for buf in [*st.kv, *st.prefill[-5:-1]])
+
+        seen = []
+
+        def record(calls, steps, *, control=None):
+            records, groups, depths = d.session._pipeline_plan(calls)
+            assert [(r.index, r.process) for r in records] == [(0, 0), (1, 1)]
+            for p, local in groups.items():
+                runtime._stage_schedule(p, local, steps, 0)
+            assert control is (page if depths[0] else None)
+            producer = calls[0].members if depths[0] else calls[0]
+            assert producer[2][-1].first == calls[1][2][-1].first
+            seen.append((producer[2][-1].first, steps, depths))
+
+        d.session.pipeline = record
+        d.CALL_STEPS = 3
+        # The second call starts in slot 1, even though its edge epochs reset.
+        d.prefill([7] * 641, pos0=5)
+        assert seen == [(0, 3, [2, 0]), (3, 3, [2, 0])]
+        assert d.last_run_seconds() == 0.5
+        assert d.batch_x.id == root.id and d.batch_x.offset == size and d.batch_x.nbytes == size
+        # A one-step tail falls back to strict turns, still using slot 1.
+        d.prefill([7] * 385)
+        assert seen[-2:] == [(0, 3, [2, 0]), (3, 1, [0, 0])]
+        assert d.batch_x.offset == size
+        d.prefill([7] * 128)
+        assert d.batch_x.offset == 0 and seen[-1] == (0, 1, [0, 0])
+        d.run([7], 128, 3, 1)
+        assert seen[-1] == (0, 3, [0, 0])
+    finally:
+        d.close()
+
+
 def test_qwen3_unequal_middle_stages_share_kernel(tmp_path, host_session):
     c, w, q = tiny_qwen3(vocab=1409, layers=5)
     path = tmp_path / "uneven.bundle"
@@ -361,6 +411,16 @@ def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, mo
     for options in ({"domains": [3, 3]}, {"domains": [3]}, {"processes": 1}, {"streamed": True}):
         with pytest.raises(ValueError, match="two resident processes"):
             Decoder(model, tensor_parallel=True, **options)
+    for options in (
+        {"domains": [3, 3]},
+        {"domains": [4, 3]},
+        {"processes": 1},
+        {"streamed": True},
+        {"tensor_parallel": True},
+        {"w8a8": False},
+    ):
+        with pytest.raises(ValueError, match="overlap requires"):
+            Decoder(model, overlap=True, **options)
 
 
 def test_qwen3_cli(monkeypatch, tmp_path, capsys):
@@ -390,6 +450,9 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     assert make.call_args.kwargs["tensor_parallel"]
     text.chat.assert_called_once_with([{"role": "user", "content": "hi"}], enable_thinking=False)
     assert "reply IDs [17, 18]" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", [*args, "--overlap"])
+    generate.main()
+    assert make.call_args.kwargs["overlap"] and make.call_args.kwargs["domains"] == [3, 4]
 
     monkeypatch.setattr(bench, "Decoder", make)
     monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--streamed", "--pp", "0", "--tg", "128", "--runs", "1"])

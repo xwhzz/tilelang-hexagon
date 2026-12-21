@@ -25,7 +25,7 @@ pytestmark = [
 def test_slice_quantization(arch, tmp_path):
     @T.prim_func
     def pack(
-        X: T.Tensor((128, 4096), "float32"),
+        X: T.Tensor((256, 4096), "float32"),
         Norm: T.Tensor((1, 4096), "float32"),
         Y: T.Tensor((128, 4096), "float16"),
         A: T.Tensor((256, 2048), "uint8"),
@@ -37,7 +37,7 @@ def test_slice_quantization(arch, tmp_path):
         with T.Kernel(1):
             plan = SimpleNamespace(tb=128, workers=1)
             work = T.alloc_shared((pp.PRIVATE_BYTES,), "uint8", align=2048)
-            bf = SimpleNamespace(work=work, profile=False, worker=0, plan=plan, aq=A, sa=S, eps=1e-6)
+            bf = SimpleNamespace(work=work, profile=False, worker=0, plan=plan, aq=A, sa=S, eps=1e-6, x_base=128)
             pp.pack_rows(bf, X, 0, Norm, 0, 128, 2, 2048, True)
             hidden = SimpleNamespace(work=work, profile=False, worker=0, plan=plan, aq=B, sa=TOut)
             pp.pack_rows(hidden, Y, 0, None, 0, 128, 2, 2048, False)
@@ -53,7 +53,9 @@ def test_slice_quantization(arch, tmp_path):
     y[:8, 2048:] *= 0.0001
     y[8:16, :2048] = 0
     codes, scale = torch.empty(256, 2048, dtype=torch.uint8), torch.empty(256)
-    ((a, sa, b, sb),) = _simulate(tmp_path, arch, pack, [[x, norm, y, codes, scale, codes, scale]], 4)
+    # Exercise both the initial DMA and lookahead from the second slot.
+    ring = torch.cat((torch.zeros_like(x), x))
+    ((a, sa, b, sb),) = _simulate(tmp_path, arch, pack, [[ring, norm, y, codes, scale, codes, scale]], 4)
     for rows, q, s, half in ((normalized, a, sa, False), (y.float(), b, sb, True)):
         want, peak = quantize_rows(torch.cat(rows.chunk(2, -1)).numpy(), token_batch=True, hidden=half)
         assert torch.equal(q, torch.from_numpy(want))
@@ -114,7 +116,7 @@ def test_gate_and_six_slice_down(arch, tmp_path):
         Sa: T.Tensor((128,), "float32"),
         Partial: T.Tensor((64, 64), "float32"),
         Hid: T.Tensor((64, 64), "float16"),
-        X: T.Tensor((64, 64), "float32"),
+        X: T.Tensor((128, 64), "float32"),
     ):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(1):
@@ -133,6 +135,7 @@ def test_gate_and_six_slice_down(arch, tmp_path):
                 acc=T.alloc_shared((64, 64), "float32"),
                 residual=T.alloc_shared((64, 64), "float32"),
                 x=X,
+                x_base=64,
                 hid=Hid,
                 partial=Partial,
             )
@@ -162,14 +165,16 @@ def test_gate_and_six_slice_down(arch, tmp_path):
     sw[0, 3] = sw[2, 3] = 0.5
     dots[0, 0, 3], dots[1, 0, 3] = -24576, 0
     dots[2, 0, 3], dots[3, 0, 3] = 24576, 0
-    ((hid, got),) = _simulate(tmp_path, arch, consume, [[dots, sw, sa, torch.zeros_like(x), x.half(), x]], 2)
+    ring = torch.cat((torch.zeros_like(x), x))
+    ((hid, got),) = _simulate(tmp_path, arch, consume, [[dots, sw, sa, torch.zeros_like(x), x.half(), ring]], 2)
     parts = [d.float() * sa.reshape(2, 64, 1)[p % 2] * sw[p if p < 4 else p % 2] for p, d in enumerate(dots)]
     gate, up = (parts[0] + parts[1]).half(), (parts[2] + parts[3]).half()
     sigmoid = backend_half_tables(arch)[0][gate.view(torch.int16).int() & 65535]
     assert hid[0, 3] == 0
     sigmoid[gate.float().sigmoid() < 2**-14] = 0
     torch.testing.assert_close(hid, gate * sigmoid * up, rtol=0, atol=0)
-    torch.testing.assert_close(got, x + sum(parts[4:]), rtol=0, atol=0)
+    assert torch.equal(got[:64], ring[:64])
+    torch.testing.assert_close(got[64:], x + sum(parts[4:]), rtol=0, atol=0)
 
 
 def test_valid_tiled_append(arch, tmp_path):

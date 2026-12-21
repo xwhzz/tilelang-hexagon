@@ -93,7 +93,7 @@ def _panels(work, width, count):
     return SimpleNamespace(tile=tile, w=weights)
 
 
-def buffers(plan, w, x, hid, partial, eps, profile, split_v):
+def buffers(plan, w, x, hid, partial, eps, profile, split_v, x_base):
     width = max(plan.d, plan.f)
     # A split V load has its own allocation, carved out of the same budget.
     size = PRIVATE_BYTES - V_BYTES if split_v else PRIVATE_BYTES
@@ -118,6 +118,7 @@ def buffers(plan, w, x, hid, partial, eps, profile, split_v):
         residual=workspace_view(work, (R, B), "float32", EPILOGUE_OFFSET + R * B * 4),
         eps=eps,
         x=x,
+        x_base=x_base,
         hid=hid,
         partial=partial,
     )
@@ -140,6 +141,9 @@ def pack_rows(bf, src, col, norm, layer, valid, parts: int, K: int, normalize: b
     n = 8
     nw = bf.plan.workers
     width = parts * K
+    # Only the normalized inputs come from the shared residual. The hidden
+    # rows and the partial sums are private, one batch per process.
+    src_base = bf.x_base if normalize else 0
     ring = workspace_view(bf.work, (2, n, width), "float32" if normalize else "float16")
     codes = workspace_view(bf.work, (n, K), "uint8", 12 * n * width)
     if normalize:
@@ -154,13 +158,13 @@ def pack_rows(bf, src, col, norm, layer, valid, parts: int, K: int, normalize: b
     groups = T.ceildiv(valid, ATT) * (ATT // n)
     waves = T.ceildiv(groups - bf.worker, nw)
     if bf.worker < groups:
-        first = bf.worker * n
+        first = src_base + bf.worker * n
         T.dma_copy(src[first : first + n, col : col + width], ring[0, :, :])
     for wave in T.serial(waves):
         row = T.min((wave * nw + bf.worker) * n, bf.plan.tb - n)
         slot = wave % 2
         if wave + 1 < waves:
-            after = T.min(row + nw * n, bf.plan.tb - n)
+            after = src_base + T.min(row + nw * n, bf.plan.tb - n)
             T.dma_copy(src[after : after + n, col : col + width], ring[1 - slot, :, :])
             wait(bf, 1)
         else:
@@ -273,6 +277,7 @@ def add_chunk(bf, row, col, step, down: bool):
     # FP32 sum between passes in DDR, then adds the residual exactly once.
     acc = bf.acc
     x = bf.residual
+    x_row = bf.x_base + row
     last = step == bf.plan.passes - 1 if down else True
     parts = bf.plan.pair if down else bf.plan.parts
     if down and step > 0:
@@ -281,7 +286,7 @@ def add_chunk(bf, row, col, step, down: bool):
         wait(bf)
         T.dma_copy(bf.partial[row : row + R, col : col + B], acc)
     if last:
-        T.dma_copy(bf.x[row : row + R, col : col + B], x)
+        T.dma_copy(bf.x[x_row : x_row + R, col : col + B], x)
     wait(bf)
     if down:
         if step == 0:
@@ -300,7 +305,7 @@ def add_chunk(bf, row, col, step, down: bool):
         if down:
             for i, j in T.Parallel(R, B):
                 acc[i, j] += x[i, j]
-        T.dma_copy(acc, bf.x[row : row + R, col : col + B])
+        T.dma_copy(acc, bf.x[x_row : x_row + R, col : col + B])
     else:
         T.dma_copy(acc, bf.partial[row : row + R, col : col + B])
 
@@ -501,12 +506,16 @@ def flash(bf, io, fa, layer, base, valid, group: int, heads: int, max_pos: int):
         T.sync_grid()
 
 
-def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, profile=False, target=None):
+def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, profile=False, target=None, slots=1):
     """One token batch per pipeline step. Only the first stage embeds.
 
+    Use one residual slot for strict turns or the edge's ring depth for
+    overlapping steps. Each stage selects its slot by absolute batch index.
     Pass the compilation target to reuse the workspace for a single 2D
     V transfer. With no target we assume the narrower v73 stride limit.
     """
+    if slots < 1:
+        raise ValueError("prefill needs at least one residual slot")
     layers = range(c.layers) if layers is None else layers
     sh = stage_shapes(c, shapes, layers)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
@@ -551,7 +560,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
         rope_sin: T.Tensor(rope.shape(max_pos), "float32"),
         kv_k: T.Tensor((KH, rows, HD), "float16"),
         kv_v: T.Tensor((KH, rows, HD), "float16"),
-        x: T.Tensor((tb, D), "float32"),
+        x: T.Tensor((slots * tb, D), "float32"),
         hid: T.Tensor((tb, max(D, F)), "float16"),
         partial: T.Tensor((tb, D), "float32"),
         queries: T.Tensor((H, tb, HD), "float16"),
@@ -565,7 +574,10 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
         with T.Kernel(workers, num_workers=workers, cooperative=True) as w:
             T.annotate_dma_only(x, hid, partial)
             T.annotate_write_through(kv_k, kv_v, queries)
-            bf = buffers(plan, w, x, hid, partial, c.eps, profile, split_v)
+            # Both stages address the same slot for the entire batch. The
+            # Session edge protects it through the last consumer DMA wait.
+            x_base = batch % slots * tb
+            bf = buffers(plan, w, x, hid, partial, c.eps, profile, split_v, x_base)
             io = SimpleNamespace(
                 k=kv_k, v=kv_v, queries=queries, cos=rope_cos, sin=rope_sin, span=rope.spans[FULL].start, q_norm=q_norm, k_norm=k_norm
             )
@@ -587,7 +599,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
                     T.copy(embed[token, :], ew)
                     for k in T.Parallel(D):
                         erow[k] = T.Cast("float32", ew[k]) * embed_s[token]
-                    T.dma_copy(erow, x[row, :])
+                    T.dma_copy(erow, x[x_base + row, :])
                     T.dma_wait()
                 T.sync_grid()
             for layer in T.serial(L):

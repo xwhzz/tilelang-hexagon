@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 # Stay below the agent's 600 s call timeout even for long-context prefills.
 CALL_STEPS = 128
+# The producer may run one batch ahead of the consumer.
+PREFILL_SLOTS = 2
 
 
 @dataclass
@@ -41,6 +43,8 @@ class Stage:
     # Set for the two concurrent members of a single tensor-parallel stage.
     control: DeviceBuffer | None = None
     prefill_kernel: int | None = None
+    # Only the producer of a two-stage prefill ring owns this edge.
+    prefill_control: DeviceBuffer | None = None
 
 
 def _stages(parts, streamed=False):
@@ -181,7 +185,10 @@ def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, 
             calls.append((session.kernels[first + k], st.process, [*a, session.STEP + s0]))
         count = min(call_steps, steps - s0)
         control = stages[0].control
-        if control is None:
+        if first and count > 1 and stages[0].prefill_control is not None:
+            producer, consumer = calls
+            session.pipeline([session.Stage(producer, ring_depth=PREFILL_SLOTS), consumer], count, control=stages[0].prefill_control)
+        elif control is None:
             session.pipeline(calls, count)
         else:
             session.pipeline([calls], count, control=control)
@@ -454,6 +461,7 @@ def _qwen3_buffers(
     streamed: bool,
     *,
     tensor_parallel=False,
+    overlap=False,
     rows=None,
     workers=4,
     profile=False,
@@ -487,7 +495,11 @@ def _qwen3_buffers(
     if rows:
         from prefill_int8 import PROFILE_WORDS
 
-        plan.add("batch_x", rows * c.dim * 4)
+        plan.add("batch_x", (PREFILL_SLOTS if overlap else 1) * rows * c.dim * 4)
+        if overlap:
+            from tilelang.hexagon.runtime.session import Session
+
+            plan.add("prefill_control", Session.control_bytes(len(stages)))
         # On a streamed process strict turns can share the same workspace.
         for process in range(plan.processes):
             scratch = {"hid": rows * max(c.dim, c.ff) * 2, "partial": rows * c.dim * 4, "queries": rows * c.dim * 2}
@@ -534,6 +546,7 @@ def plan_qwen3(
     *,
     streamed=False,
     domains=None,
+    overlap=False,
     tensor_parallel=False,
     profile_decode=False,
     rows=None,
@@ -544,6 +557,7 @@ def plan_qwen3(
 
     P2 keeps endpoints, scratch and all KV in one process. Space successive
     cuts evenly to minimize the largest cyclic pair of weight mappings.
+    P3 overlaps batches of two resident stages on separate cDSPs.
     P4 runs one gang with a resident half of every layer on each domain.
     """
     import decode_fp16 as fp
@@ -553,6 +567,10 @@ def plan_qwen3(
     if not 0 < max_pos <= 40960 or max_pos % fp.POS_BLOCK or max_tokens < 2:
         raise ValueError("Qwen3 needs a 256-aligned context in [256, 40960] and at least two token slots")
     _validate_qwen3(c, header)
+    if overlap:
+        if not rows or streamed or tensor_parallel or processes not in ("auto", 2) or (domains is not None and list(domains) != [3, 4]):
+            raise ValueError("overlap requires Qwen3 W8A8 prefill with two resident stages on domains 3,4")
+        domains = [3, 4]
     if profile_decode and not tensor_parallel:
         raise ValueError("decode profiling requires tensor parallelism")
     if tensor_parallel:
@@ -607,7 +625,7 @@ def plan_qwen3(
                 sizes[min(range(count), key=lambda i: sizes[i] * per_layer + extra[i])] += 1
             bounds = accumulate(sizes, initial=0)
         parts = _stages([range(a, b) for a, b in pairwise(bounds)], streamed)
-        plan = _qwen3_buffers(c, header, max_pos, max_tokens, parts, streamed, rows=rows, workers=workers, profile=profile)
+        plan = _qwen3_buffers(c, header, max_pos, max_tokens, parts, streamed, overlap=overlap, rows=rows, workers=workers, profile=profile)
         try:
             plan.check()
         except ValueError as error:
@@ -628,6 +646,7 @@ def open_qwen3(
     *,
     streamed=False,
     domains=None,
+    overlap=False,
     tensor_parallel=False,
     profile_decode=False,
     rows=None,
@@ -636,7 +655,7 @@ def open_qwen3(
 ):
     """Share identical stage kernels, including both ranks of a gang."""
     import decode_qwen3 as q
-    from prefill_int8 import make_prefill
+    from prefill_qwen3 import make_prefill
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
     from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -649,13 +668,14 @@ def open_qwen3(
         max_tokens,
         streamed=streamed,
         domains=domains,
+        overlap=overlap,
         tensor_parallel=tensor_parallel,
         profile_decode=profile_decode,
         rows=rows,
         workers=workers,
         profile=profile,
     )
-    if tensor_parallel:
+    if tensor_parallel or overlap:
         domains = [3, 4]
     shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
     target = determine_target("hexagon", return_object=True)
@@ -674,7 +694,10 @@ def open_qwen3(
             batch_key = (*key, len(st.layers))
             if batch_key not in batch_indices:
                 batch_indices[batch_key] = len(prefills)
-                fn = make_prefill(c, shapes, rows, max_pos, max_tokens, st.layers, workers=workers, profile=profile, target=target)
+                slots = PREFILL_SLOTS if overlap else 1
+                fn = make_prefill(
+                    c, shapes, rows, max_pos, max_tokens, st.layers, workers=workers, profile=profile, target=target, slots=slots
+                )
                 prefills.extend(lower_kernels([(fn, [])], target))
             st.prefill_kernel = batch_indices[batch_key]
 
@@ -687,6 +710,8 @@ def open_qwen3(
         if min(session.worker_capacities) < required:
             raise ValueError(f"Qwen3 needs {required} workers on every process")
         bufs = plan.allocate(session, path, device_path)
+        if overlap:
+            stages[0].prefill_control = bufs["prefill_control"]
         keys = q.GANG_ARGS if tensor_parallel else q.BUFFER_ARGS
         if profile_decode:
             keys = (*keys, "times")

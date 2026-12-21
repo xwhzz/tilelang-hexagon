@@ -99,6 +99,8 @@ def main():
         if args.tensor_parallel:
             stages = f"[0, {decoder.c.layers}) tensor parallel"
         stages += f" on domains {decoder.session.domains}"
+        if args.overlap:
+            stages += ", overlapped prefill (two slots), strict decode"
         if args.streamed:
             stages += f", {decoder.session.streamed_budget} streamed bytes at once"
     print(

@@ -48,6 +48,7 @@ can use a header copy when the device has the full bundle.
     python generate.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B \
         --prompt "Why is the sky blue?" --no-think --show-ids --max-new 32
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024 --tg 0 --processes 2
+    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024,2048,4096 --tg 0 --domains 3,4 --overlap
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024 --tg 0 --prefill-rows 1024 --profile-prefill
     python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 0 --tg 128 --streamed --prefill-rows none
     python ppl.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B --text wikitext2_test.txt --windows 1
@@ -58,13 +59,20 @@ target. To run prompts through decode, pass `--no-w8a8` or set
 `prefill_rows=None` in Python. `ppl.py` always scores with forced decode.
 
 Each pipeline step passes one batch or one decode token through the
-stages in order. The placement options apply to both kernels.
+stages in order. By default each step finishes before the next begins.
 
 - By default the planner uses the fewest processes that fit the context,
   with one resident stage each. For Qwen3-8B this gives 18/18 layers at
   4096 positions and 11/14/11 at `--max-pos 32768`. Use `--processes N`
   to request a count. On a dual-cDSP Linux board, `--domains 3,4` places
   two processes on separate cDSPs. The list determines the process count.
+- `--overlap` selects two resident stages on SA8650 domains 3 and 4.
+  During W8A8 prefill, domain 3 starts batch k+1 while domain 4 finishes
+  batch k. The stages alternate between two DMA-only residual slots.
+  Domain 3 waits for domain 4 to finish batch k before reusing its slot
+  for k+2. Each stage keeps its own KV and scratch. A single batch and
+  all decode tokens still run in strict turns. Omit `--overlap` and keep
+  `--domains 3,4` for a strict comparison with the same layer split.
 - `--streamed` uses a single process. Each stage's layer weights share one
   allocation with aligned views. The current and next allocations fit
   together, including the transition to the next token. At 4096 positions
@@ -78,19 +86,21 @@ stages in order. The placement options apply to both kernels.
   Use a 4096-position context for Qwen3-8B. Both halves stay resident, so
   a 32K cache exceeds the per-process budget.
 
-In Python, pass `processes=2`, `domains=[3, 4]`, `streamed=True` or `tensor_parallel=True` to
-`Decoder`. The planner checks the mapping budget before opening a session.
+In Python, pass `processes=2`, `domains=[3, 4]`, `overlap=True`, `streamed=True`
+or `tensor_parallel=True` to `Decoder`. The planner checks the mapping
+budget before opening a session.
 Qwen3 has no initial BOS. The generation benchmark starts from token 0.
 Perplexity scores tokens 1 through 1023 in each 1024-token text window.
 
 The first prefill stage embeds. All stages read and update a shared DMA-only
-fp32 residual `[tb, dim]`. The last stage stops there. Each worker keeps
+fp32 residual `[tb, dim]` for the batch. The last stage stops there. Each worker keeps
 converted 64-channel panels across the batch. For the 8B model, each
 activation row gets two independent scales after RMSNorm. The down
 projection visits six slices in pairs and carries the fp32 sum through DDR.
 Only the final pass adds the residual. Each group of four query heads
 shares a 128-position K/V tile. `--profile-prefill` reports phase cycles
-for every batch and layer across stages.
+for every batch and layer across stages. With overlap, cycles on different
+cDSPs can coincide. Use the benchmark's elapsed time for throughput.
 
 The host reference `StreamedW8A8Model` converts one layer at a time and
 uses the SDK simulator for binary16 math tables. The Qwen3 kernel and
