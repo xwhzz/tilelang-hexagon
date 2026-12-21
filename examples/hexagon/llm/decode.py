@@ -202,13 +202,22 @@ def add_gumbel(logit, scale, seed, pos, first, hx, hy):
         logit[i, j] = logit[i, j] * scale + -T.log(-T.log(u))
 
 
-def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, *, cooperative: bool = True):
-    """The decode kernel for config c and the bundle's tensor `shapes`.
+def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True):
+    """The Q4 decode kernel for config c and the bundle's tensor shapes.
+
+    Untied Qwen3 runs one token per stage call (decode_qwen3.py).
+    LFM2 runs its whole generation in one kernel.
 
     Cooperative checkpoints preserve VTCM across resource yields, including
     inside long attention scans and between completed LM-head block batches.
     """
-    assert is_lfm2(c), "the 4-bit kernels run LFM2"
+    if not c.tied:
+        from decode_qwen3 import make_decode as qwen3_decode
+
+        return qwen3_decode(c, shapes, max_pos, max_tokens, layers, cooperative=cooperative)
+    if layers is not None:
+        raise ValueError("the LFM2 Q4 decode runs all layers together")
+    assert is_lfm2(c), "the tied 4-bit decode runs LFM2"
     D, F, V, HD = c.dim, c.ff, c.vocab, c.head_dim
     H, KVH = c.heads, c.kv_heads
     conv_layers = [i for i in range(c.layers) if not c.is_attention(i)]
@@ -610,6 +619,8 @@ class Decoder:
         self.c, self.header, self.max_pos, self.max_tokens = c, header, max_pos, max_tokens
         # The fp16 bundle has no quantized tensors.
         self.fp16 = fp16 = not header["quant"]
+        if not fp16 and not c.tied:
+            raise ValueError("Qwen3 Q4 currently supports direct stage calls only")
         self.w8a8 = w8a8 = select_w8a8(header, prefill_rows, w8a8)
         if prefill_workers is not None and not w8a8:
             raise ValueError("prefill_workers sets the W8A8 prefill's workers, but this decoder runs another prefill")

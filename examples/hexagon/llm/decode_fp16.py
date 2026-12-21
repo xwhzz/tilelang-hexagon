@@ -377,6 +377,7 @@ def attend(
     lb,
     alpha,
     cooperative: bool = False,
+    mask_v_tail: bool = False,
 ):
     """out[0, out0 + g * HD + d] = gate(g) softmax(q_g K^T / sqrt(HD)) V over
     positions [first, pos] of KV head kvh, for the `group` query heads at
@@ -420,6 +421,13 @@ def attend(
             ls[g] = ls[g] * alpha[g] + lb[g]
         for g, d in T.Parallel(group, HD):
             o[g, d] = o[g, d] * alpha[g]
+        if mask_v_tail and (pb + 1) * POS_BLOCK > pos + 1:
+            # A zero probability cannot mask NaNs in reused cache rows.
+            # Clear only the local slot, in the layout's row pairs of 32 columns.
+            for tile, pair, lane in T.Parallel(HD // TILE, POS_BLOCK // 2, 2 * TILE):
+                j = pair * 2 + lane % 2
+                d = tile * TILE + lane // 2
+                vb[slot, j, d] = T.if_then_else(pb * POS_BLOCK + j <= pos, vb[slot, j, d], T.float16(0))
         T.gemm(p16, vb[slot, :, :], o, clear_accum=False)
         if cooperative:
             # Preserve the online reduction and the prefetched KV slot only

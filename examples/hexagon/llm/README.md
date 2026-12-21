@@ -1,11 +1,12 @@
-# LFM2 and LFM3 on Hexagon
+# LFM2, LFM3 and Qwen3 on Hexagon
 
 LFM2-1.2B (`LiquidAI/LFM2-1.2B`; LFM2.5-1.2B has the same architecture) on the
 v79 cDSP, every operation a TileLang kernel, at batch 1. LFM3-1.7B
 (`LiquidAI/LFM3-1.7B`) runs unquantized
 ([#179](https://github.com/xwhzz/tilelang-hexagon/issues/179)): its reference,
 its fp16 bundle, its decode and its prefill are here (see [LFM3](#lfm3)). The
-other sections are LFM2's.
+[Qwen3 decode](#qwen3-decode) section covers its Q4 stage kernel. The other
+sections are LFM2's.
 
 The kernels yield the DSP's compute resources at cooperative checkpoints by
 default ([#262](https://github.com/xwhzz/tilelang-hexagon/pull/262), see
@@ -15,14 +16,15 @@ measured with.
 
 | File | |
 |---|---|
-| `model.py` | LFM2 and LFM3 in plain PyTorch, on explicit decode state: the reference. |
-| `quantize.py` | LFM2's GPTQ, its 4-bit bundle, and the bundle's perplexity with the device's arithmetic. |
+| `model.py` | The PyTorch reference for LFM2, LFM3 and Qwen3 with explicit decode state. |
+| `quantize.py` | GPTQ for LFM2, RTN bundle packing and the streamed Qwen3 decode reference. |
 | `convert.py` | The fp16 bundle of an LFM2 or LFM3 checkpoint: its projections in HMX's Crouton tiles. |
 | `bundle.py` | The bundle file: one header and every tensor the kernels read, in their layouts. |
 | `stream.py` | The weight streams of the kernels (4-bit panels or fp16 Crouton tiles), and the decode's w4a16 GEMV blocks. |
 | `decode.py` | The decode kernel: every token of a generation in one call; and `Decoder`, which holds a bundle's kernels, the fp16 one's over as many DSP processes as its context needs. |
 | `decode_fp16.py` | The fp16 decode kernel for LFM2 and LFM3, one token per call and one kernel per stage. |
 | `stages.py` | Layer placement, buffer planning and execution of the fp16 stages. |
+| `decode_qwen3.py` | Qwen3 Q4 decode with fp16 tiled KV, one token per stage call. |
 | `prefill_fp16.py` | The fp16 bundle's prefill kernel: a chunk of 256 rows of a prompt a call, on HMX, a kernel for each stage of the layers. |
 | `prefill_int8.py` | The default prefill of a group-64 Q4 bundle: token batches of a prompt through W8A8 GEMMs on HMX, layer by layer, in one call. |
 | `w8a8.py` | The W8A8 prefill's bundle check (`validate_q4`) and the NumPy reference of its integer maps. |
@@ -32,8 +34,30 @@ measured with.
 | `bench.py` | Prompt processing and token generation on the device, in the style of llama-bench. |
 | `ppl.py` | The bundle's perplexity on the device. |
 | `passkey.py` | Passkey retrieval at a long context on the device. |
-| `tiny.py` | Small random LFM2 and LFM3 models with the real ones' structures, for tests. |
+| `tiny.py` | Small random LFM2, LFM3 and Qwen3 models for tests. |
 | `OPTIMIZATION.md` | How the decode and the prefill got fast: each step's measured gain, what did not help, where the time goes, and what is left. |
+
+## Qwen3 decode
+
+`decode.make_decode(c, shapes, max_pos, max_tokens, layers)` selects the
+Qwen3 kernel for untied Q4 bundles with full attention and 128-wide heads.
+Pass the whole bundle's tensor shapes and a contiguous layer range. Omitting
+the range builds a single stage for all layers. Call the kernel directly
+through `Session.pipeline`. The higher-level `Decoder` still runs LFM.
+
+The stage takes `decode_qwen3.BUNDLE_ARGS` in order. Use `stage_shapes` for
+local extents and slice each entry of `STACKS` on the layer axis, including
+the scales. Supply `decode_fp16.rope_tables` and the stage's own tiled K and V,
+each logically `[kv_heads, len(layers) * max_pos, 128]`. Context capacity is
+a multiple of 256 up to 40960. The caller checks token IDs and capacity.
+
+Pass the stage's fp32 scratch (`x`, `mix`, `ff`, `cand`), token and output
+buffers, sampling parameters, then the DMA-only fp32 residual `xs` and
+`pos0, n_forced, Session.STEP`. Step `t` reads token `t` at position
+`pos0 + t`. The first stage embeds. The last writes only the real vocabulary
+logits and either scores a forced next token or generates it. The untied
+int8 head uses one scale per row across all columns. Padding never enters
+the softmax or the sampling distribution.
 
 ## Weights
 
