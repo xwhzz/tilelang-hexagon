@@ -199,9 +199,13 @@ def pack_rows(bf, src, col, norm, layer, valid, parts: int, K: int, normalize: b
             for i in T.serial(n):
                 bf.sa[dst + i] = peaks[i * parts + part] * T.float32(1 / 127)
             if normalize:
-                for i, k in T.Parallel(n, K, annotations={OUTLINE: 1}):
-                    v = rows[i, part * K + k] * rec[i * parts + part]
-                    codes[i, k] = activation_code(v, "float32", "int32")
+                # Keep the row loop as a distinct outlined helper. Flattening
+                # it into the worker lets the stage cut change whether a v79
+                # QFloat product spills before the half-step rounding bias.
+                for i in T.serial(n, annotations={OUTLINE: 1}):
+                    for k in T.Parallel(K):
+                        v = rows[i, part * K + k] * rec[i * parts + part]
+                        codes[i, k] = activation_code(v, "float32", "int32")
             else:
                 quantize_hidden(ring, slot, rec, codes, part * K, parts, part)
             T.copy(codes, bf.aq[dst : dst + n, :K])

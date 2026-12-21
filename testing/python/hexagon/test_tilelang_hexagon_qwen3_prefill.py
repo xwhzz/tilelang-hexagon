@@ -78,9 +78,8 @@ def _check_8b_maps(src):
 
 
 def test_panel_batching_preserves_worker():
-    # The last-stage FFN quantizer is inlined into the worker. Changing
-    # its register allocation can change a QFloat product at a half step.
-    # Compare the entire worker, including all floating-point helpers.
+    # Keep panel scheduling independent of the entire floating-point
+    # path, including the outlined QKV and FFN input quantizers.
     def outside_panels(source):
         def strip(match):
             return match[1] if "tl_hvx_load_widened_nibbles(" in match[0] else match[0]

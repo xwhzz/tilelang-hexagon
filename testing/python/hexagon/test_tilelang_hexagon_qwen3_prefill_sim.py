@@ -455,3 +455,87 @@ def test_value_cache_rounding(arch, tmp_path, monkeypatch):
     assert (expected[:20, 0] == 0x3C00).all()
     assert (expected[512:793, 0] == -0x4400).all()
     assert torch.equal(actual, expected)
+
+
+def test_stage_cut_quantization(arch, tmp_path):
+    """Compare both activation quantizers as emitted by two full 8B stages."""
+    import re
+    import subprocess
+
+    from tilelang.hexagon.runtime.session import lower_kernels
+    from test_tilelang_hexagon_dequant_sim import _tool
+    from test_tilelang_hexagon_qwen3_decode import _shapes, _wide
+
+    # A stand-alone pack_rows trace cannot catch a helper getting folded
+    # back into the large worker. Extract both helpers from each real cut
+    # and compile separate translation units so LLVM cannot merge the cuts.
+    c = _wide(36)
+    target = {"kind": "hexagon", "mcpu": "hexagon" + arch, "vtcm-capacity": 8 << 20}
+    units = []
+    names = []
+    for layers in (4, 11):
+        fn = pp.make_prefill(c, _shapes(c), 512, 33024, 33024, range(layers), workers=6 if arch == "v79" else 4, target=target)
+        ((_, src, _, _),) = lower_kernels([(fn, [])], target=target)
+        helpers = re.findall(r"^static [^\n]+\{.*?^}", src, re.MULTILINE | re.DOTALL)
+        packers = [body for body in helpers if "float128" in body and "uint8_t128" in body and "half128" not in body]
+        assert len(packers) == 2, "expected separate QKV and FFN activation quantizers"
+        unit = tmp_path / f"cut{layers}.cc"
+        for body in packers:
+            names.append(re.search(r"void (\w+)\(", body)[1])
+        unit.write_text(
+            "#include <tl_templates/hexagon/common.h>\n#include <tl_templates/hexagon/hvx_lanes.h>\n"
+            + "\n".join(body.replace("static ", 'extern "C" ', 1) for body in packers)
+        )
+        units.append(unit)
+
+    # In the v79 11-layer worker the multiply at column 256 used to
+    # spill before adding 0.5. The 4-layer worker kept extended precision.
+    # Exercise both signs and both slices, with non-tie controls as well.
+    declarations = "\n".join(f'extern "C" void {name}(float*, int32_t, uint8_t*);' for name in names)
+    driver = tmp_path / "compare.cc"
+    driver.write_text(f"""
+#include <hexagon_standalone.h>
+#include <stdint.h>
+#include <string.h>
+{declarations}
+alignas(2048) static uint8_t work[{pp.PRIVATE_BYTES}];
+alignas(128) static uint8_t ref[8 * 2048];
+alignas(128) static float rec[32];
+int main() {{
+  SIM_ACQUIRE_HVX; SIM_SET_HVX_DOUBLE_MODE;
+  auto* rows = reinterpret_cast<float*>(work + 8 * 8 * 4096);
+  auto* codes = work + 12 * 8 * 4096;
+  for (int i = 0; i < 8 * 4096; ++i) {{
+    float x = (i % 512 == 0) ? 1.0f : 0xc.bc7f4p-9f;
+    rows[i] = (i & 1) ? -x : x;
+  }}
+  for (float &r : rec) r = 20.1f;
+  void (*pack[])(float*, int32_t, uint8_t*) = {{{", ".join(names)}}};
+  for (int p = 0; p < 2; ++p) {{
+    for (int k = 0; k < 4; ++k) {{
+      memset(codes, k, sizeof(ref));
+      pack[k](rec, p, work);
+      if (codes[0] != 148 || codes[256] < 128 || codes[256] > 129) return 1;
+      if (k == 0) memcpy(ref, codes, sizeof(ref));
+      else if (memcmp(ref, codes, sizeof(ref))) return 2;
+    }}
+  }}
+  return 0;
+}}
+""")
+    exe = tmp_path / "compare"
+    flags = [
+        "-mhvx",
+        "-mhvx-length=128B",
+        "-O2",
+        "-std=c++17",
+        "-mllvm",
+        "-enable-xqf-gen=true",
+        "-mllvm",
+        "--disable-handle-qfp",
+        "-mllvm",
+        "-hexagon-insert=false",
+    ]
+    root = Path(__file__).resolve().parents[3]
+    subprocess.run([_tool("hexagon-clang++"), f"-m{arch}", *flags, "-I", root / "src", *units, driver, "-o", exe], check=True, timeout=180)
+    subprocess.run([_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe], cwd=tmp_path, check=True, timeout=180)
