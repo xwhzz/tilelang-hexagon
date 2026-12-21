@@ -28,6 +28,7 @@ the FP16 prefill reference or --w8a8 for token-batch integer prefill.
 from __future__ import annotations
 
 import argparse
+from copy import copy
 import math
 import os
 import sys
@@ -362,13 +363,18 @@ class PrefillProjection:
         return residual + y if sum_parts else y
 
 
-def _prefill_weights(path, header, name, integer, narrow=False):
+def _prefill_weights(path, header, name, integer, narrow=False, layer=None):
     """Unpack a bounded number of rows at a time, including the large tied head."""
     info = header["quant"][name]
     layers, slices, rows, width = header["tensors"][name]["shape"]
     bits, group = info["bits"], info["group"]
-    raw = bundle.read_tensor(path, header, name).reshape(layers, slices, rows, -1)
-    scales = bundle.read_tensor(path, header, name + ".scale").transpose(3, 4).reshape(layers, slices, rows, width // group)
+    # Select a layer before transposing group scales or expanding any codes.
+    raw = bundle.map_tensor(path, header, name).reshape(layers, slices, rows, -1)
+    scales = bundle.map_tensor(path, header, name + ".scale")
+    if layer is not None:
+        raw, scales = raw[layer : layer + 1], scales[layer : layer + 1]
+        layers = 1
+    scales = scales.transpose(3, 4).reshape(layers, slices, rows, width // group)
     result = []
     for l in range(layers):
         codes = torch.empty((slices, rows, width), dtype=torch.int8)
@@ -604,13 +610,24 @@ class BundleModel(_DecodeModel):
     def _half_lookup(self, op, x):
         return self.half_math[op][x.contiguous().view(torch.int16).int() & 65535]
 
+    def _layer(self, layer, x, state, slot):
+        if self.c.tied or self.half_math is None:
+            return super()._layer(layer, x, state, slot)
+        p = f"model.layers.{layer}."
+        h = self.normalize(x, self.w[p + "operator_norm.weight"], self.c.eps)
+        out, k, v = self._attention_inputs(layer, h, state.k[slot], state.v[slot], state.pos)
+        state.k[slot], state.v[slot] = k.half().float(), v.half().float()
+        # The O epilogue starts with the residual, before either K slice.
+        x = self.w[p + "self_attn.out_proj.weight"].linear(out, residual=x)
+        return self._add_ffn(layer, self.normalize(x, self.w[p + "ffn_norm.weight"], self.c.eps), x)
+
     def _add_ffn(self, layer, x, residual):
         if self.prefill_int8 is None:
             return super()._add_ffn(layer, x, residual)
         p = f"model.layers.{layer}.feed_forward."
         w1, w3 = self.w[p + "w1.weight"], self.w[p + "w3.weight"]
         panels = None
-        if self.half_math is not None:
+        if self.half_math is not None and self.c.tied and len(w1.scales) == 1:
 
             def safe_weights(w):
                 scale = (w.scales[0] * (1 << w.shifts[0])).view(-1, 64)
@@ -627,6 +644,37 @@ class BundleModel(_DecodeModel):
         if isinstance(self.w[name], PrefillProjection):
             return self.w[name].linear(x)
         return super().linear(name, x)
+
+
+class StreamedW8A8Model(BundleModel):
+    """Qwen3 token-batch arithmetic, holding one layer of converted int8 panels.
+
+    The head and single-token continuation use the streamed decode reference.
+    """
+
+    def __init__(self, path, *, arch="v79"):
+        self.decode_model = StreamedBundleModel(path)
+        self.header = self.decode_model.header
+        validate_q4(self.header)
+        if self.decode_model.c.tied:
+            raise ValueError("use BundleModel for tied LFM2 bundles")
+        self.prefill_int8 = projection_kinds("all")
+        self.half_math = backend_half_tables(arch)
+        Model.__init__(self, self.decode_model.c, {})
+
+    def embed(self, tokens):
+        return self.decode_model.embed(tokens)
+
+    def logits(self, x):
+        return self.decode_model.logits(x)
+
+    def _for_layer(self, layer):
+        def projection(name, i):
+            return _prefill_weights(self.decode_model.path, self.header, name, True, narrow=True, layer=i)[0]
+
+        block = copy(self)
+        block.w = _layer_weights(self.c, layer, projection, self.decode_model._tensor)
+        return block
 
 
 def perplexity(model: Model, ids: torch.Tensor, bos: int | None, nwin: int) -> float:
@@ -684,9 +732,12 @@ def main():
     if args.eval:
         ids = _tokenize(args.model, args.text or _wikitext("test"))
         if args.prefill or args.w8a8:
-            if bundle.read_header(args.eval)["config"]["bos"] is None:
-                p.error("Qwen3 evaluation uses the streamed decode reference. Omit --prefill and --w8a8.")
-            model = BundleModel(args.eval, prefill_int8=frozenset(), token_batch=args.w8a8, arch=args.arch)
+            if not bundle.read_header(args.eval)["config"].get("tied", True):
+                if args.prefill:
+                    p.error("Qwen3 supports --w8a8 or streamed decode evaluation")
+                model = StreamedW8A8Model(args.eval, arch=args.arch)
+            else:
+                model = BundleModel(args.eval, prefill_int8=frozenset(), token_batch=args.w8a8, arch=args.arch)
         else:
             model = StreamedBundleModel(args.eval)
         print(f"{args.eval}: WikiText-2 ppl {perplexity(model, ids, model.c.bos, args.windows):.4f}")

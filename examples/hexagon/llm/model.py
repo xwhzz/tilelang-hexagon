@@ -314,6 +314,11 @@ class Model:
         return self.linear(p + "out_proj.weight", cgate * y), seq[-(taps - 1) :]
 
     def _attention(self, layer: int, x: torch.Tensor, k_cache, v_cache, pos: int) -> tuple:
+        out, k, v = self._attention_inputs(layer, x, k_cache, v_cache, pos)
+        return self.linear(f"model.layers.{layer}.self_attn.out_proj.weight", out), k, v
+
+    def _attention_inputs(self, layer: int, x: torch.Tensor, k_cache, v_cache, pos: int) -> tuple:
+        """The unprojected heads and updated KV, before out_proj's residual."""
         c = self.c
         kind = c.layer_types[layer]
         p = f"model.layers.{layer}.self_attn."
@@ -337,7 +342,7 @@ class Model:
         out = self._attention_values(q, kk, vv, mask).transpose(0, 1)  # [T, heads, head_dim]
         if c.head_gate:
             out = out * torch.sigmoid(self.linear(p + "gate_proj.weight", x))[:, :, None]
-        return self.linear(p + "out_proj.weight", out.reshape(T, c.heads * c.head_dim)), k_cache, v_cache
+        return out.reshape(T, c.heads * c.head_dim), k_cache, v_cache
 
     def _attention_values(self, q, k, v, mask):
         scores = (q @ k.transpose(1, 2)) / math.sqrt(self.c.head_dim)

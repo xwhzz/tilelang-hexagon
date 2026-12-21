@@ -63,7 +63,10 @@ template<class Queue> int tl_hexagon_dma_async_wait(Queue&, unsigned) { return T
     types = {torch.uint8: "int8_t", torch.int16: "int16_t", torch.float16: "half", torch.float32: "float", torch.int32: "int32_t"}
     args = [f"arg{i}" for i in range(len(cases[0]))]
     call = [f"{a}[0]" if t.ndim == 0 else a for a, t in zip(args, cases[0], strict=True)]
-    decl = [f"alignas(128) static {types[t.dtype]} {a}[{t.numel()}];" for a, t in zip(args, cases[0], strict=True)]
+    decl = []
+    for a, t, param in zip(args, cases[0], func.params, strict=True):
+        dtype = "uint8_t" if t.ndim and func.buffer_map[param].dtype == "uint8" else types[t.dtype]
+        decl.append(f"alignas(128) static {dtype} {a}[{t.numel()}];")
     reads = [f"if (!fread({a}, sizeof {a}, 1, in)) return 2;" for a in args]
     writes = [f"if (!fwrite({a}, sizeof {a}, 1, out)) return 4;" for a in args[-outputs:]]
     driver = tmp_path / "sim.cc"

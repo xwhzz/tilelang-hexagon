@@ -15,7 +15,8 @@ def projection_kinds(value):
 
 
 def validate_q4(header):
-    for name in sorted(KINDS):
+    kinds = KINDS if header.get("config", {}).get("tied", True) else KINDS - {"conv.in_proj"}
+    for name in sorted(kinds):
         quant = header["quant"].get(name, {})
         if (quant.get("bits"), quant.get("group")) != (4, 64):
             raise ValueError(f"Q4 prefill requires signed int4 with 64-column groups for {name}")
