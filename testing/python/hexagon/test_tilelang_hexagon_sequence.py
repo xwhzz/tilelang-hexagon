@@ -662,6 +662,22 @@ def test_streamed_pipeline_groups_by_process_and_budgets_whole_allocations(agent
     k(replacement, 1)
 
 
+@pytest.mark.parametrize("agent", [2], indirect=True)
+def test_streamed_host_update_requires_every_process(agent, tmp_path):
+    state = agent.buffer(128)
+    weight = agent.buffer(256, streamed=True).at(128)
+    weight.write(b"old")
+    path = tmp_path / "update"
+    path.write_bytes(b"new")
+    for update in (lambda: weight.write(b"new"), lambda: weight.load(str(path))):
+        agent.kernels[2](state, 2)  # reject the second notification
+        with pytest.raises(session._KernelError):
+            update()
+        assert weight.read(3) == b"old"
+    assert weight.load(str(path)) == 3
+    assert weight.read(3) == b"new"
+
+
 def test_streamed_buffers_require_stages_and_explicit_writes(agent):
     k = agent.kernels[0]
     ro = agent.buffer(128, streamed=True)

@@ -7,6 +7,33 @@ struct tl_stream_buffer {
   uint32_t size;
   bool writable;
   uint8_t *base;
+  // HAP_munmap can leave clean lines in the DSP cache. Coalesce host
+  // modifications while unmapped, then invalidate once at the next VA.
+  uint32_t begin, end;
+
+  AEEResult host_write(uint32_t offset, uint32_t bytes) {
+    if (base || offset > size || bytes > size - offset)
+      return AEE_EBADPARM;
+    // Writable mappings already flush and invalidate on every retirement.
+    if (bytes && !writable) {
+      if (offset < begin)
+        begin = offset;
+      if (offset + bytes > end)
+        end = offset + bytes;
+    }
+    return AEE_SUCCESS;
+  }
+
+  bool invalidate() {
+    if (begin < end &&
+        qurt_mem_cache_clean((qurt_addr_t)(base + begin), end - begin,
+                             QURT_MEM_CACHE_INVALIDATE,
+                             QURT_MEM_DCACHE) != QURT_EOK)
+      return false;
+    begin = size;
+    end = 0;
+    return true;
+  }
 };
 
 static tl_stream_buffer tl_stream_buffers[TL_SESSION_MAPS];
@@ -23,7 +50,9 @@ static AEEResult tl_stream_register(int fd, uint32_t size, int writable) {
   if (fd < 0 || !size || size > INT32_MAX || tl_stream_find(fd) ||
       tl_stream_count >= TL_SESSION_MAPS)
     return AEE_EBADPARM;
-  tl_stream_buffers[tl_stream_count++] = {fd, size, writable != 0, nullptr};
+  // The agent zeros the whole allocation, possibly on recycled pages.
+  tl_stream_buffers[tl_stream_count++] = {fd,      size, writable != 0,
+                                          nullptr, 0,    size};
   return AEE_SUCCESS;
 }
 
@@ -88,6 +117,9 @@ struct tl_stage_maps {
         return false;
       b->base = (uint8_t *)base;
       used += b->size;
+      // Account first so a failed invalidate follows normal map cleanup.
+      if (!b->invalidate())
+        return false;
     }
     return true;
   }

@@ -408,6 +408,10 @@ AEEResult {iface}_worker_capacity(remote_handle64 h, int32* workers) {{
 
 AEEResult {iface}_sync(remote_handle64 h, int32 fd, uint32 offset, uint32 size, int32 writeback) {{
   (void)h;
+  if (auto* b = tl_stream_find(fd)) {{
+    // No live VA between calls. Defer cache maintenance to acquire().
+    return writeback ? AEE_EBADPARM : b->host_write(offset, size);
+  }}
   uint8_t* base = tl_session_address(fd);
   if (!base) return AEE_EBADPARM;
   if (size == 0) return AEE_SUCCESS;
@@ -726,8 +730,9 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
 
 // Each process caches its own lines of a buffer: a host access syncs them all.
 static int sync_buffer(int id, uint64_t offset, uint64_t size, int writeback) {{
-  // Streamed maps never survive a call. Writable ones were flushed on exit.
-  if (g_buffers[id].streamed) return AEE_SUCCESS;
+  // Streamed DSP writes were flushed on exit. Notify every PD of host
+  // writes, including file loads, before changing any bytes.
+  if (g_buffers[id].streamed && writeback) return AEE_SUCCESS;
   for (int p = 0; p < g_processes; ++p) {{
     if (!(g_buffers[id].procs >> p & 1)) continue;
     int status = {iface}_sync(g_handles[p], g_buffers[id].fd, (uint32_t)offset, (uint32_t)size, writeback);

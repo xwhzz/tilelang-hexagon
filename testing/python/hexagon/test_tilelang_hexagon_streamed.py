@@ -105,14 +105,44 @@ def test_streamed_pipeline_device():
         weights = [s.buffer(4096, streamed=True).at(128, 128) for _ in range(3)]
         output = s.buffer(4096, streamed=True, writable=True).at(128, 128)
         stages = [(advance, 0, [w, state, s.STEP]) for w in weights] + [(save, 0, [state, output, s.STEP])]
-        for prefetch in (False, True):
-            values = [2, 5, 11 + int(prefetch)]
-            for weight, x in zip(weights, values):
-                weight.write(struct.pack("<i", x))
+        # Keep the original inline -> prefetch transition, then isolate
+        # changes to just one weight with and without changing the mapper.
+        previous = [None] * 3
+        for prefetch, values in [(False, [2, 5, 11]), (True, [2, 5, 12]), (True, [2, 7, 12]), (False, [3, 7, 12]), (False, [3, 7, 13])]:
+            for weight, x, old in zip(weights, values, previous):
+                if x != old:
+                    weight.write(struct.pack("<i", x))
+            previous = values
             state.write(bytes(128))
             s.pipeline(stages, 32, prefetch=prefetch)
             expected = [9 * values[0] + 3 * values[1] + values[2] + 13 * step for step in range(32)]
-            assert list(struct.unpack("<32i", output.read())) == expected
+            assert list(struct.unpack("<32i", output.read())) == expected, (prefetch, values)
+
+
+@DEVICE
+def test_streamed_invalidate_cost_device():
+    """Paired agent wall times for a host-reloaded and unchanged 104 MiB fd."""
+    with session.Session.of_lowered(_kernels(), streamed_budget=LAYER) as s:
+        weight = s.buffer(LAYER, streamed=True)
+        state = s.buffer(128)
+        plan = [(s.kernels[0], 0, [weight.at(0, 128), state, s.STEP])]
+
+        def sample(reload):
+            if reload:
+                assert weight.load("/dev/zero") == LAYER
+            s.pipeline(plan, 1, prefetch=False)
+            return 1e6 * s.last_run_seconds()
+
+        sample(False)
+        changed, unchanged = [], []
+        for i in range(8):
+            for reload in (False, True) if i % 2 else (True, False):
+                (changed if reload else unchanged).append(sample(reload))
+        assert state.read() == bytes(128)
+        delta = statistics.median(x - y for x, y in zip(changed, unchanged))
+        print(
+            f"104 MiB us/call: reloaded={statistics.median(changed):.1f} unchanged={statistics.median(unchanged):.1f} paired_delta={delta:.1f}"
+        )
 
 
 @DEVICE
@@ -174,7 +204,7 @@ def test_stage_mapper_on_host(tmp_path, arch):
         timeout=30,
     )
     for mode in ("inline", "ahead"):
-        for fault in ("none", "single", "first", "next", "kernel", "budget", "take", "cache", "unmap", "peer", "create"):
+        for fault in ("none", "single", "first", "next", "kernel", "budget", "take", "cache", "invalidate", "unmap", "peer", "create"):
             if mode == "inline" and fault == "create":
                 continue
             subprocess.run([str(exe), mode, fault], check=True, timeout=5)

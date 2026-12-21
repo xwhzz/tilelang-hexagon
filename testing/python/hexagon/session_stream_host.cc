@@ -11,12 +11,16 @@ enum {
   HAP_PROT_WRITE = 2,
   QURT_MEM_CACHE_FLUSH_INVALIDATE = 3,
   QURT_MEM_DCACHE = 4,
+  QURT_MEM_CACHE_INVALIDATE = 5,
   TL_SESSION_MAPS = 256
 };
 static int qurt_thread_get_priority(qurt_thread_t) { return 240; }
 
 static uint8_t pages[4][2][256];
 static uint8_t *mapped[4];
+// A clean cached byte survives both unmapping and a change of VA.
+static uint8_t backing[4] = {0, 2, 0, 11}, cached[4];
+static int invalidations[4];
 static int maps[4], live, peak, flushes, unmaps, calls;
 static bool cleaned, ahead;
 static std::atomic<int> speculative;
@@ -43,6 +47,24 @@ static void *map_page(void *base, int bytes, int prot, int flags, int fd,
 }
 static int qurt_mem_cache_clean(qurt_addr_t ptr, int bytes, int how,
                                 int cache) {
+  if (how == QURT_MEM_CACHE_INVALIDATE) {
+    assert(cache == QURT_MEM_DCACHE);
+    for (int fd = 1; fd <= 3; ++fd) {
+      if (ptr < (qurt_addr_t)pages[fd] || ptr >= (qurt_addr_t)(pages[fd] + 2))
+        continue;
+      auto offset = ptr - (qurt_addr_t)mapped[fd];
+      if (!invalidations[fd])
+        assert(offset == 0 && bytes == 256);
+      else
+        assert(fd == 3 && offset == 128 && bytes == 9);
+      ++invalidations[fd];
+      if (failure == "invalidate" && fd == 2)
+        return -1;
+      cached[fd] = backing[fd];
+      return QURT_EOK;
+    }
+    abort();
+  }
   assert((void *)ptr == mapped[2] && bytes == 256);
   assert(how == QURT_MEM_CACHE_FLUSH_INVALIDATE && cache == QURT_MEM_DCACHE);
   cleaned = true;
@@ -92,6 +114,7 @@ static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
   assert(resources_live && owner == std::this_thread::get_id());
   assert(p == (int32_t *)(mapped[fd] + 128));
   assert(step == 17 + calls / 4);
+  assert(cached[fd] == backing[fd]);
   ++calls;
   // Force real overlap. The first map of fd 2 must finish while this
   // invocation still owns the execution resources.
@@ -135,6 +158,19 @@ int main(int argc, char **argv) {
       assert((seen == std::vector<int>{0, 2, 3, 4, 5, 7, 8, 9}));
       assert(turn[0] == 10);
     }
+    // The next call reuses two unchanged buffers and rewrites two ranges
+    // of the third between calls. The prefetch path maps it on the helper.
+    auto *weight = tl_stream_find(3);
+    assert(weight->host_write(255, 2) == AEE_EBADPARM);
+    assert(weight->host_write(136, 1) == 0);
+    assert(weight->host_write(128, 4) == 0);
+    backing[3] = 12;
+    calls = 0;
+    assert(!tl_session_stages(schedule.data(), schedule.size(), 2, 5, -1, 512,
+                              ahead));
+    assert(calls == 8 && !live && !resources_live);
+    assert(invalidations[1] == 1 && invalidations[2] == 1 &&
+           invalidations[3] == 2);
   } else if (failure == "peer") {
     assert(rc == TL_STAGE_GAVE_UP && calls == 1);
   } else {

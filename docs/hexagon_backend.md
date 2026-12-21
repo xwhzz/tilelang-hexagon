@@ -496,6 +496,10 @@ barrier and does not release resources or drain DMA. See the
     Set `writable=True` for streamed outputs and in-place updates, including
     writes that the kernel signature does not describe. The skel flushes and
     invalidates writable data before unmapping. No streamed VA survives a call.
+    DSP cache lines can outlive a mapping. Each process invalidates the initial
+    zero-filled allocation on first use. For read-only weights it also tracks
+    host writes and file loads, invalidating the range spanning those changes
+    on the next map. Unchanged weights incur no repeated cache maintenance.
   - **Stage order and budget.** `s.pipeline([(kernel, process, args), ...], steps)`
     permits repeated process indices. Each process runs its stages in list order
     within each step. The global turn is `step * stage_count + stage_index`.

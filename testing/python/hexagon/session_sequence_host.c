@@ -171,7 +171,11 @@ int seq_test_sync(remote_handle64 h, int32_t fd, uint32_t off, uint32_t size,
   if (sync_failure && --sync_failure == 0)
     return (int)0x80000073u;
   struct allocation *m = by_fd(fd);
-  assert(!m || !m->delayed[h]);
+  if (m && m->delayed[h]) {
+    assert(m->delayed[h] == 2 && !writeback);
+    assert(off <= m->size && size <= m->size - off);
+    return AEE_SUCCESS;
+  }
   if (!m || off > m->size || size > m->size - off)
     return AEE_EBADPARM;
   if (!size)
