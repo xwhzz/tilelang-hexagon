@@ -33,7 +33,6 @@ running argmax (or the sample, at a temperature) and the running sum of
 exponentials, writing the logits to DDR.
 """
 
-import itertools
 import os
 import sys
 
@@ -179,7 +178,7 @@ STACKS = {
     "post_ffn_norm": "layer",
 }
 
-# The bytes of a stage's buffers (stage_bytes) a DSP process maps, of its 4
+# The budget for all mappings (stages.BufferPlan) on a DSP process, of its 4
 # GB of addresses: LFM3-1.7B's at 48K positions, 3947 MiB, mapped in one;
 # at 64K, 4155 MiB, they did not.
 PROCESS_BUDGET = 3960 << 20
@@ -260,36 +259,22 @@ def stage_bytes(c: Config, header: dict, max_pos: int, layers: range, row_major_
     return total
 
 
-def plan_stages(c: Config, header: dict, max_pos: int, processes="auto") -> list:
-    """The layers of each stage, runs of them in order: `processes` stages,
-    or ("auto") the fewest whose stages each fit a process. Of the ways to
-    cut the layers, the one whose largest stage is the smallest."""
-    from tilelang.hexagon.runtime.session import Session
+def plan_stages(c: Config, header: dict, max_pos: int, processes="auto", *, max_tokens: int = 4096, prefill_rows: int | None = 256) -> list:
+    """Layer ranges of the FP16 plan, using Decoder's default scratch sizes."""
+    from stages import plan_fp16
 
-    most = min(c.layers, Session.MAX_PROCESSES)
-    if processes != "auto" and not 1 <= processes <= most:
-        raise ValueError(f"LFM's {c.layers} layers run on 1 to {most} DSP processes, not {processes}")
-    for p in range(1, most + 1) if processes == "auto" else [processes]:
-        best = None
-        for cuts in itertools.combinations(range(1, c.layers), p - 1):
-            bounds = [0, *cuts, c.layers]
-            stages = [range(a, b) for a, b in zip(bounds, bounds[1:])]
-            largest = max(stage_bytes(c, header, max_pos, st) for st in stages)
-            if best is None or largest < best[0]:
-                best = (largest, stages)
-        if processes != "auto" or best[0] <= PROCESS_BUDGET:
-            return best[1]
-    raise ValueError(f"LFM at {max_pos} positions takes more than {most} DSP processes")
+    stages, _, _ = plan_fp16(c, header, max_pos, processes, max_tokens, prefill_rows)
+    return [s.layers for s in stages]
 
 
 def row_major_embedding(c: Config, header: dict, max_pos: int, stages: list) -> bool:
-    """Whether the first of `stages` (plan_stages) embeds from a row-major
+    """Whether the first stage should try a row-major
     copy of the embedding (make_embedding), a transfer of 2 * dim bytes a
     token, rather than from the head's tiles, where a token's pairs lie 128
     bytes apart (about six times slower in the prefill on v79). Only where
     the copy takes no process more: past one stage, whose first maps it
     instead of the head, and in one if it maps beside the head (up to 10K
-    positions of LFM3-1.7B). A process more costs more than the copy saves."""
+    positions of LFM3-1.7B). The planner also checks the full scratch budget."""
     return len(stages) > 1 or stage_bytes(c, header, max_pos, stages[0], True) <= PROCESS_BUDGET
 
 

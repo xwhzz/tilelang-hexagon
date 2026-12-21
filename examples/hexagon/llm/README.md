@@ -21,7 +21,8 @@ measured with.
 | `bundle.py` | The bundle file: one header and every tensor the kernels read, in their layouts. |
 | `stream.py` | The weight streams of the kernels (4-bit panels or fp16 Crouton tiles), and the decode's w4a16 GEMV blocks. |
 | `decode.py` | The decode kernel: every token of a generation in one call; and `Decoder`, which holds a bundle's kernels, the fp16 one's over as many DSP processes as its context needs. |
-| `decode_fp16.py` | The fp16 bundle's decode kernel, LFM2's or LFM3's: a token a call, a kernel for each stage of the layers; and the stages' plan. |
+| `decode_fp16.py` | The fp16 decode kernel for LFM2 and LFM3, one token per call and one kernel per stage. |
+| `stages.py` | Layer placement, buffer planning and execution of the fp16 stages. |
 | `prefill_fp16.py` | The fp16 bundle's prefill kernel: a chunk of 256 rows of a prompt a call, on HMX, a kernel for each stage of the layers. |
 | `prefill_int8.py` | The default prefill of a group-64 Q4 bundle: token batches of a prompt through W8A8 GEMMs on HMX, layer by layer, in one call. |
 | `w8a8.py` | The W8A8 prefill's bundle check (`validate_q4`) and the NumPy reference of its integer maps. |
@@ -443,7 +444,11 @@ tables.
 A DSP process has 4 GB of addresses, and the bundle takes 3.3 GiB of them. One
 process holds 48K positions (3947 MiB of buffers), but not 64K. Past that,
 the Decoder splits the layers into stages, one per DSP process of its session
-(`processes="auto"`, `decode_fp16.plan_stages`):
+(`processes="auto"`, `stages.plan_fp16`). The planner checks the actual
+buffer requests, including shared mappings, placeholders and scratch,
+before opening the session. A fixed process count must also fit. The session
+allocates resident buffers largest first, preserving request order on ties.
+
 - Each process maps its stage's slices of the weights, its own KV cache and
   conv state, and the RoPE tables if it attends.
 - The last stage maps the head, which runs the LM head. The first embeds the
@@ -452,7 +457,7 @@ the Decoder splits the layers into stages, one per DSP process of its session
   and past them the token's pairs come from the head's tiles
   (`decode_fp16.row_major_embedding`): a process more would cost more than
   the copy saves (pp1024 +1.8%, tg128 +1.7% at 16K).
-- The cut keeps the largest stage as small as can be. From 64K to 256K that
+- Feasible cuts minimize the largest weight, KV and RoPE total. From 64K to 256K that
   is two stages, layers [0, 12) and [12, 24).
 
 A decode step or a prefill chunk goes through the stages in turn

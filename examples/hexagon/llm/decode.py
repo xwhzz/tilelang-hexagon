@@ -26,7 +26,6 @@ is written to ``tokens[t + 1]`` and feeds the next.
 import math
 import os
 import sys
-from types import SimpleNamespace
 
 import torch
 
@@ -34,6 +33,7 @@ from tilelang.hexagon import language as T
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bundle  # noqa: E402
+import stages  # noqa: E402
 from model import Config, is_lfm2  # noqa: E402
 from prefill import make_prefill  # noqa: E402
 from stream import Phase, Projection, Stream, gemv_block, quantize  # noqa: E402
@@ -580,8 +580,8 @@ class Decoder:
     the `max_pos` context positions.
 
     The fp16 bundle runs on `processes` DSP processes ("auto": the fewest its
-    weights and its cache of max_pos positions fit), each a stage of the
-    layers (decode_fp16.plan_stages) with its slices of the weights and its
+    buffers fit at max_pos, including scratch), each a stage of the
+    layers (stages.plan_fp16) with its slices of the weights and its
     own KV cache and conv state, and each step goes through the stages in
     turn (Session.pipeline).
 
@@ -722,175 +722,16 @@ class Decoder:
         self.sampling = resident(nbytes=2 * 4)
 
     def _open_fp16(self, bundle_path: str, device_path: str | None, processes) -> None:
-        """The fp16 bundle's session: a stage of the layers on each DSP
-        process, with its decode and prefill kernels and its buffers."""
-        import decode_fp16
-        import prefill_fp16
-        from tilelang.backend.target import determine_target
-        from tilelang.hexagon.runtime.session import Session
-
-        target = determine_target("hexagon", return_object=True)
-
-        c, header, max_pos, R = self.c, self.header, self.max_pos, self.prefill_rows
-        D, F, HD = c.dim, c.ff, c.head_dim
-        rope_layout = decode_fp16.RopeLayout(c)
-        ranges = decode_fp16.plan_stages(c, header, max_pos, processes)
-        P = len(ranges)
-        row_major = self.row_major_embedding = decode_fp16.row_major_embedding(c, header, max_pos, ranges)
-        kernels = [(decode_fp16.make_decode(c, max_pos, self.max_tokens, r, row_major_embedding=row_major), []) for r in ranges]
-        if R:
-            kernels += [
-                (prefill_fp16.make_prefill(c, R, max_pos, self.max_tokens, r, target=target, row_major_embedding=row_major), [])
-                for r in ranges
-            ]
-        if row_major:
-            kernels.append((decode_fp16.make_embedding(c), []))
-        self.session = Session(kernels, target=target, processes=P)
-
-        # The buffers, asked for by name and then allocated the largest first,
-        # as bundle.load allocates the tensors: a process's 4 GB of addresses
-        # fragment under large buffers (Session.buffer). Each starts zeroed,
-        # then takes its bytes, if any.
-        asked = {}
-
-        def ask(key, nbytes: int, processes=None, fill=None):
-            asked[key] = (nbytes, processes, fill)
-
-        def data(key, t: torch.Tensor, processes=None):
-            ask(key, t.numel() * t.element_size(), processes, lambda buf: buf.write(t))
-
-        def tensor(key, name: str, processes=None, start: int = 0, count: int | None = None):
-            # A tensor of the bundle, or slices of its first axis; for none, a
-            # placeholder of one (decode_fp16.make_decode).
-            nbytes = bundle.part_nbytes(header, name, count)
-            fill = lambda buf: bundle.load_part(buf, bundle_path, header, name, start, count, device_path)  # noqa: E731
-            ask(key, nbytes or bundle.part_nbytes(header, name, 1), processes, fill if nbytes else None)
-
-        # Every process maps what the stages share: the tokens, the head's
-        # outputs, the residual one stage hands the next (the decode's and a
-        # prefill chunk's), and the final norm. The last stage maps the head,
-        # and the first the embedding: row-major (decode_fp16.make_embedding)
-        # or the head's tiles (decode_fp16.row_major_embedding). Each stage
-        # that attends maps the RoPE tables.
-        last = P - 1
-        heads = [last] if row_major else sorted({0, last})
-        attends = [p for p, layers in enumerate(ranges) if any(c.is_attention(i) for i in layers)]
-        for key, nbytes in (
-            ("tokens", self.max_tokens * 4),
-            ("logits", c.vocab * 4),
-            ("scores", self.max_tokens * 4),
-            ("sampling", 2 * 4),
-            ("xs", D * 4),
-        ):
-            ask(key, nbytes)
-        if R:
-            ask("x", R * D * 4)
-        tensor("final_norm", "final_norm")
-        tensor("head", "head", heads)
-        if row_major:
-            ask("embed", decode_fp16.embedding_nbytes(c), [0])
-        for key, t in zip(("cos", "sin"), decode_fp16.rope_tables(c, max_pos)):
-            data(key, t, attends)
-        for p, layers in enumerate(ranges):
-            # The stage's slices of the tensors stacked over layers, its KV
-            # cache [kv heads, rows, head dim] for keys and values each (a
-            # run of rows an attention layer, a sliding window's a ring:
-            # decode_fp16.kv_plan), its conv state, and its scratch: the
-            # workers' slices of a branch's input and output, of the FFN's
-            # hidden units, their sums of squares, and the head's proposals;
-            # the prefill's table of the layers and a chunk's queries.
-            for name, kind in decode_fp16.STACKS.items():
-                if name in header["tensors"]:
-                    tensor((p, name), name, [p], *decode_fp16.stack_range(c, kind, layers))
-            if p not in heads:
-                ask((p, "head"), decode_fp16.TILE * 2 * decode_fp16.TILE * 2, [p])
-            if p != 0:
-                ask((p, "embed"), decode_fp16.TILE * 2, [p])
-            if p not in attends:
-                for key in ("cos", "sin"):
-                    ask((p, key), rope_layout.nbytes(decode_fp16.EMPTY_ROWS), [p])
-            rows = decode_fp16.kv_plan(c, max_pos, layers)[2] if p in attends else decode_fp16.EMPTY_ROWS
-            for key in ("kv_k", "kv_v"):
-                ask((p, key), c.kv_heads * rows * HD * 2, [p])
-            convs = max(decode_fp16.stack_range(c, "conv", layers)[1], 1)
-            ask((p, "conv_state"), convs * (c.conv_taps - 1) * D * 4, [p])
-            for i, nbytes in enumerate((D * 2, D * 4, F * 2, decode_fp16.NW * 4, decode_fp16.NW * 4 * 4)):
-                ask((p, "scratch", i), nbytes, [p])
-            if R:
-                data((p, "kinds"), torch.tensor(prefill_fp16.kinds_table(c, max_pos, layers), dtype=torch.int32), [p])
-                ask((p, "qs"), c.heads * R * HD * 2, [p])
-        bufs = {}
-        for key in sorted(asked, key=lambda k: -asked[k][0]):
-            nbytes, procs, fill = asked[key]
-            bufs[key] = self.session.buffer(nbytes, procs)
-            if fill is not None:
-                fill(bufs[key])
-
-        if row_major:
-            self._write_embedding(bufs["embed"], bufs["head"] if 0 in heads else None, bundle_path, device_path)
-        self.embedding = bufs["embed"] if row_major else bufs["head"]
-
+        self.session, self.stages, self.row_major_embedding, bufs = stages.open_fp16(
+            self.c, self.header, bundle_path, device_path, self.max_pos, self.max_tokens, self.prefill_rows, processes
+        )
+        self.embedding = bufs["embed" if self.row_major_embedding else "head"]
         self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
-        shared = [self.tokens, self.logits, self.scores, self.sampling, bufs["xs"]]
-        self.stages = []
-        for p, layers in enumerate(ranges):
-            w = {name: bufs[p, name] for name in decode_fp16.STACKS if name in header["tensors"]}
-            w["final_norm"] = bufs["final_norm"]
-            w["head"] = bufs["head"] if p in heads else bufs[p, "head"]
-            w["embed"] = (bufs["embed"] if row_major else bufs["head"]) if p == 0 else bufs[p, "embed"]
-            tables = [bufs[k] if p in attends else bufs[p, k] for k in ("cos", "sin")]
-            kv = [bufs[p, "kv_k"], bufs[p, "kv_v"]]
-            stage = SimpleNamespace(layers=layers, kv=kv, conv_state=bufs[p, "conv_state"])
-            scratch = [bufs[p, "scratch", i] for i in range(5)]
-            stage.decode = [*decode_fp16.bundle_args(c, w), *tables, *kv, stage.conv_state, *scratch, *shared]
-            if R:
-                stage.prefill = [
-                    *prefill_fp16.prefill_args(c, w),
-                    *tables,
-                    *kv,
-                    stage.conv_state,
-                    bufs[p, "kinds"],
-                    bufs["x"],
-                    bufs[p, "qs"],
-                    self.tokens,
-                ]
-            self.stages.append(stage)
 
-    def _write_embedding(self, embed, head, bundle_path: str, device_path: str | None) -> None:
-        """The row-major embedding into `embed`, on process 0, from the head
-        (decode_fp16.make_embedding): a call a part of the head's blocks, read
-        from `head` when process 0 maps it, else from the bundle into a
-        buffer of a part."""
-        import decode_fp16
-
-        c = self.c
-        blocks = decode_fp16.embedding_blocks(c)
-        nbytes = blocks * decode_fp16.TILE * c.dim * 2
-        kernel = self.session.kernels[-1]
-        part = self.session.buffer(nbytes, [0]) if head is None else None
-        for first in range(0, c.vocab // decode_fp16.TILE, blocks):
-            start = first * decode_fp16.TILE * c.dim * 2
-            if head is None:
-                bundle.load_bytes(part, bundle_path, self.header, "head", start, nbytes, device_path)
-            kernel(part if head is None else head.at(start, nbytes), embed, first, process=0)
-        if part is not None:
-            part.free()
-
-    # A call to the agent may take Session's CALL_TIMEOUT (600 s), so a long
-    # prompt's chunks, or a long generation's steps, go in several calls of at
-    # most this many steps: at 256K positions, 128 chunks take about 150 s.
-    CALL_STEPS = 128
+    CALL_STEPS = stages.CALL_STEPS
 
     def _pipeline(self, first: int, args: list, steps: int) -> None:
-        """`steps` steps through the fp16 stages, stage p's kernel first + p
-        on its arguments args[p] and the step's index, in calls of at most
-        CALL_STEPS steps; their time on the DSP into self.seconds."""
-        STEP = self.session.STEP
-        self.seconds = 0.0
-        for s0 in range(0, steps, self.CALL_STEPS):
-            stages = [(self.session.kernels[first + p], p, [*a, STEP + s0]) for p, a in enumerate(args)]
-            self.session.pipeline(stages, min(self.CALL_STEPS, steps - s0))
-            self.seconds += self.session.last_run_seconds()
+        self.seconds = stages.run_pipeline(self.session, self.stages, first, args, steps, self.CALL_STEPS)
 
     def _fp16_decode_steps(self, pos0: int, n: int, n_forced: int) -> None:
         self._pipeline(0, [[*st.decode, pos0, n_forced] for st in self.stages], n)

@@ -29,6 +29,7 @@ import bundle  # noqa: E402
 import convert  # noqa: E402
 import decode_fp16  # noqa: E402
 import prefill_fp16  # noqa: E402
+import stages  # noqa: E402
 from decode import Decoder, add_gumbel, make_decode  # noqa: E402
 from model import CONV, FULL, SLIDING, Config, LazyWeights, Model, load_hf_weights, rope_angles  # noqa: E402
 from prefill import make_prefill  # noqa: E402
@@ -708,6 +709,128 @@ def test_fp16_decode_is_one_step_of_phases(model, arch, cooperative, fp16_bundle
     assert "tl_hvx_gemm_weight<" in source
 
 
+def test_stage_buffers_check_the_complete_mapping_before_allocating():
+    plan = stages.BufferPlan(2, budget=100)
+    plan.add("shared", 40)
+    plan.add("first", 40, [0])
+    plan.add("last", 50, [1])
+    plan.temporary[0] = 20
+    assert plan.check() == [100, 90]
+    session = Mock()
+    plan.allocate(session, "unused", None)
+    assert [call.args for call in session.buffer.call_args_list] == [(50, [1]), (40, None), (40, [0])]
+
+    session.reset_mock()
+    plan.add("scratch", 11, [1])
+    with pytest.raises(ValueError, match="process 1 needs 101 bytes"):
+        plan.allocate(session, "unused", None)
+    session.buffer.assert_not_called()
+    plan = stages.BufferPlan(1, budget=4 << 30)
+    plan.add("too large", 1 << 31)
+    with pytest.raises(ValueError, match="too large"):
+        plan.allocate(session, "unused", None)
+    session.buffer.assert_not_called()
+
+    plan = stages.BufferPlan(2, budget=100)
+    plan.add("shared", 90, [0, 0, 1])
+    assert plan.check() == [90, 90]
+    plan.add("invalid", 10, [-1])
+    with pytest.raises(ValueError, match="invalid process mappings"):
+        plan.allocate(session, "unused", None)
+    session.buffer.assert_not_called()
+
+
+def test_fp16_stage_plan_includes_placeholders_scratch_and_embedding_part(fp16_bundle, monkeypatch):
+    header = bundle.read_header(fp16_bundle("lfm2"))
+    c = Config.from_dict(header["config"])
+    parts, plan, row_major = stages.plan_fp16(c, header, 512, 3, 64, 128)
+    assert row_major
+    assert [(s.layers, s.process, s.first, s.last) for s in parts] == [
+        (range(1), 0, True, False),
+        (range(1, 2), 1, False, False),
+        (range(2, 3), 2, False, True),
+    ]
+    b = plan.buffers
+    assert b["embed"].processes == [0] and b["head"].processes == [2]
+    assert b["cos"].processes == b["sin"].processes == [1]
+    assert b["xs"].processes is b["x"].processes is None
+    assert b[0, "head"].nbytes == 4096 and b[1, "embed"].nbytes == 64
+    assert b[0, "kv_k"].nbytes == c.kv_heads * decode_fp16.EMPTY_ROWS * c.head_dim * 2
+    assert b[1, "qs"].nbytes == 128 * c.heads * c.head_dim * 2
+    assert b[1, "conv"].fill is None and b[0, "conv"].fill is not None
+    assert b[1, "conv"].nbytes == bundle.part_nbytes(header, "conv", 1)
+    assert plan.temporary == [decode_fp16.embedding_blocks(c) * 32 * c.dim * 2, 0, 0]
+    assert all(b[i, "scratch", j].processes == [i] for i in range(3) for j in range(5))
+
+    # Only real stack slices get initializers. A conv index counts conv layers.
+    session = Mock()
+    session.buffer.side_effect = lambda n, procs: Mock(nbytes=n)
+    load = Mock()
+    monkeypatch.setattr(bundle, "load_part", load)
+    bufs = plan.allocate(session, "local", "remote")
+    assert [buf.nbytes for buf in bufs.values()] == sorted((buf.nbytes for buf in b.values()), reverse=True)
+    load.assert_any_call(bufs[2, "conv"], "local", header, "conv", 1, 1, "remote")
+    load.assert_any_call(bufs[1, "attn.qkv"], "local", header, "attn.qkv", 0, 1, "remote")
+    assert all(call.args[0] is not bufs[1, "conv"] for call in load.call_args_list)
+    assert bufs[1, "kinds"].write.call_args.args[0].tolist() == prefill_fp16.kinds_table(c, 512, range(1, 2))
+
+
+def test_fp16_planning_falls_back_before_opening_a_session(fp16_bundle, monkeypatch):
+    from tilelang.hexagon.runtime.session import Session
+
+    path = fp16_bundle("lfm3")
+    header = bundle.read_header(path)
+    c = Config.from_dict(header["config"])
+    _, plan, row_major = stages.plan_fp16(c, header, 512, 1, 64, 128)
+    assert row_major
+    # A process can drop the copy, then split only if the tiled head also fails.
+    minimum = plan.check()[0] - decode_fp16.embedding_nbytes(c)
+    assert minimum > decode_fp16.stage_bytes(c, header, 512, range(c.layers))
+    monkeypatch.setattr(decode_fp16, "PROCESS_BUDGET", minimum)
+    parts, plan, row_major = stages.plan_fp16(c, header, 512, "auto", 64, 128)
+    assert len(parts) == 1 and not row_major and "embed" not in plan.buffers
+    monkeypatch.setattr(decode_fp16, "PROCESS_BUDGET", minimum - 1)
+    assert len(stages.plan_fp16(c, header, 512, "auto", 64, 128)[0]) == 2
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("over-budget placement reached session startup or table creation")
+
+    monkeypatch.setattr(Session, "__init__", unexpected)
+    monkeypatch.setattr(decode_fp16, "rope_tables", unexpected)
+    with pytest.raises(ValueError, match="process 0 needs .* including scratch"):
+        Decoder(path, max_pos=512, max_tokens=64, prefill_rows=128, processes=1)
+
+
+def test_fp16_stage_setup_closes_the_session_on_mapping_failure(fp16_bundle, monkeypatch):
+    import tilelang.hexagon.runtime.session as runtime
+
+    session = Mock()
+    session.buffer.side_effect = [Mock(), RuntimeError("map failed")]
+    monkeypatch.setattr(runtime, "Session", Mock(MAX_PROCESSES=runtime.Session.MAX_PROCESSES, return_value=session))
+    monkeypatch.setattr(decode_fp16, "make_decode", Mock())
+    monkeypatch.setattr(decode_fp16, "make_embedding", Mock())
+    monkeypatch.setattr(bundle, "load_part", Mock())
+    with pytest.raises(RuntimeError, match="map failed"):
+        Decoder(fp16_bundle("lfm3"), max_pos=512, max_tokens=64, prefill_rows=None, processes=2)
+    session.close.assert_called_once_with()
+    session.pipeline.assert_not_called()
+
+
+def test_stage_pipeline_preserves_processes_steps_and_device_time():
+    from tilelang.hexagon.runtime.session import Session
+
+    session = Mock(kernels=["d0", "d1", "p0", "p1"], STEP=Session.STEP)
+    session.last_run_seconds.side_effect = [0.25, 0.5, 1.0]
+    parts = [stages.Stage(0, range(2), 1, True, False), stages.Stage(1, range(2, 3), 0, False, True)]
+    args = [["x", 9], ["y", 9]]
+    assert stages.run_pipeline(session, parts, 2, args, 257) == 1.75
+    assert args == [["x", 9], ["y", 9]]
+    calls = [call.args for call in session.pipeline.call_args_list]
+    assert [n for _, n in calls] == [128, 128, 1]
+    for (batch, _), start in zip(calls, (0, 128, 256), strict=True):
+        assert [(k, p, a[:-1], a[-1].first) for k, p, a in batch] == [("p0", 1, args[0], start), ("p1", 0, args[1], start)]
+
+
 def test_fp16_embeds_row_major_where_it_takes_no_process_more(fp16_bundle, monkeypatch):
     """The copy maps in the first of several stages instead of the head, and
     in one stage beside the head only if both fit a process."""
@@ -1363,7 +1486,7 @@ def test_prefill_normalization_uses_explicit_target_and_qualified_width(fp16, ar
 
 @pytest.mark.parametrize("fp16", [False, True])
 @pytest.mark.parametrize("arch", [73, 79])
-def test_decoder_passes_one_resolved_target_to_factory_and_session(fp16, arch, monkeypatch):
+def test_decoder_passes_one_resolved_target_to_factory_and_session(fp16, arch, monkeypatch, fp16_bundle):
     import decode
     import tilelang.backend.target as target_module
     import tilelang.hexagon.runtime.session as session_module
@@ -1391,14 +1514,15 @@ def test_decoder_passes_one_resolved_target_to_factory_and_session(fp16, arch, m
         raise StopBeforeTransport
 
     monkeypatch.setattr(target_module, "determine_target", resolve)
+    session.MAX_PROCESSES = session_module.Session.MAX_PROCESSES
     monkeypatch.setattr(session_module, "Session", session)
     decoder = Decoder.__new__(Decoder)
     decoder.c = Config(vocab=4096, dim=2048, ff=2048, heads=32, kv_heads=8, head_dim=64, layer_types=(CONV, FULL, CONV))
     decoder.header = {"tensors": {}}
     decoder.max_pos, decoder.max_tokens, decoder.prefill_rows = 256, 64, 128
     if fp16:
-        monkeypatch.setattr(decode_fp16, "plan_stages", lambda *args: [range(3)])
-        monkeypatch.setattr(decode_fp16, "row_major_embedding", lambda *args: True)
+        decoder.header = bundle.read_header(fp16_bundle("lfm2"))
+        decoder.c = Config.from_dict(decoder.header["config"])
         monkeypatch.setattr(decode_fp16, "make_decode", lambda *args, **kwargs: "decode")
         monkeypatch.setattr(prefill_fp16, "make_prefill", factory)
         with pytest.raises(StopBeforeTransport):
