@@ -8,7 +8,7 @@ argument. The host needs only the header: a copy of the file's first
 
 Tensors stack layers along a leading dimension. Two writers fill it:
 
-- ``quantize.py``, LFM2 in 4 bits: a projection [N, K] of a layer is S slices
+- ``quantize.py``, LFM2 and Qwen3 in 4 bits: a projection [N, K] of a layer is S slices
   of its columns, SLICE each: signed levels [L, S, N, SLICE] packed in the
   panel layout (``tilelang.hexagon.intrinsics.panel``), so that ``block`` rows
   of a slice are contiguous, and fp16 scales per group of ``group`` columns,
@@ -21,6 +21,10 @@ Tensors stack layers along a leading dimension. Two writers fill it:
     header["tensors"][name] = {"dtype", "shape", "offset", "nbytes", "layout"}
     header["quant"][name] = {"bits", "group", "block", "normal_scales"?}
 
+For an untied head, ``config.vocab`` counts tokens and
+``quant.head.padded_rows`` counts stored rows including the zero padding.
+The head is one panel matrix over all columns, with one scale per row.
+
 ``normal_scales`` is an optional boolean for finite normal fp16 scales,
 recorded after their conversion to the stored dtype. It survives a
 header-only copy; older bundles without it remain readable.
@@ -31,6 +35,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import mmap
 import struct
 
 import torch
@@ -49,7 +54,9 @@ def _pad(n: int) -> int:
 def write(path: str, config: dict, tensors: dict, quant: dict) -> dict:
     """Write `tensors` (name -> (data, dtype, shape, layout)). Data is a tensor
     or a function returning a tensor or an iterable of consecutive tensor
-    chunks. Each chunk supplies its bytes in contiguous order."""
+    chunks. Each chunk supplies its bytes in contiguous order. A writer
+    that classifies scales as it packs can change normal_scales from
+    false to true, which only shortens the header."""
     header = {"config": config, "quant": quant, "tensors": {}}
     offset = 0
     for name, (_, dtype, shape, layout) in tensors.items():
@@ -59,7 +66,6 @@ def write(path: str, config: dict, tensors: dict, quant: dict) -> dict:
     head = json.dumps(header).encode()
     start = _pad(len(MAGIC) + 8 + len(head))
     with open(path, "wb") as f:
-        f.write(MAGIC + struct.pack("<Q", len(head)) + head)
         for name, (data, *_) in tensors.items():
             t = header["tensors"][name]
             f.seek(start + t["offset"])
@@ -76,6 +82,16 @@ def write(path: str, config: dict, tensors: dict, quant: dict) -> dict:
             if written != t["nbytes"]:
                 raise ValueError(f"{name} supplied {written} bytes, expected {t['nbytes']}")
         f.truncate(start + offset)
+        final = json.dumps(header).encode()
+        if len(final) > len(head):
+            raise ValueError("bundle header grew while writing tensors")
+        # A shorter JSON boolean can move the end across a page boundary.
+        # Preserve the offset the reader derives from the header length.
+        if _pad(len(MAGIC) + 8 + len(final)) < start:
+            final = final.ljust(len(head))
+        head = final
+        f.seek(0)
+        f.write(MAGIC + struct.pack("<Q", len(head)) + head)
     header["data_offset"] = start
     return header
 
@@ -99,14 +115,27 @@ def _read_bytes(path: str, at: int, nbytes: int, name: str) -> bytes:
     return data
 
 
+def _view(raw, t):
+    if t["dtype"] in _TORCH and t["layout"] == "row_major":
+        return raw.view(_TORCH[t["dtype"]]).reshape(t["shape"])
+    return raw
+
+
 def read_tensor(path: str, header: dict, name: str) -> torch.Tensor:
     """A tensor's bytes from the bundle: uint8, or its dtype when it has one."""
     t = header["tensors"][name]
     data = _read_bytes(path, header["data_offset"] + t["offset"], t["nbytes"], name)
-    raw = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-    if t["dtype"] in _TORCH and t["layout"] == "row_major":
-        return raw.view(_TORCH[t["dtype"]]).reshape(t["shape"])
-    return raw
+    return _view(torch.frombuffer(bytearray(data), dtype=torch.uint8), t)
+
+
+def map_tensor(path: str, header: dict, name: str) -> torch.Tensor:
+    """As read_tensor, with a private mapping released with its last view."""
+    t = header["tensors"][name]
+    offset = header["data_offset"] + t["offset"]
+    start = offset - offset % mmap.ALLOCATIONGRANULARITY
+    with open(path, "rb") as f:
+        data = mmap.mmap(f.fileno(), offset - start + t["nbytes"], access=mmap.ACCESS_COPY, offset=start)
+    return _view(torch.frombuffer(data, dtype=torch.uint8, offset=offset - start), t)
 
 
 def scales_are_normal(scales: torch.Tensor) -> bool:

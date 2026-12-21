@@ -33,7 +33,7 @@ import stages  # noqa: E402
 from decode import Decoder, add_gumbel, make_decode  # noqa: E402
 from model import CONV, FULL, SLIDING, Config, LazyWeights, Model, load_hf_weights, rope_angles  # noqa: E402
 from prefill import make_prefill  # noqa: E402
-from quantize import BundleModel, build_tensors, perplexity  # noqa: E402
+from quantize import BundleModel, StreamedBundleModel, build_tensors, perplexity  # noqa: E402
 from tiny import random_weights, rtn, tiny, tiny_lfm3, tiny_qwen3  # noqa: E402
 
 DEVICE = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
@@ -137,6 +137,71 @@ def test_bundle_holds_the_quantized_weights(tiny_bundle):
         ref = (codes.float() - 2 ** (bits - 1)) * scales.half().float().repeat_interleave(group, 1)
         torch.testing.assert_close(model.w[name], ref, rtol=0, atol=0)
     torch.testing.assert_close(model.w["model.layers.0.conv.conv.weight"], w["model.layers.0.conv.conv.weight"])
+
+
+def test_streamed_lfm2_bundle(tiny_bundle, tmp_path):
+    c, w, _, path = tiny_bundle
+    streamed = tmp_path / "rtn.bundle"
+    bundle.write(streamed, c.to_dict(), *build_tensors(c, w))
+    assert streamed.read_bytes() == Path(path).read_bytes()
+    ids = torch.tensor([11, 23, 19])
+    assert StreamedBundleModel(streamed).generate(ids, 3) == BundleModel(path).generate(ids, 3)
+
+
+def test_qwen3_8b_bundle_shapes():
+    # Only the norms are read before writing the first chunk.
+    c = Config(vocab=151936, dim=4096, ff=12288, heads=32, kv_heads=8, head_dim=128, layer_types=(FULL,) * 36, bos=None, tied=False)
+    w = {"model.embedding_norm.weight": torch.ones(c.dim)}
+    for i in range(c.layers):
+        p = f"model.layers.{i}."
+        for name in ("operator_norm", "ffn_norm"):
+            w[p + name + ".weight"] = torch.ones(c.dim)
+        for name in ("q_layernorm", "k_layernorm"):
+            w[p + "self_attn." + name + ".weight"] = torch.ones(c.head_dim)
+    tensors, quant = build_tensors(c, w)
+    for name, slices, rows in (("attn.qkv", 2, 6144), ("out_proj", 2, 4096), ("ffn.w13", 2, 24576), ("ffn.w2", 6, 4096)):
+        assert tensors[name][1:] == ("int4", (36, slices, rows, 2048), "panel")
+        assert tensors[name + ".scale"][1:] == ("float16", (36, slices, rows // 128, 32, 128), "row_major")
+    assert tensors["head"][1:] == ("int8", (1, 1, 152064, 4096), "panel")
+    assert tensors["head.scale"][1:] == ("float16", (1, 1, 2376, 1, 64), "row_major")
+    assert quant["head"]["group"] == 4096 and quant["head"]["padded_rows"] == 152064
+    assert tensors["embed"][1:] == ("int8", (151936, 4096), "row_major")
+    assert tensors["embed.scale"][1:] == ("float32", (151936,), "row_major")
+
+
+def test_streamed_qwen3_bundle(tmp_path, monkeypatch):
+    import quantize
+    from safetensors.torch import save_file
+
+    # Multiple slices for the projections, one scale over the whole head row.
+    monkeypatch.setattr(quantize, "SLICE", 512)
+    c, w, q = tiny_qwen3(vocab=3971)
+    save_file(w, tmp_path / "model.safetensors")
+    path = tmp_path / "qwen3.bundle"
+    bundle.write(path, c.to_dict(), *build_tensors(c, LazyWeights(tmp_path)))
+    header = bundle.read_header(path)
+    assert Config.from_dict(header["config"]) == c
+    assert not any(name.startswith("conv") for name in header["tensors"])
+    assert header["tensors"]["head"]["shape"] == [1, 1, 4096, c.dim]
+    assert header["tensors"]["embed"]["shape"] == [c.vocab, c.dim]
+    head = quantize.unpack_panel(bundle.read_tensor(path, header, "head"), (4096, c.dim), 8, True)
+    assert not head[c.vocab :].any()
+    assert not bundle.read_tensor(path, header, "head.scale").flatten()[c.vocab :].any()
+    eager, streamed = BundleModel(path), StreamedBundleModel(path)
+    for key in ("model.embed_tokens.weight", "lm_head.weight"):
+        codes, scales, _, _ = q[key]
+        if key == "lm_head.weight":
+            scales = scales.half().float()
+        torch.testing.assert_close(eager.w[key], (codes.float() - 128) * scales, atol=0, rtol=0)
+    windows = [torch.tensor([7, 8, c.vocab - 1]), torch.tensor([11, 12, 9, 8])]
+    for ids, h in zip(windows, streamed.layer_major(windows), strict=True):
+        want, state = eager.prefill(ids)
+        got, cache = streamed.prefill(ids)
+        assert got.shape == (c.vocab,)
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+        torch.testing.assert_close(streamed.logits(h[-1]), want, atol=0, rtol=0)
+        for token in (37, 8):
+            torch.testing.assert_close(streamed.decode(token, cache), eager.decode(token, state), atol=0, rtol=0)
 
 
 @pytest.fixture(scope="module")

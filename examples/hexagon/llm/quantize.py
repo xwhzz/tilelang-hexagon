@@ -1,11 +1,15 @@
-"""Quantize LFM2 with GPTQ and write the device bundle; measure its perplexity.
+"""Quantize a checkpoint with round to nearest (RTN) or LFM2 with GPTQ.
 
+    python quantize.py --model Qwen3-8B-dir --rtn --out qwen3.bundle
     python quantize.py --model LiquidAI-LFM2-1.2B-dir --out lfm2.bundle
     python quantize.py --model ... --eval lfm2.bundle --text wikitext2_test.txt
 
-Projections become symmetric 4-bit codes with one fp16 scale per `group`
-columns (GPTQ, layer by layer: each layer is quantized against the outputs of
-the quantized layers before it). The tied embedding / LM head is 8-bit, one
+RTN reads one layer at a time, with symmetric 4-bit codes and one fp16
+scale per 64 columns. Qwen3's embedding and head each have 8-bit rows.
+For an untied head the panel has zero rows up to the next multiple of 512.
+The reference scores just the vocabulary in the config.
+
+LFM2 also supports GPTQ, layer by layer. Its tied embedding / LM head is 8-bit, one
 scale per row: 4 bits there cost about 1.4 % perplexity, 8 bits 69 MB per
 token more. WikiText-2 perplexity (40 windows of 1024 tokens; bf16 16.29):
 
@@ -28,13 +32,15 @@ import math
 import os
 import sys
 import time
+from pathlib import Path
 
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bundle  # noqa: E402
 from w8a8 import backend_half_tables, projection_kinds, quantize_rows, requantize_block, validate_q4  # noqa: E402
-from model import Config, Model, load_hf_weights  # noqa: E402
+from model import FULL, Config, LazyWeights, Model, rms_norm, rope  # noqa: E402
+from tiny import rtn  # noqa: E402
 
 from tilelang.hexagon.intrinsics.panel import pack_panel, unpack_panel  # noqa: E402
 
@@ -97,59 +103,82 @@ def gptq(W: torch.Tensor, H: torch.Tensor, bits: int, group: int | None, blocksi
     return codes, scales
 
 
-def calibrate(model_dir: str, text: str, nsamples: int, bits: int, group: int, head_bits: int, device: str):
-    """GPTQ every projection of the checkpoint: {hf weight name: (codes, scales, bits, group)}."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+def _tokenize(model_dir, text):
+    from tokenizers import Tokenizer
 
-    tok = AutoTokenizer.from_pretrained(model_dir)
-    hf = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32).to(device).eval()
-    ids = tok(open(text).read(), add_special_tokens=False, return_tensors="pt").input_ids[0]
+    tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
+    return torch.tensor(tok.encode(Path(text).read_text(), add_special_tokens=False).ids)
+
+
+class _CalibrationLayer(Model):
+    """Collect GPTQ input Hessians on the first pass through an LFM2 layer.
+    Keep calibration's conv1d, fp32 angles and causal SDPA rounding."""
+
+    hessians = None
+
+    def linear(self, name, x):
+        if self.hessians is not None:
+            self.hessians[name] = self.hessians.get(name, 0) + (x.t() @ x).cpu()
+        return super().linear(name, x)
+
+    def _conv(self, layer, x, state):
+        p = f"model.layers.{layer}.conv."
+        b, gate, v = self.linear(p + "in_proj.weight", x).t().chunk(3)
+        y = torch.nn.functional.conv1d((b * v)[None], self.w[p + "conv.weight"], padding=self.c.conv_taps - 1, groups=self.c.dim)
+        return self.linear(p + "out_proj.weight", (gate * y[0, :, : len(x)]).t().contiguous()), state
+
+    def _attention(self, layer, x, k_cache, v_cache, pos):
+        p = f"model.layers.{layer}.self_attn."
+        d = self.c.head_dim
+        inv = 1.0 / (self.c.rope[FULL][0] ** (torch.arange(0, d, 2).float() / d))
+        angles = torch.arange(len(x), device=x.device).float()[:, None] * inv.to(x.device)
+
+        def project(name):
+            y = self.linear(p + name + "_proj.weight", x).view(len(x), -1, d).transpose(0, 1)
+            if name != "v":
+                y = rope(self.normalize(y, self.w[p + name + "_layernorm.weight"], self.c.eps), angles)
+            return y[None]
+
+        y = torch.nn.functional.scaled_dot_product_attention(project("q"), project("k"), project("v"), is_causal=True, enable_gqa=True)
+        return self.linear(p + "out_proj.weight", y[0].transpose(0, 1).reshape(len(x), -1)), k_cache, v_cache
+
+
+@torch.no_grad()
+def calibrate(model_dir: str, text: str, nsamples: int, bits: int, group: int, head_bits: int, device: str):
+    """GPTQ each LFM2 layer against the outputs of the quantized layers before it."""
+    c = Config.from_hf(model_dir)
+    weights = LazyWeights(model_dir)
+    ids = _tokenize(model_dir, text)
     step = 1023
-    wins = [torch.cat([torch.tensor([tok.bos_token_id]), ids[i * step : (i + 1) * step]]) for i in range(min(nsamples, len(ids) // step))]
-    inner = hf.model
+    wins = [torch.cat([torch.tensor([c.bos]), ids[i * step : (i + 1) * step]]) for i in range(min(nsamples, len(ids) // step))]
+    model = Model(c, weights)
+    hs = [model.embed(x).to(device) for x in wins]
+    count = sum(len(x) for x in wins)
     out = {}
     t0 = time.time()
+    for i in range(c.layers):
+        prefix = f"model.layers.{i}."
+        layer = _CalibrationLayer(c, {name: weights[name].to(device) for name in weights if name.startswith(prefix)})
+        layer.hessians = {}
+        for h in hs:
+            layer._layer(i, h, layer.new_state(i), 0)
+        for name, H in layer.hessians.items():
+            codes, scales = gptq(layer.w[name].cpu(), 2 * H / count, bits, group)
+            out[name] = (codes, scales, bits, group)
+            levels = codes.float() - 2 ** (bits - 1)
+            layer.w[name] = (levels * scales.repeat_interleave(group, 1)).to(device)
+        layer.hessians = None
+        hs = [layer._layer(i, h, layer.new_state(i), 0) for h in hs]
+        del layer
+        print(f"layer {i} quantized ({time.time() - t0:.0f} s)", flush=True)
 
-    def quantize(mods, run, spec):
-        Hs, n, hooks = {}, {}, []
-        for name, m in mods.items():
-
-            def hook(mod, inp, name=name):
-                x = inp[0].detach().float().reshape(-1, inp[0].shape[-1])
-                Hs[name] = Hs.get(name, 0) + (x.t() @ x).cpu()
-                n[name] = n.get(name, 0) + x.shape[0]
-
-            hooks.append(m.register_forward_pre_hook(hook))
-        run()
-        for h in hooks:
-            h.remove()
-        for name, m in mods.items():
-            b, g = spec
-            codes, scales = gptq(m.weight.data.float().cpu(), 2 * Hs[name] / n[name], b, g)
-            zero = 2 ** (b - 1)
-            m.weight.data.copy_(((codes.float() - zero) * scales.repeat_interleave(m.weight.shape[1] // scales.shape[1], 1)).to(device))
-            out[name + ".weight"] = (codes, scales, b, g)
-
-    with torch.no_grad():
-        hs = [inner.embed_tokens(x[None].to(device)) for x in wins]
-        pos = torch.arange(hs[0].shape[1], device=device)[None]
-        pe = inner.rotary_emb(hs[0], position_ids=pos)
-        for li, layer in enumerate(inner.layers):
-            mods = {f"model.layers.{li}.{n}": m for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear)}
-
-            def run(layer=layer, hs=hs):
-                for h in hs:
-                    layer(h, position_embeddings=pe, attention_mask=None, position_ids=pos)
-
-            quantize(mods, run, (bits, group))
-            hs = [layer(h, position_embeddings=pe, attention_mask=None, position_ids=pos) for h in hs]
-            print(f"layer {li} quantized ({time.time() - t0:.0f} s)", flush=True)
-
-        def run_head():
-            for h in hs:
-                hf.lm_head(inner.embedding_norm(h))
-
-        quantize({"lm_head": hf.lm_head}, run_head, (head_bits, None))
+    norm = weights["model.embedding_norm.weight"].to(device)
+    H = 0
+    for h in hs:
+        x = rms_norm(h, norm, c.eps)
+        H = H + (x.t() @ x).cpu()
+    codes, scales = gptq(weights["lm_head.weight"], 2 * H / count, head_bits, None)
+    out["lm_head.weight"] = (codes, scales, head_bits, None)
     return out
 
 
@@ -158,66 +187,120 @@ def calibrate(model_dir: str, text: str, nsamples: int, bits: int, group: int, h
 # ---------------------------------------------------------------------------
 
 
-def sliced(codes: torch.Tensor, scales: torch.Tensor, block: int, group: int) -> tuple:
-    """Codes [L, N, K] and scales [L, N, K / group] as the bundle stores them:
-    codes [L, S, N, C], S slices of C = min(K, SLICE) columns, and fp16 scales
-    [L, S, N / block, C / group, block], group-major within each block."""
-    L, N, K = codes.shape
-    C = min(K, SLICE)
-    S = K // C
-    c = codes.view(L, N, S, C).transpose(1, 2).contiguous()
-    g = scales.view(L, N, S, C // group).transpose(1, 2)
-    g = g.reshape(L, S, N // block, block, C // group).transpose(3, 4).contiguous().half()
-    return c, g
-
-
-def build_tensors(c: Config, weights: dict, q: dict):
-    """The bundle's tensors from fp32 `weights` and GPTQ results `q`."""
+def build_tensors(c: Config, weights, q: dict | None = None):
+    """Pack GPTQ results `q`, or round the checkpoint to nearest as it is read.
+    Only the current projection's fp16 scales wait for the codes to be written."""
+    D, F, V = c.dim, c.ff, c.vocab
     conv = [i for i in range(c.layers) if not c.is_attention(i)]
     attn = list(c.attention_layers)
     tensors, quant = {}, {}
 
-    def projection(name, layers, parts):
-        """Stack, over `layers`, the rows of the projections `parts(i)` of each layer i."""
-        ws = [[q[f"model.layers.{i}.{p}.weight"] for p in parts(i)] for i in layers]
-        codes = torch.stack([torch.cat([w[0] for w in layer]) for layer in ws])
-        scales = torch.stack([torch.cat([w[1] for w in layer]) for layer in ws])
-        bits, group = ws[0][0][2:]
-        # Signed levels: T.gemm_blockscaled takes the codes as they are.
-        levels, sc = sliced(codes.to(torch.int64) - 2 ** (bits - 1), scales, BLOCK, group)
-        tensors[name] = (pack_panel(levels, bits), f"int{bits}", tuple(levels.shape), "panel")
-        tensors[name + ".scale"] = (sc, "float16", tuple(sc.shape), "row_major")
-        quant[name] = {"bits": bits, "group": group, "block": BLOCK, "normal_scales": bundle.scales_are_normal(sc)}
+    def projection(name, layers, parts, rows, cols):
+        """One layer at a time, with the rows of its parts concatenated."""
+        keys = [[f"model.layers.{i}.{part}.weight" for part in parts(i)] for i in layers]
+        bits, group = (4, 64) if q is None else q[keys[0][0]][2:]
+        width = min(cols, SLICE)
+        if cols % width:  # Host reference only, e.g. Qwen3-0.6B's 3072 columns.
+            width = math.gcd(cols, width)
+        slices = cols // width
+        shape = (len(layers), slices, rows, width)
+        scale_shape = (len(layers), slices, rows // BLOCK, width // group, BLOCK)
+        normal = q is not None and all(bundle.scales_are_normal(q[k][1].half()) for layer in keys for k in layer)
+        quant[name] = {"bits": bits, "group": group, "block": BLOCK, "normal_scales": normal}
+        scales = []
+
+        def pack(layer):
+            parts = [rtn(weights[k].float(), bits, group) if q is None else q[k] for k in layer]
+            codes = torch.cat([part[0] for part in parts])
+            sc = torch.cat([part[1] for part in parts])
+            if name == "attn.gate":
+                codes = torch.nn.functional.pad(codes, (0, 0, 0, rows - c.heads), value=2 ** (bits - 1))
+                sc = torch.nn.functional.pad(sc, (0, 0, 0, rows - c.heads))
+            if codes.shape != (rows, cols):
+                raise ValueError(f"{name} has shape {tuple(codes.shape)}, expected {(rows, cols)}")
+            # Signed levels, column slices outermost. The scales in each
+            # block are group-major, as T.gemm_blockscaled reads them.
+            levels = codes.sub_(2 ** (bits - 1)).view(rows, slices, width).transpose(0, 1)
+            sc = sc.view(rows // BLOCK, BLOCK, slices, width // group).permute(2, 0, 3, 1).contiguous().half()
+            scales.append(sc)
+            return pack_panel(levels, bits)
+
+        def chunks():
+            scales.clear()
+            for layer in keys:
+                yield pack(layer)
+            quant[name]["normal_scales"] = all(bundle.scales_are_normal(sc) for sc in scales)
+
+        def scale_chunks():
+            yield from scales
+            scales.clear()
+
+        tensors[name] = (chunks, f"int{bits}", shape, "panel")
+        tensors[name + ".scale"] = (scale_chunks, "float16", scale_shape, "row_major")
 
     every = range(c.layers)
-    projection("conv.in_proj", conv, lambda i: ["conv.in_proj"])
-    projection("attn.qkv", attn, lambda i: ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"])
-    projection("out_proj", every, lambda i: ["self_attn.out_proj" if c.is_attention(i) else "conv.out_proj"])
-    projection("ffn.w13", every, lambda i: ["feed_forward.w1", "feed_forward.w3"])
-    projection("ffn.w2", every, lambda i: ["feed_forward.w2"])
+    Q, KV = c.heads * c.head_dim, c.kv_heads * c.head_dim
+    if conv:
+        projection("conv.in_proj", conv, lambda i: ["conv.in_proj"], 3 * D, D)
+    if attn:
+        projection("attn.qkv", attn, lambda i: ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], Q + 2 * KV, D)
+        if c.head_gate:
+            projection("attn.gate", attn, lambda i: ["self_attn.gate_proj"], math.ceil(c.heads / BLOCK) * BLOCK, D)
+    projection("out_proj", every, lambda i: ["self_attn.out_proj" if c.is_attention(i) else "conv.out_proj"], D, Q if attn else D)
+    projection("ffn.w13", every, lambda i: ["feed_forward.w1", "feed_forward.w3"], 2 * F, D)
+    projection("ffn.w2", every, lambda i: ["feed_forward.w2"], D, F)
 
-    # The tied LM head: signed 8-bit levels, one fp16 scale per row, in blocks
-    # of HEAD_BLOCK rows; and the embedding's rows, row-major, for lookups.
-    hc, hs, hb, _ = q["lm_head.weight"]
-    hq = hc.to(torch.int64) - 2 ** (hb - 1)
-    V, D = hq.shape
-    levels, sc = sliced(hq[None], hs[None], HEAD_BLOCK, D)
-    tensors["head"] = (pack_panel(levels, hb), f"int{hb}", tuple(levels.shape), "panel")
-    tensors["head.scale"] = (sc, "float16", tuple(sc.shape), "row_major")
-    quant["head"] = {"bits": hb, "group": D, "block": HEAD_BLOCK, "normal_scales": bundle.scales_are_normal(sc)}
-    tensors["embed"] = (hq.to(torch.int8).contiguous(), "int8", (V, D), "row_major")
-    tensors["embed.scale"] = (hs[:, 0].float().contiguous(), "float32", (V,), "row_major")
+    # A head row has one scale over all D columns, including when D > SLICE.
+    # Only the panel head is padded. Lookups address the original V rows.
+    padded = V if c.tied else math.ceil(V / 512) * 512
+    hb = 8 if q is None else q["lm_head.weight"][2]
+    head_scale = torch.zeros(padded, dtype=torch.float16)
+    embed_scale = torch.empty(V, dtype=torch.float32)
+
+    def rows(key, bits, scale):
+        if q is None:
+            w = weights.stored(key) if isinstance(weights, LazyWeights) else weights[key]
+        for first in range(0, V, 1024):
+            span = slice(first, min(first + 1024, V))
+            if q is None:
+                codes, sc, _, _ = rtn(w[span].float(), bits, None)
+            else:
+                codes, sc = q[key][0][span], q[key][1][span]
+            scale[span] = sc[:, 0]
+            yield (codes - 2 ** (bits - 1)).view(torch.int8)
+
+    def head():
+        for levels in rows("lm_head.weight", hb, head_scale):
+            if not c.tied and len(levels) % 512:
+                levels = torch.nn.functional.pad(levels, (0, 0, 0, padded - V))
+            yield pack_panel(levels, hb)
+        quant["head"]["normal_scales"] = bundle.scales_are_normal(head_scale)
+
+    normal = q is not None and padded == V and bundle.scales_are_normal(q["lm_head.weight"][1].half())
+    tensors["head"] = (head, f"int{hb}", (1, 1, padded, D), "panel")
+    tensors["head.scale"] = (head_scale, "float16", (1, 1, padded // HEAD_BLOCK, 1, HEAD_BLOCK), "row_major")
+    quant["head"] = {"bits": hb, "group": D, "block": HEAD_BLOCK, "normal_scales": normal}
+    if not c.tied:
+        quant["head"]["padded_rows"] = padded
+    key = "lm_head.weight" if c.tied else "model.embed_tokens.weight"
+    tensors["embed"] = (lambda: rows(key, hb if c.tied else 8, embed_scale), "int8", (V, D), "row_major")
+    tensors["embed.scale"] = (embed_scale, "float32", (V,), "row_major")
 
     def stack(name, key, layers):
         t = torch.stack([weights[key.format(i)] for i in layers]).float().contiguous()
         tensors[name] = (t, "float32", tuple(t.shape), "row_major")
 
-    stack("op_norm", "model.layers.{}.operator_norm.weight", range(c.layers))
-    stack("ffn_norm", "model.layers.{}.ffn_norm.weight", range(c.layers))
-    stack("q_norm", "model.layers.{}.self_attn.q_layernorm.weight", attn)
-    stack("k_norm", "model.layers.{}.self_attn.k_layernorm.weight", attn)
-    conv_w = torch.stack([weights[f"model.layers.{i}.conv.conv.weight"][:, 0, :].t() for i in conv]).contiguous()
-    tensors["conv"] = (conv_w, "float32", tuple(conv_w.shape), "row_major")
+    stack("op_norm", "model.layers.{}.operator_norm.weight", every)
+    stack("ffn_norm", "model.layers.{}.ffn_norm.weight", every)
+    if c.sandwich_norm:
+        stack("post_op_norm", "model.layers.{}.post_operator_norm.weight", every)
+        stack("post_ffn_norm", "model.layers.{}.post_ffn_norm.weight", every)
+    if attn:
+        stack("q_norm", "model.layers.{}.self_attn.q_layernorm.weight", attn)
+        stack("k_norm", "model.layers.{}.self_attn.k_layernorm.weight", attn)
+    if conv:
+        conv_w = torch.stack([weights[f"model.layers.{i}.conv.conv.weight"][:, 0, :].t() for i in conv]).float().contiguous()
+        tensors["conv"] = (conv_w, "float32", tuple(conv_w.shape), "row_major")
     fn = weights["model.embedding_norm.weight"].float().contiguous()
     tensors["final_norm"] = (fn, "float32", tuple(fn.shape), "row_major")
     return tensors, quant
@@ -311,11 +394,92 @@ def _prefill_weights(path, header, name, integer, narrow=False):
 
 
 class _DecodeModel(Model):
-    def linear(self, name, x):
+    @staticmethod
+    def _round_input(x):
         s = x.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 32767
-        a = (x / s).round() * s
+        return (x / s).round() * s
+
+    def linear(self, name, x):
+        a = self._round_input(x)
         w = self.w[name]
         return w.linear(a, decode=True) if isinstance(w, PrefillProjection) else a @ w.t()
+
+
+def _layer_weights(c, i, projection, tensor):
+    """Unstack layer i. Attention and conv tensors each count their own layers."""
+    p = f"model.layers.{i}."
+    w = {}
+    ai = sum(c.is_attention(j) for j in range(i))
+    if c.is_attention(i):
+        q, k = c.heads * c.head_dim, c.kv_heads * c.head_dim
+        qkv = projection("attn.qkv", ai)
+        a = p + "self_attn."
+        w[a + "q_proj.weight"], w[a + "k_proj.weight"], w[a + "v_proj.weight"] = qkv[:q], qkv[q : q + k], qkv[q + k :]
+        w[a + "q_layernorm.weight"] = tensor("q_norm")[ai]
+        w[a + "k_layernorm.weight"] = tensor("k_norm")[ai]
+        if c.head_gate:
+            w[a + "gate_proj.weight"] = projection("attn.gate", ai)[: c.heads]
+    else:
+        w[p + "conv.in_proj.weight"] = projection("conv.in_proj", i - ai)
+        w[p + "conv.conv.weight"] = tensor("conv")[i - ai].t()[:, None, :]
+    w[p + ("self_attn" if c.is_attention(i) else "conv") + ".out_proj.weight"] = projection("out_proj", i)
+    w13 = projection("ffn.w13", i)
+    w[p + "feed_forward.w1.weight"], w[p + "feed_forward.w3.weight"] = w13[: c.ff], w13[c.ff :]
+    w[p + "feed_forward.w2.weight"] = projection("ffn.w2", i)
+    w[p + "operator_norm.weight"] = tensor("op_norm")[i]
+    w[p + "ffn_norm.weight"] = tensor("ffn_norm")[i]
+    if c.sandwich_norm:
+        w[p + "post_operator_norm.weight"] = tensor("post_op_norm")[i]
+        w[p + "post_ffn_norm.weight"] = tensor("post_ffn_norm")[i]
+    return w
+
+
+class StreamedBundleModel(_DecodeModel):
+    """Bundle decode arithmetic with just the current layer in fp32."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.header = bundle.read_header(path)
+        super().__init__(Config.from_dict(self.header["config"]), {"model.embedding_norm.weight": self._tensor("final_norm")})
+
+    def _tensor(self, name):
+        return bundle.map_tensor(self.path, self.header, name)
+
+    def embed(self, tokens):
+        return self._tensor("embed")[tokens].float() * self._tensor("embed.scale")[tokens, None]
+
+    def _projection(self, name, layer, rows=None):
+        """Expand panels a row block at a time. Keeping levels in int8 here
+        avoids an int64 temporary for every weight at every decode step."""
+        info = self.header["quant"][name]
+        bits, group = info["bits"], info["group"]
+        layers, slices, n, width = self.header["tensors"][name]["shape"]
+        raw = self._tensor(name).view(torch.int8).view(layers, slices, n, -1)[layer]
+        scales = self._tensor(name + ".scale")[layer].transpose(2, 3).reshape(slices, n, width // group)
+        start, end = (0, n) if rows is None else (rows.start, rows.stop)
+        weight = torch.empty(end - start, slices, width)
+        lane = 32 // bits
+        for first in range(start, end, 1024):
+            stop = min(first + 1024, n)
+            count = min(stop, end) - first
+            p = raw[:, first:stop]
+            if bits == 4:
+                # Sign-extend each nibble, low first. A panel is 32 rows
+                # with one 32-bit lane of each row at each column block.
+                p = torch.stack(((p << 4) >> 4, p >> 4), dim=-1)
+            panels = p.reshape(slices, -1, width // lane, 32, lane).transpose(2, 3)
+            codes = panels.reshape(slices, stop - first, width)[:, :count]
+            groups = codes.reshape(slices, count, width // group, group)
+            out = weight[first - start : first - start + count].transpose(0, 1)
+            torch.mul(groups, scales[:, first : first + count, :, None].float(), out=out.view_as(groups))
+        return weight.flatten(1)
+
+    def _for_layer(self, layer):
+        return _DecodeModel(self.c, _layer_weights(self.c, layer, self._projection, self._tensor))
+
+    def logits(self, x):
+        h = rms_norm(x, self.w["model.embedding_norm.weight"], self.c.eps)
+        return self._head(self._round_input(h), lambda rows: self._projection("head", 0, rows))
 
 
 class BundleModel(_DecodeModel):
@@ -332,8 +496,6 @@ class BundleModel(_DecodeModel):
         if self.prefill_int8 is not None:
             validate_q4(header)
         w = {}
-        conv = [i for i in range(c.layers) if not c.is_attention(i)]
-        attn = list(c.attention_layers)
 
         def dequant(name):
             if self.prefill_int8 is not None:
@@ -346,24 +508,17 @@ class BundleModel(_DecodeModel):
             s = s.transpose(3, 4).reshape(L, S, N, C // qinfo["group"]).repeat_interleave(qinfo["group"], -1)
             return (codes * s).transpose(1, 2).reshape(L, N, S * C)
 
-        inp, qkv, out, w13, w2 = (dequant(n) for n in ("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2"))
-        q, k = c.heads * c.head_dim, c.kv_heads * c.head_dim
-        for j, i in enumerate(conv):
-            w[f"model.layers.{i}.conv.in_proj.weight"] = inp[j]
-            w[f"model.layers.{i}.conv.conv.weight"] = bundle.read_tensor(path, header, "conv")[j].t()[:, None, :]
-        for j, i in enumerate(attn):
-            p = f"model.layers.{i}.self_attn."
-            w[p + "q_proj.weight"], w[p + "k_proj.weight"], w[p + "v_proj.weight"] = qkv[j][:q], qkv[j][q : q + k], qkv[j][q + k :]
-            w[p + "q_layernorm.weight"] = bundle.read_tensor(path, header, "q_norm")[j]
-            w[p + "k_layernorm.weight"] = bundle.read_tensor(path, header, "k_norm")[j]
+        matrices = {name: dequant(name) for name in header["quant"]}
+
+        def projection(name, layer):
+            return matrices[name][layer]
+
+        def tensor(name):
+            return bundle.read_tensor(path, header, name)
+
         for i in range(c.layers):
-            p = f"model.layers.{i}."
-            w[p + ("self_attn" if c.is_attention(i) else "conv") + ".out_proj.weight"] = out[i]
-            w[p + "feed_forward.w1.weight"], w[p + "feed_forward.w3.weight"] = w13[i][: c.ff], w13[i][c.ff :]
-            w[p + "feed_forward.w2.weight"] = w2[i]
-            w[p + "operator_norm.weight"] = bundle.read_tensor(path, header, "op_norm")[i]
-            w[p + "ffn_norm.weight"] = bundle.read_tensor(path, header, "ffn_norm")[i]
-        w["lm_head.weight"] = dequant("head")[0]
+            w.update(_layer_weights(c, i, projection, tensor))
+        w["lm_head.weight"] = projection("head", 0)[: c.vocab]
         embed = bundle.read_tensor(path, header, "embed").float()
         w["model.embed_tokens.weight"] = embed * bundle.read_tensor(path, header, "embed.scale")[:, None]
         w["model.embedding_norm.weight"] = bundle.read_tensor(path, header, "final_norm")
@@ -478,7 +633,9 @@ def perplexity(model: Model, ids: torch.Tensor, bos: int | None, nwin: int) -> f
     """Score positions 1..1023 of each window. Position zero is BOS when
     the tokenizer adds one, otherwise the first token of the text."""
     step = 1024 if bos is None else 1023
-    windows = list(ids[: min(nwin, len(ids) // step) * step].view(-1, step))
+    windows = list(ids[: max(0, min(nwin, len(ids) // step)) * step].view(-1, step))
+    if not windows:
+        raise ValueError(f"perplexity needs at least one window of {step} text tokens")
     if bos is not None:
         windows = [torch.cat([torch.tensor([bos]), x]) for x in windows]
     nll, count = 0.0, 0
@@ -495,6 +652,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", required=True, help="the checkpoint directory (safetensors + config.json)")
     p.add_argument("--out", help="write the bundle here")
+    p.add_argument("--rtn", action="store_true", help="round to nearest, 4-bit groups of 64 and 8-bit embedding and head")
     p.add_argument("--calib", help="calibration text (default: WikiText-2 train)")
     p.add_argument("--samples", type=int, default=64, help="calibration windows of 1024 tokens")
     p.add_argument("--bits", type=int, default=4)
@@ -511,27 +669,26 @@ def main():
     if (args.prefill or args.w8a8) and not args.eval:
         p.error("--prefill and --w8a8 require --eval")
 
+    if args.rtn and (args.bits, args.group, args.head_bits) != (4, 64, 8):
+        p.error("--rtn uses --bits 4 --group 64 --head-bits 8")
     if args.out:
         c = Config.from_hf(args.model)
-        q = calibrate(args.model, args.calib or _wikitext("train"), args.samples, args.bits, args.group, args.head_bits, args.device)
-        tensors, quant = build_tensors(c, load_hf_weights(args.model), q)
-        config = c.to_dict()
-        bundle.write(args.out, config, tensors, quant)
+        q = None
+        if not args.rtn:
+            if c.bos is None or c.head_gate:
+                p.error("GPTQ is for LFM2. Use --rtn for this checkpoint.")
+            q = calibrate(args.model, args.calib or _wikitext("train"), args.samples, args.bits, args.group, args.head_bits, args.device)
+        tensors, quant = build_tensors(c, LazyWeights(args.model), q)
+        bundle.write(args.out, c.to_dict(), tensors, quant)
         print(f"wrote {args.out}: {os.path.getsize(args.out) / 1e6:.0f} MB")
     if args.eval:
-        text = open(args.text or _wikitext("test")).read()
+        ids = _tokenize(args.model, args.text or _wikitext("test"))
         if args.prefill or args.w8a8:
-            from tokenizers import Tokenizer
-
-            tok = Tokenizer.from_file(os.path.join(args.model, "tokenizer.json"))
-            ids = torch.tensor(tok.encode(text, add_special_tokens=False).ids)
+            if bundle.read_header(args.eval)["config"]["bos"] is None:
+                p.error("Qwen3 evaluation uses the streamed decode reference. Omit --prefill and --w8a8.")
             model = BundleModel(args.eval, prefill_int8=frozenset(), token_batch=args.w8a8, arch=args.arch)
         else:
-            from transformers import AutoTokenizer
-
-            tok = AutoTokenizer.from_pretrained(args.model)
-            ids = tok(text, add_special_tokens=False, return_tensors="pt").input_ids[0]
-            model = BundleModel(args.eval)
+            model = StreamedBundleModel(args.eval)
         print(f"{args.eval}: WikiText-2 ppl {perplexity(model, ids, model.c.bos, args.windows):.4f}")
 
 
