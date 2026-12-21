@@ -43,6 +43,10 @@ BATCHES = 4
 ROUNDS = 4
 INTERVAL = WORKERS * CHUNK * DEPTH * BATCHES
 WEIGHTS = ROUNDS * INTERVAL
+SWEEP_MIB = (64, 256, 512)
+SWEEP_WORKERS = (4, 2)
+SWEEP_BYTES = max(SWEEP_MIB) << 20
+SWEEP_CHUNKS = SWEEP_BYTES // CHUNK
 
 
 def _latency(count):
@@ -118,6 +122,56 @@ def stream(
 
 
 @T.prim_func
+def seed_weights(weight: T.Tensor((SWEEP_CHUNKS, CHUNK), "uint8"), rank: T.int32):
+    # Initialize on the board once. Nonzero chunk markers also distinguish
+    # an unwritten sample from a successful read on either domain.
+    with T.Kernel(1):
+        T.annotate_dma_only(weight)
+        tile = T.alloc_shared((CHUNK,), "uint8")
+        for i in T.serial(SWEEP_CHUNKS):
+            for j in T.Parallel(CHUNK):
+                tile[j] = T.Cast("uint8", (i + rank) % 255 + 1)
+            T.dma_copy(tile, weight[i, :])
+            T.dma_wait()
+
+
+def _sweep_kernel(workers):
+    # Keep stream's 4 MiB layout and four 64 KiB DMA requests per batch.
+    # Only the number of batches per worker changes with worker count.
+    batches = INTERVAL // (workers * DEPTH * CHUNK)
+    capacity = SWEEP_BYTES // INTERVAL
+
+    @T.prim_func
+    def sweep(
+        control: T.Tensor((1024,), "int32"),
+        weight: T.Tensor((capacity, workers, batches, DEPTH, CHUNK), "uint8"),
+        sample: T.Tensor((capacity, workers, batches, DEPTH), "int32"),
+        ticks: T.Tensor((workers, 2), "int64"),
+        rounds: T.int32,
+        barrier_mib: T.int32,
+    ):
+        with T.Kernel(workers, num_workers=workers, cooperative=True) as w:
+            T.annotate_dma_only(weight)
+            tile = T.alloc_shared((DEPTH, CHUNK), "uint8")
+            ticks[w, 0] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_qtimer_count"))
+            for r in T.serial(T.min(rounds, capacity)):
+                for j in T.serial(batches):
+                    for d in T.unroll(DEPTH):
+                        T.dma_copy(weight[r, w, j, d, :], tile[d, :])
+                    T.dma_wait()
+                    for d in T.unroll(DEPTH):
+                        sample[r, w, j, d] = T.Cast("int32", tile[d, 0])
+                if barrier_mib == 4 or (barrier_mib == 32 and r % 8 == 7):
+                    T.sync_grid()
+                    if w == 0:
+                        T.evaluate(T.call_extern("int32", "tl_gang_barrier", control.access_ptr("rw")))
+                    T.sync_grid()
+            ticks[w, 1] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_qtimer_count"))
+
+    return sweep.with_attr("global_symbol", f"sweep_{workers}")
+
+
+@T.prim_func
 def produce(ring: T.Tensor((2, N), "int32"), step: T.int32):
     with T.Kernel(1):
         T.annotate_dma_only(ring)
@@ -150,13 +204,15 @@ def _kernels(case):
         return [(prime, [1]), (exchange, [1, 3])]
     if case == "stream":
         return [(stream, [2])]
+    if case == "sweep":
+        return [(seed_weights, [0])] + [(_sweep_kernel(w), [2, 3]) for w in SWEEP_WORKERS]
     if case == "ring":
         return [(produce, [0]), (consume, [1])]
     raise ValueError(f"unknown gang case {case}")
 
 
 @pytest.mark.skipif(os.environ.get("HEXAGON_DSP_ARCH") != "v73" or hlos() != "linux", reason="requires the v73 Linux SDK")
-@pytest.mark.parametrize("case", ["smoke", "latency", "exchange", "stream", "ring"])
+@pytest.mark.parametrize("case", ["smoke", "latency", "exchange", "stream", "ring", "sweep"])
 def test_gangs_offline(tmp_path, case):
     from testing.python.hexagon.test_tilelang_hexagon_streamed import _build_offline
 
@@ -239,6 +295,64 @@ def _weights(s, page):
     print(f"barrier every {INTERVAL >> 20} MiB per DSP, GB/s one={size / one:.2f} gang={2 * size / both:.2f} speedup={2 * one / both:.3f}")
 
 
+def _sweep(s, page):
+    # Reuse the same two private 512 MiB buffers for all 30 measurements.
+    weights = [s.buffer(SWEEP_BYTES, [p]) for p in range(2)]
+    samples = [s.buffer(4 * SWEEP_CHUNKS, [p]) for p in range(2)]
+    ticks = [s.buffer(16 * max(SWEEP_WORKERS), [p]) for p in range(2)]
+    markers = [(np.arange(SWEEP_CHUNKS) + p) % 255 + 1 for p in range(2)]
+    for p in range(2):
+        s.kernels[0](weights[p], p, process=p)
+
+    def measure(kernel, workers, mib, procs, barrier):
+        size = mib << 20
+        count = size // CHUNK
+        gang = len(procs) == 2
+        members = [(kernel, p, [page, weights[p], samples[p], ticks[p], size // INTERVAL, barrier]) for p in procs]
+        wall = []
+        spans = {p: [] for p in procs}
+        for _ in range(4):  # one warmup, then three independent full passes
+            s.pipeline([members] if gang else members, 1, control=page if gang else None)
+            wall.append(s.last_run_seconds())
+            if gang:
+                # gang.h stores the two final kernel epochs on lines 2 and 3.
+                epochs = _ints(page)[64:128:32]
+                np.testing.assert_array_equal(epochs, [mib // barrier if barrier else 0] * 2)
+            for p in procs:
+                # Measure each DSP from first worker start to last worker
+                # finish. Never subtract timestamps from different domains.
+                stamps = np.frombuffer(ticks[p].read(workers * 16), dtype="<i8").reshape(workers, 2)
+                assert np.all(stamps[:, 1] > stamps[:, 0]) and np.all(stamps[:, 0] > 0)
+                spans[p].append((stamps[:, 1].max() - stamps[:, 0].min()) / 19.2e6)
+                values = _ints(samples[p])
+                np.testing.assert_array_equal(values[:count], markers[p][:count])
+                assert not values[count:].any()
+                samples[p].write(bytes(samples[p].nbytes))
+                ticks[p].write(bytes(ticks[p].nbytes))
+        assert min(wall) > 0
+        rates = {p: size / 1e9 / statistics.median(spans[p][1:]) for p in procs}
+        aggregate = len(procs) * size / 1e9 / statistics.median(wall[1:])
+        return rates, aggregate
+
+    print("Median of 3 in GB/s. d3/d4 use kernel time. Aggregate and speedups use agent time including launch and join.", flush=True)
+    for mib in SWEEP_MIB:
+        for workers, kernel in zip(SWEEP_WORKERS, s.kernels[1:], strict=True):
+            solo = []
+            prefix = f"{mib} MiB/DSP workers={workers}"
+            for p in range(2):
+                rates, total = measure(kernel, workers, mib, (p,), 0)
+                solo.append(total)
+                print(f"{prefix} solo d{s.domains[p]}={rates[p]:.2f} aggregate={total:.2f}", flush=True)
+            for barrier in (4, 32, 0):
+                rates, total = measure(kernel, workers, mib, (0, 1), barrier)
+                label = f"{barrier}MiB" if barrier else "none"
+                print(
+                    f"{prefix} gang barrier={label} d3={rates[0]:.2f} d4={rates[1]:.2f} aggregate={total:.2f} "
+                    f"vs_d3={total / solo[0]:.3f}x vs_d4={total / solo[1]:.3f}x",
+                    flush=True,
+                )
+
+
 def _ring(s, page):
     ring = s.buffer(2 * N * 4)
     output = s.buffer(STEPS * N * 4, [1])
@@ -274,6 +388,8 @@ def test_gangs_device(monkeypatch):
             _all_reduce(s, page, 1 if case == "exchange_one" else STEPS, case == "primed")
         elif case == "stream":
             _weights(s, page)
+        elif case == "sweep":
+            _sweep(s, page)
         else:
             _ring(s, page)
     print(f"{case} verified and closed", flush=True)
