@@ -92,8 +92,40 @@ struct tl_stage {
   }
 };
 
+// A Linux v73 PD has one outstanding request at most. The pipeline
+// caller and its prefetch helper own the mapper in turn. Registration is
+// synchronous with acquire, but a retired fd can be released during the
+// next kernel. No subsequent grant can overtake a pending host unmap.
+struct tl_iova_link {
+  tl_gang::page channel = nullptr;
+  uint32_t ticket = 0;
+
+  bool drain(bool cleanup = false) const {
+    if (!channel || !ticket)
+      return true;
+    auto *ack = tl_gang::line(channel, 2);
+    if (tl_gang::wait(channel, ack, ticket) != tl_gang::ok)
+      return false;
+    // A driver error rejects new grants. Still report successful unmaps
+    // so the agent can release the other fds in this PD.
+    return cleanup || !tl_gang::load(ack + 1);
+  }
+
+  bool post(int fd, bool retire) {
+    if (!channel)
+      return true;
+    if (!drain(retire) || ticket == UINT32_MAX)
+      return false;
+    // Both words are on the line published with dccleaninva + syncht.
+    channel[1] = retire ? ~fd : fd;
+    tl_gang::publish(channel, ++ticket);
+    return retire || drain();
+  }
+};
+
 struct tl_stage_maps {
   uint32_t budget, used;
+  tl_iova_link iova{};
 
   bool acquire(tl_stage stage) {
     for (int i = 0; i < stage.count(); ++i) {
@@ -105,7 +137,7 @@ struct tl_stage_maps {
         return false;
       if (b->base)
         continue;
-      if (b->size > budget - used)
+      if (b->size > budget - used || !iova.post(b->fd, false))
         return false;
 #if __HEXAGON_ARCH__ >= 79
       void *base = HAP_mmap2(nullptr, b->size, HAP_PROT_READ | HAP_PROT_WRITE,
@@ -135,8 +167,13 @@ struct tl_stage_maps {
         continue;
       if (!tl_stream_drop(b))
         ok = false;
-      if (!b.base)
+      if (!b.base) {
         used -= b.size;
+        // A failed cache flush can still have a successful HAP_munmap.
+        // Never signal retirement while the VA remains live.
+        if (!iova.post(b.fd, true))
+          ok = false;
+      }
     }
     return ok;
   }
@@ -390,6 +427,18 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       (uint64_t)steps * total > UINT32_MAX || !budget)
     return AEE_EBADPARM;
   const int32_t *end = schedule + words;
+  tl_stage_maps maps{budget, 0};
+  if (flags & TL_RECYCLE_IOVA) {
+    if (words < 5 || schedule[0] < 0 || (unsigned)schedule[1] >= 8)
+      return AEE_EBADPARM;
+    auto *page = (tl_gang::page)tl_session_address(schedule[0]);
+    if (!page)
+      return AEE_EFAILED;
+    // The first four lines are reserved for ordinary turns and abort.
+    maps.iova.channel = tl_gang::line(page, 4 + 3 * schedule[1]);
+    schedule += 2;
+    words -= 2;
+  }
   bool advanced = flags & TL_EDGE_SCHEDULE;
   unsigned rank = !!(flags & TL_SECOND_DSP);
   tl_stage_edges edges{word, schedule,        nullptr, (unsigned)total,
@@ -423,7 +472,6 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
   }
   tl_stage_turns turns{word, (uint32_t)total,
                        (flags & TL_BOUND_TURN_WAIT) != 0};
-  tl_stage_maps maps{budget, 0};
   tl_stage_mapper mapper{maps};
   AEEResult rc = AEE_SUCCESS;
   for (int step = 0; !rc && step < steps; ++step) {
@@ -451,7 +499,8 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
     }
   }
   bool joined = mapper.close();
-  if (!maps.retire({}) || !joined)
+  bool retired = maps.retire({});
+  if (!maps.iova.drain() || !retired || !joined)
     return AEE_EFAILED;
   return rc;
 }

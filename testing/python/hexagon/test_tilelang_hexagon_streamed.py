@@ -154,23 +154,27 @@ def test_streamed_invalidate_cost_device():
 def test_streamed_model_device():
     """E6 shape. Run separately with at least 4576 MiB free for rpcmem."""
     with session.Session.of_lowered(_kernels(), streamed_budget=2 * LAYER) as s:
-        load = s.kernels[2]
-        layers = [s.buffer(LAYER, streamed=i >= 20) for i in range(44)]
-        stages = [(load, 0, [layer]) for layer in layers]
+        _measure_model(s)
 
-        def measure(plan, prefetch):
-            s.pipeline(plan, 1, prefetch=prefetch)
-            times = []
-            for _ in range(5):
-                s.pipeline(plan, 20, prefetch=prefetch)
-                times.append(s.last_run_seconds() * 1000 / 20)
-            assert min(times) > 0
-            return statistics.median(times)
 
-        reference = measure(stages[:20], False) * 44 / 20
-        inline = measure(stages, False)
-        ahead = measure(stages, True)
-        print(f"4576 MiB ms/step: resident_scaled={reference:.3f} inline={inline:.3f} prefetch={ahead:.3f}")
+def _measure_model(s):
+    load = s.kernels[2]
+    layers = [s.buffer(LAYER, streamed=i >= 20) for i in range(44)]
+    stages = [(load, 0, [layer]) for layer in layers]
+
+    def measure(plan, prefetch):
+        s.pipeline(plan, 1, prefetch=prefetch)
+        times = []
+        for _ in range(5):
+            s.pipeline(plan, 20, prefetch=prefetch)
+            times.append(s.last_run_seconds() * 1000 / 20)
+        assert min(times) > 0
+        return statistics.median(times)
+
+    reference = measure(stages[:20], False) * 44 / 20
+    inline = measure(stages, False)
+    ahead = measure(stages, True)
+    print(f"4576 MiB ms/step: resident_scaled={reference:.3f} inline={inline:.3f} prefetch={ahead:.3f}")
 
 
 @pytest.mark.parametrize("arch", ["v73", "v79"])
@@ -228,3 +232,6 @@ def test_stage_mapper_on_host(tmp_path, arch):
             if mode == "inline" and fault == "create":
                 continue
             subprocess.run([str(exe), mode, fault], check=True, timeout=5)
+        if arch == "v73":
+            for fault in ("none", "first", "next", "kernel", "cache", "invalidate", "unmap", "iova_timeout"):
+                subprocess.run([str(exe), mode, fault, "recycle"], check=True, timeout=5)

@@ -18,15 +18,26 @@ typedef uint64_t remote_handle64;
 #define MAX_BUFFERS 4
 static int g_processes;
 static remote_handle64 g_handles[MAX_PROCESSES];
-static uint32_t turn_storage[64];
+static uint32_t turn_storage[1024];
 static uint8_t *g_turn = (uint8_t *)turn_storage;
 static int g_turn_fd = 99;
 static int64_t g_last_run_ns;
 static struct {
   void *ptr;
   int fd;
-  unsigned procs;
+  unsigned procs, held, retired;
+  int recycle;
+  uint64_t size;
 } g_buffers[MAX_BUFFERS];
+// Legacy resident pipelines must never enter the IOVA service.
+#define CDSP1_DOMAIN_ID 4
+#define FASTRPC_MAP_FD_DELAYED 1
+#define fastrpc_mmap(domain, fd, ptr, off, size, flags)                        \
+  ((void)(ptr), abort(), -1)
+#define fastrpc_munmap(...) (abort(), -1)
+static struct {
+  int domain;
+} g_placement[MAX_PROCESSES];
 static int fail_sync, sync_calls, replies, reply_status, allocations, frees;
 static int injected[MAX_PROCESSES];
 static atomic_int launched;

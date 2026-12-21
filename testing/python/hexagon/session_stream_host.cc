@@ -2,6 +2,7 @@
 #define TL_TEST_STREAM
 #include "session_dispatch_host.cc"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -22,7 +23,8 @@ static uint8_t *mapped[4];
 static uint8_t backing[4] = {0, 2, 0, 11}, cached[4];
 static int invalidations[4];
 static int maps[4], live, peak, flushes, unmaps, calls;
-static bool cleaned, ahead;
+static bool cleaned, ahead, recycling;
+static bool granted[4];
 static std::atomic<int> speculative;
 static std::thread::id caller;
 static std::vector<int> seen;
@@ -31,6 +33,7 @@ static void *map_page(void *base, int bytes, int prot, int flags, int fd,
                       int offset) {
   assert(!base && bytes == 256 && prot == 3 && !flags && !offset);
   assert(fd > 0 && fd < 4 && !mapped[fd]);
+  assert(!recycling || granted[fd]);
   bool helper = std::this_thread::get_id() != caller;
   assert(!helper || ahead);
   if ((failure == "first" && fd == 1) || (failure == "next" && fd == 2)) {
@@ -94,7 +97,7 @@ static int unmap_page(void *ptr, int bytes) {
 #define HAP_munmap unmap_page
 #endif
 
-static uint32_t turn[64];
+alignas(128) static uint32_t turn[1024];
 static uint8_t *tl_session_address(int fd) {
   assert(fd == 9);
   return (uint8_t *)turn;
@@ -102,8 +105,20 @@ static uint8_t *tl_session_address(int fd) {
 #define TL_TURN_FAILED UINT32_MAX
 static uint32_t tl_turn_read(volatile uint32_t *word) { return *word; }
 static uint64_t ticks;
-static uint64_t HAP_perf_get_qtimer_count() { return ticks; }
-static void qurt_sleep(int) { ticks += 19200000; }
+static uint64_t HAP_perf_get_qtimer_count() {
+  if (!recycling || failure == "iova_timeout")
+    return ticks;
+  using namespace std::chrono;
+  return duration_cast<microseconds>(steady_clock::now().time_since_epoch())
+             .count() *
+         19;
+}
+static void qurt_sleep(int) {
+  if (!recycling || failure == "iova_timeout")
+    ticks += 19200000;
+  else
+    std::this_thread::yield();
+}
 // GENERATED_WAIT
 static int tl_turn_wait(volatile uint32_t *word, uint32_t mine,
                         volatile uint32_t *cancel, bool bounded) {
@@ -128,16 +143,50 @@ static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
   ++calls;
   // Force real overlap. The first map of fd 2 must finish while this
   // invocation still owns the execution resources.
-  if (ahead && calls == 1 && failure != "budget")
-    while (!speculative.load())
+  if (ahead && calls == 1 && failure != "budget") {
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!speculative.load()) {
+      assert(std::chrono::steady_clock::now() < until);
       std::this_thread::yield();
+    }
+  }
   return failure == "kernel" ? 3 : 0;
 }
 
 // GENERATED_STREAM
 
+// Emulate Linux acknowledgements. The service cannot see a retire
+// until HAP_munmap succeeds, even after a failed cache operation.
+static std::atomic<bool> stop;
+static int grants, drops;
+static void serve() {
+  auto *line = turn + 128;
+  auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  unsigned seen = 0;
+  while (!stop.load()) {
+    assert(std::chrono::steady_clock::now() < until);
+    unsigned ticket = tl_gang::load(line);
+    if (ticket == seen) {
+      std::this_thread::yield();
+      continue;
+    }
+    assert(ticket == ++seen);
+    int32_t request = (int32_t)line[1];
+    int fd = request < 0 ? ~request : request;
+    assert(fd >= 1 && fd <= 3 && !mapped[fd]);
+    assert(granted[fd] == (request < 0));
+    granted[fd] = request >= 0;
+    if (granted[fd])
+      ++grants;
+    else
+      ++drops;
+    assert(grants - drops <= 2);
+    tl_gang::publish(line + 64, ticket);
+  }
+}
+
 int main(int argc, char **argv) {
-  assert(argc == 3);
+  recycling = argc == 4;
   caller = std::this_thread::get_id();
   caller_stack = 16 * 1024; // execute through the persistent worker
   ahead = std::string(argv[1]) == "ahead";
@@ -153,12 +202,31 @@ int main(int argc, char **argv) {
                                      TL_SCALAR, fd, 0, TL_STEP, 17, 0});
     index += index == 0 ? 2 : 1; // another process owns turn 1
   }
-  bool single = failure == "single";
+  std::thread service;
+  if (recycling) {
+    schedule.insert(schedule.begin(), {9, 0});
+    if (failure != "iova_timeout")
+      service = std::thread(serve);
+  }
+  bool single = recycling || failure == "single";
   int rc = tl_session_stages(schedule.data(), schedule.size(), 2, 5,
                              single ? -1 : 9, failure == "budget" ? 255 : 512,
-                             ahead | (failure == "timeout" ? 2 : 0));
+                             ahead | (failure == "timeout" ? 2 : 0) |
+                                 (recycling ? TL_RECYCLE_IOVA : 0));
+  if (service.joinable()) {
+    stop = true;
+    service.join();
+    assert(grants == drops + (failure == "first" || failure == "next"));
+  }
   assert(!live && peak <= 2 && !resources_live);
-  if (failure == "none" || single) {
+  if (recycling) {
+    if (failure == "none")
+      assert(!rc && calls == 8 && grants == 6 && drops == 6);
+    else if (failure == "iova_timeout")
+      assert(rc && !calls && ticks >= 5 * 19200000ULL && turn[160] == 1);
+    else
+      assert(rc);
+  } else if (failure == "none" || single) {
     assert(!rc && calls == 8 && flushes == 2);
     assert(maps[1] == 2 && maps[2] == 2 && maps[3] == 2);
     assert(speculative == (ahead ? 5 : 0));

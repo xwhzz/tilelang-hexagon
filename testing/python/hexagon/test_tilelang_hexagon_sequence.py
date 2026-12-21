@@ -149,7 +149,7 @@ def agent(native_agent, request):
         instance.close()
         error = proc.stderr.read().decode()
         proc.stderr.close()
-        assert proc.returncode == (124 if fault == "HUNG_RPC" else 0), error
+        assert proc.returncode == (124 if fault in ("HUNG_RPC", "HUNG_IOVA") else 0), error
         assert "ERROR:" not in error and "runtime error:" not in error, error
 
 
@@ -879,3 +879,87 @@ def test_gang_stuck_driver_exits_without_freeing_live_arguments(agent, monkeypat
     assert agent._closed and agent._proc.returncode == 124
     trace = agent._proc.stderr.read().decode()
     assert "FastRPC did not return after abort" in trace and "unmap " not in trace
+
+
+@pytest.mark.parametrize("budget", [0, -1, 1 << 32, True, 3.5])
+def test_bad_iova_budget_fails_before_build(budget):
+    with pytest.raises(ValueError, match="iova_budget"):
+        session.Session.of_lowered([], iova_budget=budget)
+
+
+@pytest.mark.parametrize("agent", [[4, 3, 4]], indirect=True)
+def test_iova_recycling_across_gangs_and_rings(agent):
+    agent._recycle_iova = True
+    agent.iova_budget = 8192
+    k = agent.kernels[0]
+    weight = agent.buffer(4096, streamed=True)
+    weight.at(128).write(b"updated")
+    a, b, c = ((k, p, [weight.at(128), agent.STEP]) for p in range(3))
+    agent.pipeline([a, [b, c]], 2)
+    agent.pipeline([agent.Stage([a, b], 2), c], 1, prefetch=False)
+    weight.free()
+    # Reusing the logical id must not inherit a previous registration.
+    never = agent.buffer(4096, streamed=True)
+    assert never.id == weight.id
+    never.free()
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    # One fd in three PDs. Only actual map requests register it.
+    maps = [line.split() for line in trace if line.startswith("map ") and line.endswith(" 1")]
+    assert len(maps) == 9 and len({row[1] for row in maps}) == 1
+    for domain in (4, 3, 4 | 1 << 16):
+        assert trace.count(f"unmap {maps[0][1]} {domain}") == 3
+
+
+@pytest.mark.parametrize("agent", [2], indirect=True)
+def test_streamed_iova_validation(agent):
+    agent._recycle_iova = True
+    agent.iova_budget = 8192
+    a = agent.buffer(4097, streamed=True).at(128, 128)
+    b = agent.buffer(128, streamed=True)
+    mid = agent.buffer(128)
+    k = agent.kernels[0]
+
+    def stage(buf, p=0):
+        return k, p, [buf, agent.STEP]
+
+    # Alias the same whole fd, with a nonstreamed gap before the other.
+    plan = [stage(a), stage(a), stage(mid), stage(b)]
+    agent.pipeline(plan, 1)
+    with pytest.raises(ValueError, match="12288 streamed IOVA"):
+        agent.pipeline(plan, 2)  # wrap
+    with pytest.raises(ValueError, match="12288 streamed IOVA"):
+        agent.pipeline([stage(a), stage(b, 1)], 1)  # same domain
+    agent.pipeline([stage(b), stage(b, 1)], 2)  # reuse after local validation errors
+
+
+@pytest.mark.parametrize("agent", [(1, "IOVA_REGISTER"), (1, "IOVA_RETIRE"), (1, "IOVA_NO_MAP")], indirect=True)
+def test_recycle_driver_error_closes_session(agent):
+    agent._recycle_iova = True
+    weight = agent.buffer(128, streamed=True)
+    with pytest.raises(RuntimeError, match="mapping or RPC failed"):
+        agent.pipeline([(agent.kernels[0], 0, [weight, 1])], 1)
+    assert agent._closed
+
+
+@pytest.mark.parametrize("agent", [(1, "HUNG_IOVA")], indirect=True)
+def test_stalled_iova_service_exits_without_freeing_live_request(agent, monkeypatch):
+    agent._recycle_iova = True
+    monkeypatch.setattr(session, "CALL_TIMEOUT", 6.1)
+    agent._sock.settimeout(8)
+    weight = agent.buffer(128, streamed=True)
+    with pytest.raises(RuntimeError, match="DSP state unknown"):
+        agent.pipeline([(agent.kernels[0], 0, [weight, 1])], 1)
+    assert agent._closed and agent._proc.returncode == 124
+
+
+@pytest.mark.parametrize("agent", [(1, 0), (1, 1), ([4, 3], 2)], indirect=True)
+def test_partial_iova_thread_launch_starts_no_rpc(agent):
+    agent._recycle_iova = True
+    weight = agent.buffer(128, streamed=True)
+    plan = [(agent.kernels[0], p, [weight, 1]) for p in range(agent.processes)]
+    with pytest.raises(session._KernelError):
+        agent.pipeline(plan, 1)
+    assert weight.read(4) == bytes(4)
+    agent.close()
+    assert not any(line.startswith("map ") and line.endswith(" 1") for line in agent._proc.stderr.read().decode().splitlines())

@@ -55,9 +55,9 @@ static void probe_run(struct stage *s) {
     return;
   }
   if (g_processes != 1 || g_domains[0] != 3 || s->stages != 2 ||
-      s->steps != 1 || s->prefetch || !g_buffers[0].ptr ||
-      g_buffers[0].streamed || g_buffers[0].size != 4096 ||
-      !g_buffers[1].streamed || g_buffers[1].size != (64u << 20)) {
+      s->steps != 1 || s->flags || !g_buffers[0].ptr || g_buffers[0].streamed ||
+      g_buffers[0].size != 4096 || !g_buffers[1].streamed ||
+      !g_buffers[1].size || g_buffers[1].size > (512u << 20)) {
     s->result = AEE_EBADPARM;
     return;
   }

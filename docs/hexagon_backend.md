@@ -491,8 +491,9 @@ barrier and does not release resources or drain DMA. See the
     bytes back and drops them, so a dirty line a kernel left cannot overwrite the
     host's bytes later; before a host read, it writes them back.
   - **Streamed buffers.** `s.buffer(nbytes, streamed=True)` allocates the same
-    zeroed, uncached rpcmem. It registers the fd once per named process with
-    `FASTRPC_MAP_FD_DELAYED`. Use it in `s.pipeline` stages. Ordinary kernel calls
+    zeroed, uncached rpcmem. Android registers each fd once per named process
+    with `FASTRPC_MAP_FD_DELAYED`. Linux v73 registers it on demand.
+    Use it in `s.pipeline` stages. Ordinary kernel calls
     and sequence Runs require resident buffers. Host reads, writes and file loads
     work between calls. Streamed weights are read-only on the DSP by default.
     Set `writable=True` for streamed outputs and in-place updates, including
@@ -518,9 +519,28 @@ barrier and does not release resources or drain DMA. See the
     Set `prefetch=False` on the Session or an individual pipeline to map inline.
     Both modes use the same budget. After workers and DMA complete, the process
     retires unneeded mappings. A failed map ends the pipeline and closes the
-    Session. On the SA8650 BSP, DSP unmapping can leave the IOVA allocated
-    until host unregister. A small VA budget alone cannot make a large set of
-    streamed fds fit that board's IOVA space.
+    Session.
+  - **SA8650 IOVA recycling.** On Linux v73, the BSP retains an I/O virtual
+    address (IOVA) after `HAP_munmap`. Each process requests a delayed
+    registration from the agent just before mapping a streamed fd. The
+    agent releases it with `fastrpc_munmap` only after the DSP confirms
+    successful unmap. Unused allocations need no driver registration.
+    The process can run its next kernel during release. Its next map
+    waits for the release and registration acknowledgements. In prefetch
+    mode the helper does this work for the next stage. Each acknowledgement
+    has a five-second DSP deadline. The agent drains the last requests
+    before replying, including their cost in `last_run_seconds()`.
+  - **SA8650 IOVA budget.** Both Session constructors accept `iova_budget`
+    in bytes (default 3 GiB per domain) for streamed buffers on Linux v73.
+    The host rounds each whole allocation up to 4 KiB, takes the largest
+    adjacent union per process, and sums those peaks by domain. A pending
+    release still counts until the agent confirms it. Views share a charge
+    within a process. Separate PDs each count the allocation. For example,
+    a 44-stage run with 104 MiB weights in one process can use
+    `streamed_budget=208 << 20, iova_budget=208 << 20` when each stage
+    streams one weight. Leave additional space for resident buffers,
+    other Sessions and runtime mappings. Fragmentation or other users of
+    the context bank can still cause a mapping failure.
   - **Arguments.** Each parameter takes, per call, a `DeviceBuffer`, a tensor (copied
     inline), or a by-value int32, uint32 or float32 scalar. A uint32 argument accepts Python
     integers from 0 through 2³² − 1. The host converts a Python coefficient

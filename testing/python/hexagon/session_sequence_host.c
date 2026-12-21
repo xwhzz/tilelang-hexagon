@@ -23,7 +23,7 @@ struct allocation {
       *dirty[MAX_PROCESSES];
   size_t size, lines;
   int fd;
-  int mapped[MAX_PROCESSES], delayed[MAX_PROCESSES];
+  int mapped[MAX_PROCESSES], delayed[MAX_PROCESSES], recycle[MAX_PROCESSES];
 };
 static struct allocation memory[1024];
 static int next_fd = 100, runs, acquires, releases, lease, sync_failure;
@@ -107,6 +107,16 @@ int fastrpc_mmap(int d, int fd, void *p, int offset, uint64_t n, int flags) {
   assert(m && m->host == p && m->size == n && !offset && !m->mapped[i]);
   if (fd == g_turn_fd && i == 1 && getenv("TL_TEST_FAIL_TURN_MAP"))
     return -1;
+  if (m->recycle[i]) {
+    assert(flags == FASTRPC_MAP_FD_DELAYED);
+    if (getenv("TL_TEST_IOVA_REGISTER"))
+      return -1;
+    if (getenv("TL_TEST_HUNG_IOVA")) {
+      struct timespec delay = {10, 0};
+      nanosleep(&delay, NULL);
+      abort();
+    }
+  }
   TRACE("map %d %d %d\n", fd, d, flags);
   m->mapped[i] = 1;
   m->delayed[i] = flags == FASTRPC_MAP_FD_DELAYED;
@@ -116,6 +126,8 @@ int fastrpc_munmap(int d, int fd, void *p, uint64_t n) {
   assert(by_fd(fd)->host == p && by_fd(fd)->size == n);
   int i = process_for(d);
   assert(by_fd(fd)->mapped[i] && by_fd(fd)->delayed[i] != 2);
+  if (by_fd(fd)->recycle[i] && getenv("TL_TEST_IOVA_RETIRE"))
+    return -1; // one failure, then cleanup after descriptor release
   TRACE("unmap %d %d\n", fd, d);
   by_fd(fd)->mapped[i] = 0;
   return 0;
@@ -133,12 +145,26 @@ int seq_test_close(remote_handle64 h) {
   TRACE("close %d\n", (int)h);
   assert(!lease && acquires == releases);
   assert(threads_created == threads_joined);
+  if (getenv("TL_TEST_IOVA_NO_MAP")) {
+    // Driver registration succeeded but HAP_mmap failed. Verify the
+    // untouched driver entry stays alive until process teardown, then
+    // model kernel reclamation here for the native harness.
+    struct allocation *m = by_fd(g_buffers[0].fd);
+    assert(m && m->host && m->mapped[h] && m->delayed[h]);
+    assert(!m->recycle[h] && !g_buffers[0].retired);
+    m->mapped[h] = 0;
+    rpcmem_free(m->host);
+  }
   for (int i = 0; i < 1024; ++i)
     assert(!memory[i].host);
   return getenv("TL_TEST_CLOSE_ERROR") ? 0x1005 : 0;
 }
 int seq_test_release(remote_handle64 h, int32_t fd) {
   struct allocation *m = by_fd(fd);
+  if (m && m->recycle[h]) {
+    m->recycle[h] = 0;
+    return 0;
+  }
   assert(m && m->mapped[h]);
   if (m->delayed[h]) {
     assert(m->delayed[h] == 2);
@@ -150,10 +176,32 @@ int seq_test_release(remote_handle64 h, int32_t fd) {
 int seq_test_stream(remote_handle64 h, int32_t fd, uint32_t bytes,
                     int32_t writable) {
   struct allocation *m = by_fd(fd);
+  if (m && !m->mapped[h]) {
+    assert(!m->recycle[h] && m->size == bytes);
+    m->recycle[h] = 1;
+    return 0;
+  }
   assert(m && m->delayed[h] == 1 && m->size == bytes);
   assert(writable == 0 || writable == 1);
   m->delayed[h] = 2;
   return 0;
+}
+
+// Model the two DSP requests around a successful full map/unmap. The
+// native mapper harness exercises the other side of this exchange.
+static int exchange_iova(uint32_t *line, int fd) {
+  uint32_t ticket = __atomic_load_n(line, __ATOMIC_RELAXED) + 1;
+  line[1] = (uint32_t)fd;
+  __atomic_store_n(line, ticket, __ATOMIC_RELEASE);
+  struct timespec delay = {0, 50000};
+  for (int i = 0; i < 20000; ++i) {
+    if (__atomic_load_n(line + 32, __ATOMIC_ACQUIRE))
+      return -1;
+    if (__atomic_load_n(line + 64, __ATOMIC_ACQUIRE) == ticket)
+      return __atomic_load_n(line + 65, __ATOMIC_ACQUIRE) ? -1 : 0;
+    nanosleep(&delay, NULL);
+  }
+  abort();
 }
 
 // Validate grouped RPC framing here. The skel test exercises the actual
@@ -162,6 +210,15 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
                     int32_t steps, int32_t total, int32_t turn, uint32_t budget,
                     int32_t flags) {
   assert(steps >= 0 && budget > 0);
+  uint32_t *channel = NULL;
+  if (flags & 16) {
+    assert(schedule[0] == g_turn_fd && schedule[1] == h && words >= 5);
+    channel = (uint32_t *)g_turn + 128 + h * 96;
+    assert(!channel[0] && !channel[32] && !channel[64]);
+    schedule += 2;
+    words -= 2;
+    flags &= ~16;
+  }
   if (flags & 4) {
     struct allocation *page = by_fd(turn);
     int rank = g_placement[h].domain == 4;
@@ -186,7 +243,8 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
     words -= 2 * total;
     schedule += 2 * total;
   } else {
-    assert((flags & ~1) == (g_multiple_domains && turn >= 0 ? 2 : 0));
+    assert((flags & ~1) ==
+           (channel || (g_multiple_domains && turn >= 0) ? 2 : 0));
     assert(turn == -1 || turn == g_turn_fd);
   }
   if (getenv("TL_TEST_TURN_TIMEOUT"))
@@ -198,7 +256,21 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
     assert(s[0] > last && s[0] < total && s[2] == 2);
     last = s[0];
     struct allocation *m = by_fd(s[4]);
-    assert(m && m->mapped[h] && m->delayed[h] == (s[3] == 6 ? 2 : 0));
+    if (channel && s[3] == 6) {
+      assert(m && m->recycle[h] && !m->mapped[h]);
+      for (int k = 0; k < steps; ++k) {
+        if (exchange_iova(channel, m->fd))
+          return AEE_EBADPARM;
+        assert(m->mapped[h] && m->delayed[h]);
+        if (getenv("TL_TEST_IOVA_NO_MAP"))
+          return AEE_EBADPARM;
+        if (exchange_iova(channel, ~m->fd))
+          return AEE_EBADPARM;
+        assert(!m->mapped[h]);
+      }
+    } else {
+      assert(m && m->mapped[h] && m->delayed[h] == (s[3] == 6 ? 2 : 0));
+    }
     assert(s[6] == 3 || s[6] == 4);
     if (s[1] == 1)
       return AEE_EBADPARM;
@@ -222,6 +294,10 @@ int seq_test_sync(remote_handle64 h, int32_t fd, uint32_t off, uint32_t size,
   if (sync_failure && --sync_failure == 0)
     return (int)0x80000073u;
   struct allocation *m = by_fd(fd);
+  if (m && m->recycle[h]) {
+    assert(!m->mapped[h] && !writeback && off + size <= m->size);
+    return 0;
+  }
   assert(m && m->mapped[h]);
   TRACE("sync %d %d %d\n", fd, p, writeback);
   if (m->delayed[h]) {
