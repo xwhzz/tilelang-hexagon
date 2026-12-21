@@ -99,9 +99,11 @@ These are the decisions that keep the adaptation small and the code navigable.
   the one it is called on. Each process caches its own lines of a buffer, so data
   that crosses processes moves by DMA (`T.annotate_dma_only`). `Session.pipeline`
   runs ordered stages with one FastRPC call per participating process. The
-  processes pass a turn word on the DSP. Within one cDSP this costs 0.2 µs a turn
-  and a FastRPC call costs about 300 µs. When VTCM changes hands, the resource
-  manager zeroes it in about 72 µs for the 8 MiB on a v79, and this
+  processes pass a turn word on the DSP. Within one cDSP a handoff during
+  polling costs about 0.2 µs. After 512 misses the waiter requests the QuRT
+  minimum sleep (100 µs) between polls to leave hardware threads available
+  to the running stage. A FastRPC call costs about 300 µs. When VTCM changes
+  hands, the resource manager zeroes it in about 72 µs for the 8 MiB on a v79, and this
   firmware does not let a client turn the zeroing off. `build.py`/`env.py`
   drive the Hexagon SDK build, and `fastrpc.py` holds the pieces of a project the
   skels share. `adapter.py` is `tilelang.compile`'s: on both Android and Linux, a

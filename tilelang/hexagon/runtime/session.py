@@ -346,7 +346,9 @@ static void tl_turn_write(volatile uint32_t* t, uint32_t v) {{
 // then sleep between looks, so that a waiting process leaves the HW threads to
 // the one that runs. 0, or nonzero when a stage failed.
 #define TL_TURN_SPINS 512
-#define TL_TURN_SLEEP_US 20
+// QuRT sleep timers start at 100 us. Shorter requests can return immediately,
+// letting idle PDs starve the active PD's workers at grid checkpoints.
+#define TL_TURN_SLEEP_US QURT_TIMER_MIN_DURATION
 #define TL_TURN_TIMEOUT -2
 static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* abort = nullptr, bool bounded = false) {{
   // A broken cross-cDSP handoff must not leave a PD polling indefinitely.

@@ -113,13 +113,37 @@ static uint64_t HAP_perf_get_qtimer_count() {
              .count() *
          19;
 }
-static void qurt_sleep(int) {
+#define QURT_TIMER_MIN_DURATION 100uL
+static volatile uint32_t *publish_on_sleep;
+static int sleeps;
+static void qurt_sleep(int us) {
+  if (publish_on_sleep) {
+    // A sub-minimum request can return without yielding to the peer.
+    assert(us == QURT_TIMER_MIN_DURATION);
+    ++sleeps;
+    assert(sleeps <= 2);
+    if (sleeps == 2)
+      *publish_on_sleep = 1;
+    return;
+  }
   if (!recycling || failure == "iova_timeout")
     ticks += 19200000;
   else
     std::this_thread::yield();
 }
 // GENERATED_WAIT
+static void check_turn_wait() {
+  volatile uint32_t word = 0, cancel = 0;
+  publish_on_sleep = &word;
+  assert(test_wait(&word, 0) == 0 && sleeps == 0);
+  assert(test_wait(&word, 1) == 0 && sleeps == 2);
+  sleeps = 0;
+  publish_on_sleep = &cancel;
+  assert(test_wait(&word, 2, &cancel, true) == -1 && sleeps == 2);
+  word = TL_TURN_FAILED;
+  assert(test_wait(&word, 2) == -1 && sleeps == 2);
+  publish_on_sleep = nullptr;
+}
 static int tl_turn_wait(volatile uint32_t *word, uint32_t mine,
                         volatile uint32_t *cancel, bool bounded) {
   assert(word == turn && cancel == turn + 32);
@@ -186,6 +210,7 @@ static void serve() {
 }
 
 int main(int argc, char **argv) {
+  check_turn_wait();
   recycling = argc == 4;
   caller = std::this_thread::get_id();
   caller_stack = 16 * 1024; // execute through the persistent worker
@@ -251,7 +276,7 @@ int main(int argc, char **argv) {
            invalidations[3] == 2);
   } else if (failure == "timeout") {
     assert(rc == TL_STAGE_TIMEOUT && calls == 1 && turn[32] == 1);
-    assert(ticks >= 30 * 19200000ULL);
+    assert(ticks == 30 * 19200000ULL);
   } else if (failure == "peer") {
     assert(rc == TL_STAGE_GAVE_UP && calls == 1);
   } else {
