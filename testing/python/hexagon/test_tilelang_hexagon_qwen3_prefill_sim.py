@@ -136,6 +136,7 @@ def test_gate_and_six_slice_down(arch, tmp_path):
                 residual=T.alloc_shared((64, 64), "float32"),
                 x=X,
                 x_base=64,
+                tp=True,
                 d_col=64,
                 f_col=64,
                 hid=Hid,

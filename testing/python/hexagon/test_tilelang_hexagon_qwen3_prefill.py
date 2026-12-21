@@ -143,6 +143,20 @@ def test_prefill_8b_placements():
         assert max(plan.check()) <= plan.budget
 
 
+@pytest.mark.parametrize("slots", [1, 2])
+def test_staged_prefill_signature(slots):
+    c = _wide(36)
+    fn = pp.make_prefill(c, _shapes(c), 512, 4096, 4096, range(18), workers=4, slots=slots)
+    # Strict and overlapped steps both pass 24 buffers followed by three
+    # scalars. Only a TP gang inserts a control page and rank after tokens.
+    assert len(fn.params) == 27 and len(fn.buffer_map) == 24
+    assert fn.buffer_map[fn.params[-4]].name == "tokens"
+    assert [p.name for p in fn.params[-3:]] == ["pos0", "n", "batch"]
+    script = fn.script()
+    assert "tl_gang_" not in script
+    assert not re.search(r"T\.And\([^\n]+, T\.bool\(True\)\)", script)
+
+
 @pytest.mark.parametrize("start", [0, 18])
 def test_overlap_residual_dma(start):
     c = _wide(36)

@@ -262,10 +262,13 @@ def gate_chunk(bf, row, col):
     store_hidden(bf, out, row, bf.f_col + col, R)
 
 
-def ready(bf):
+def ready(bf, active=True):
     # On cancellation skip the dependent DMAs and compute. All workers
     # must still reach the same cooperative checkpoints, including idle ones.
-    return T.call_extern("int32", "tl_gang_ok") != 0 if bf.tp else True
+    if not bf.tp:
+        return active
+    ok = T.call_extern("int32", "tl_gang_ok") != 0
+    return ok if active is True else T.And(active, ok)
 
 
 @T.macro
@@ -274,7 +277,7 @@ def gate_up(bf, W, S, layer, valid):
     nw = bf.plan.workers
     for wave in T.serial(T.ceildiv(F // B, nw)):
         col = (wave * nw + bf.worker) * B
-        if col < F and ready(bf):
+        if ready(bf, col < F):
             project(bf, W, S, layer, 0, T.min(col, F - B), F, bf.plan.parts, valid, gate_chunk, ())
         if wave % 4 == 3:
             T.sync_grid()
@@ -287,7 +290,9 @@ def add_chunk(bf, row, col, step, down: bool):
     acc = bf.acc
     x = bf.residual
     x_row = bf.x_base + row
-    x_col = bf.d_col + col
+    # A plain alias renames the original TIR variable. Keep the staged
+    # kernel's column and embedding indices unchanged outside TP.
+    x_col = bf.d_col + col if bf.tp else T.meta_var(col)
     last = step == bf.plan.passes - 1 if down else True
     parts = bf.plan.pair if down else bf.plan.parts
     if down and step > 0:
@@ -327,7 +332,7 @@ def residual_columns(bf, W, S, layer, valid, step, down: bool):
     parts = bf.plan.pair if down else bf.plan.parts
     for wave in T.serial(T.ceildiv(D // B, nw)):
         col = (wave * nw + bf.worker) * B
-        if col < D and ready(bf):
+        if ready(bf, col < D):
             project(bf, W, S, layer, step * parts, T.min(col, D - B), 0, parts, valid, add_chunk, (step, down))
         if wave % 8 == 7:
             T.sync_grid()
@@ -410,7 +415,7 @@ def qkv(bf, W, S, layer, valid, base, io):
     nw = bf.plan.workers
     for wave in T.serial(T.ceildiv(heads, nw)):
         head = wave * nw + bf.worker
-        if head < heads and ready(bf):
+        if ready(bf, head < heads):
             project(bf, W, S, layer, 0, head * HD, B, bf.plan.parts, valid, head_chunk, (io, layer, base, valid))
         if wave % 4 == 3:
             T.sync_grid()
@@ -474,7 +479,7 @@ def flash(bf, io, fa, layer, base, valid, group: int, heads: int, max_pos: int):
         job = wave * nw + T.if_then_else(wave % 2 == 0, bf.worker, nw - 1 - bf.worker)
         row = T.min(T.max(tiles - 1 - job // heads, 0), bf.plan.tb // ATT - 1) * ATT
         kvh = job % heads
-        active = job < heads * tiles and ready(bf)
+        active = ready(bf, job < heads * tiles)
         blocks = T.ceildiv(base + T.min(valid, row + ATT), KEYS)
         if active:
             for h in T.serial(group):
@@ -623,7 +628,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
                     shard = sh["embed"][0]
                     owner = token // shard == member if tp else True
                     if owner:
-                        local = token % shard if tp else token
+                        local = token % shard if tp else T.meta_var(token)
                         T.copy(embed[local, :], ew)
                         for k in T.Parallel(D):
                             erow[k] = T.Cast("float32", ew[k]) * embed_s[local]
