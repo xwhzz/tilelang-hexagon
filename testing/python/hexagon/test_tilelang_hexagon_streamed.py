@@ -217,6 +217,13 @@ def test_stage_mapper_on_host(tmp_path, arch):
         for fault in (
             "none",
             "single",
+            "range",
+            "range_bad",
+            "range_keep",
+            "range_duplicate",
+            "range_peer",
+            "range_error",
+            "range_kernel",
             "first",
             "next",
             "kernel",

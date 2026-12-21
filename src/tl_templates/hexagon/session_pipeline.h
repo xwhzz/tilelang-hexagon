@@ -2,6 +2,7 @@
 // and turn helpers. One pipeline RPC owns this PD's table until it returns.
 #pragma once
 #include <tl_templates/hexagon/gang.h>
+#include <tl_templates/hexagon/stream_access.h>
 
 struct tl_stream_buffer {
   int fd;
@@ -11,12 +12,13 @@ struct tl_stream_buffer {
   // HAP_munmap can leave clean lines in the DSP cache. Coalesce host
   // modifications while unmapped, then invalidate once at the next VA.
   uint32_t begin, end;
+  bool retained = false;
 
   AEEResult host_write(uint32_t offset, uint32_t bytes) {
     if (base || offset > size || bytes > size - offset)
       return AEE_EBADPARM;
-    // Writable mappings already flush and invalidate on every retirement.
-    if (bytes && !writable) {
+    // A bounded retirement can leave clean lines outside the touched tiles.
+    if (bytes) {
       if (offset < begin)
         begin = offset;
       if (offset + bytes > end)
@@ -57,14 +59,32 @@ static AEEResult tl_stream_register(int fd, uint32_t size, int writable) {
   return AEE_SUCCESS;
 }
 
+// The default and all failure paths cover the entire allocation. An access
+// declaration applies only to a single successful use of this mapping.
+static bool tl_stream_flush(tl_stream_buffer &b, const tl_stream_access *a) {
+  auto clean = [&](uint32_t offset, uint32_t bytes) {
+    return qurt_mem_cache_clean((qurt_addr_t)(b.base + offset), bytes,
+                                QURT_MEM_CACHE_FLUSH_INVALIDATE,
+                                QURT_MEM_DCACHE) == QURT_EOK;
+  };
+  if (!a || b.retained || !a->stride || b.size % a->stride || !a->bytes ||
+      a->offset >= a->stride || a->bytes > a->stride - a->offset)
+    return clean(0, b.size);
+  for (uint32_t pos = 0; pos < b.size; pos += a->stride)
+    if (!clean(pos + a->offset, a->bytes)) {
+      clean(0, b.size); // Best effort before unmapping. Still fail the call.
+      return false;
+    }
+  return true;
+}
+
 // Drop exactly the registration acquired at offset zero, even on error.
 // A failed unmap remains visible to release/close for final cleanup.
-static bool tl_stream_drop(tl_stream_buffer &b) {
+static bool tl_stream_drop(tl_stream_buffer &b,
+                           const tl_stream_access *access = nullptr) {
   if (!b.base)
     return true;
-  bool ok = !b.writable || qurt_mem_cache_clean((qurt_addr_t)b.base, b.size,
-                                                QURT_MEM_CACHE_FLUSH_INVALIDATE,
-                                                QURT_MEM_DCACHE) == QURT_EOK;
+  bool ok = !b.writable || tl_stream_flush(b, access);
 #if __HEXAGON_ARCH__ >= 79
   if (HAP_munmap2(b.base, b.size))
 #else
@@ -149,6 +169,7 @@ struct tl_stage_maps {
       if (!base || base == (void *)-1)
         return false;
       b->base = (uint8_t *)base;
+      b->retained = false;
       used += b->size;
       // Account first so a failed invalidate follows normal map cleanup.
       if (!b->invalidate())
@@ -159,13 +180,20 @@ struct tl_stage_maps {
 
   // Keep only next-use mappings. Publish writable data across process
   // boundaries even if this PD needs the buffer again on its next turn.
-  bool retire(tl_stage next, tl_stage handoff = {}) {
+  bool retire(tl_stage next, tl_stage handoff = {}, tl_stage current = {},
+              tl_stream_access_list accesses = {}) {
     bool ok = true;
     for (int i = 0; i < tl_stream_count; ++i) {
       auto &b = tl_stream_buffers[i];
-      if (!b.base || (next.uses(b.fd) && !(b.writable && handoff.uses(b.fd))))
+      if (!b.base)
         continue;
-      if (!tl_stream_drop(b))
+      if (next.uses(b.fd) && !(b.writable && handoff.uses(b.fd))) {
+        // A speculative map of next has not been used by current.
+        if (b.writable && current.uses(b.fd))
+          b.retained = true;
+        continue;
+      }
+      if (!tl_stream_drop(b, accesses.find(b.base)))
         ok = false;
       if (!b.base) {
         used -= b.size;
@@ -473,6 +501,7 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
   tl_stage_turns turns{word, (uint32_t)total,
                        (flags & TL_BOUND_TURN_WAIT) != 0};
   tl_stage_mapper mapper{maps};
+  tl_stream_access ranges[TL_STAGE_PARAMS];
   AEEResult rc = AEE_SUCCESS;
   for (int step = 0; !rc && step < steps; ++step) {
     for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
@@ -483,12 +512,17 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       tl_stage next{s.arg(s.count())};
       if (next.words == end)
         next.words = step + 1 < steps ? schedule : nullptr;
+      if (!word)
+        tl_stream_accesses = {ranges, 0, TL_STAGE_PARAMS};
       rc = tl_stage_run(s, next, step, mapper, (flags & 1) != 0);
+      auto accesses = tl_stream_accesses;
+      tl_stream_accesses = {};
       // Dispatch has joined workers and drained their DMA contexts. The
       // mapper is idle, including on kernel and speculative map failures.
       // Advanced schedules may have a peer even at the same index.
       bool handoff = advanced || turns.handoff(s, next);
-      if (!maps.retire(rc ? tl_stage{} : next, handoff ? s : tl_stage{}))
+      if (!maps.retire(rc ? tl_stage{} : next, handoff ? s : tl_stage{}, s,
+                       rc ? tl_stream_access_list{} : accesses))
         rc = AEE_EFAILED;
       if (advanced)
         rc = edges.finish(step, s.index(), rc);

@@ -266,6 +266,7 @@ def _skel_headers(iface: str) -> str:
         f'#include "{iface}.h"\n\n'
         + fastrpc.SKEL_INCLUDES
         + "#include <tl_templates/hexagon/worker_capacity.h>\n#include <tl_templates/hexagon/gang.h>\n"
+        + "#include <tl_templates/hexagon/stream_access.h>\n"
     )
 
 

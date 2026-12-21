@@ -502,9 +502,19 @@ barrier and does not release resources or drain DMA. See the
     writes that the kernel signature does not describe. The skel flushes and
     invalidates writable data before unmapping. No streamed VA survives a call.
     DSP cache lines can outlive a mapping. Each process invalidates the initial
-    zero-filled allocation on first use. For read-only weights it also tracks
+    zero-filled allocation on first use. It also tracks
     host writes and file loads, invalidating the range spanning those changes
     on the next map. Unchanged weights incur no repeated cache maintenance.
+    For a writable allocation private to one process, a kernel may call
+    `tl_stream_cache_range(base, offset, bytes, stride)` through `T.call_extern`
+    once from one worker. This promises that **all** cached reads and writes
+    by all workers and views of that allocation lie in the indicated byte
+    range of each stride. Use the allocation base and a stride dividing the
+    allocation size. DMA reads may extend outside these ranges. Use full
+    maintenance (omit the declaration) for DMA writes outside them.
+    The skel uses the ranges only on successful single-process dispatch
+    when retiring a mapping used by just that stage. Missing, duplicate
+    or invalid declarations fall back to whole-buffer maintenance.
   - **Stage order and budget.** `s.pipeline([(kernel, process, args), ...], steps)`
     permits repeated process indices. Each process runs its stages in list order
     within each step. For ordinary stages the global turn is `step * stage_count + stage_index`.

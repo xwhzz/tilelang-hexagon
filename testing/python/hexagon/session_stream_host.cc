@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <tl_templates/hexagon/stream_access.h>
 #include <vector>
 
 using qurt_addr_t = uintptr_t;
@@ -23,7 +24,8 @@ static uint8_t *mapped[4];
 static uint8_t backing[4] = {0, 2, 0, 11}, cached[4];
 static int invalidations[4];
 static int maps[4], live, peak, flushes, unmaps, calls;
-static bool cleaned, ahead, recycling;
+static bool cleaned, ahead, recycling, ranges;
+static std::vector<int> offsets;
 static bool granted[4];
 static std::atomic<int> speculative;
 static std::thread::id caller;
@@ -59,7 +61,7 @@ static int qurt_mem_cache_clean(qurt_addr_t ptr, int bytes, int how,
       if (!invalidations[fd])
         assert(offset == 0 && bytes == 256);
       else
-        assert(fd == 3 && offset == 128 && bytes == 9);
+        assert(fd == (ranges ? 2 : 3) && offset == 128 && bytes == 9);
       ++invalidations[fd];
       if (failure == "invalidate" && fd == 2)
         return -1;
@@ -68,10 +70,17 @@ static int qurt_mem_cache_clean(qurt_addr_t ptr, int bytes, int how,
     }
     abort();
   }
-  assert((void *)ptr == mapped[2] && bytes == 256);
   assert(how == QURT_MEM_CACHE_FLUSH_INVALIDATE && cache == QURT_MEM_DCACHE);
+  if (bytes == 64) {
+    assert(ranges);
+    offsets.push_back(ptr - (qurt_addr_t)mapped[2]);
+    if (failure == "range_error")
+      return -1;
+  } else {
+    assert((void *)ptr == mapped[2] && bytes == 256);
+    ++flushes;
+  }
   cleaned = true;
-  ++flushes;
   return failure == "cache" ? -1 : 0;
 }
 static int unmap_page(void *ptr, int bytes) {
@@ -165,6 +174,14 @@ static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
   assert(step == 17 + calls / 4);
   assert(cached[fd] == backing[fd]);
   ++calls;
+  if (ranges && fd == 2 && failure != "range_unmarked") {
+    tl_stream_cache_range(mapped[fd], 64, 64,
+                          failure == "range_bad" ? 96 : 128);
+    if (failure == "range_duplicate")
+      tl_stream_cache_range(mapped[fd], 0, 64, 128);
+    if (failure == "range_kernel")
+      return 3;
+  }
   // Force real overlap. The first map of fd 2 must finish while this
   // invocation still owns the execution resources.
   if (ahead && calls == 1 && failure != "budget") {
@@ -217,12 +234,14 @@ int main(int argc, char **argv) {
   ahead = std::string(argv[1]) == "ahead";
   assert(tl_session_dispatch_open() == 0);
   failure = argv[2];
+  ranges = failure.find("range") == 0;
   for (int fd = 1; fd <= 3; ++fd)
     assert(tl_stream_register(fd, 256, fd == 2) == 0);
   std::vector<int32_t> schedule;
   // Keep fd 2 over consecutive stages. The next step reacquires fd 1.
   int index = 0;
-  for (int fd : {1, 2, 2, 3}) {
+  bool keep = !ranges || failure == "range_keep";
+  for (int fd : {1, 2, keep ? 2 : 3, 3}) {
     schedule.insert(schedule.end(), {index, 0, 3, TL_STREAMED, fd, 128,
                                      TL_SCALAR, fd, 0, TL_STEP, 17, 0});
     index += index == 0 ? 2 : 1; // another process owns turn 1
@@ -233,7 +252,8 @@ int main(int argc, char **argv) {
     if (failure != "iova_timeout")
       service = std::thread(serve);
   }
-  bool single = recycling || failure == "single";
+  bool single =
+      recycling || failure == "single" || (ranges && failure != "range_peer");
   int rc = tl_session_stages(schedule.data(), schedule.size(), 2, 5,
                              single ? -1 : 9, failure == "budget" ? 255 : 512,
                              ahead | (failure == "timeout" ? 2 : 0) |
@@ -244,7 +264,27 @@ int main(int argc, char **argv) {
     assert(grants == drops + (failure == "first" || failure == "next"));
   }
   assert(!live && peak <= 2 && !resources_live);
-  if (recycling) {
+  if (ranges) {
+    if (failure == "range") {
+      assert(!rc && flushes == 0 &&
+             offsets == std::vector<int>({64, 192, 64, 192}));
+      assert(tl_stream_find(2)->host_write(128, 9) == 0);
+      backing[2] = 13;
+      calls = 0;
+      // Drop the declaration. The remap must see the host write and the
+      // previous range must not leak into this call.
+      failure = "range_unmarked";
+      assert(!tl_session_stages(schedule.data(), schedule.size(), 1, 5, -1, 512,
+                                ahead));
+      assert(invalidations[2] == 2 && flushes == 1 && offsets.size() == 4);
+    } else if (failure == "range_error") {
+      assert(rc && flushes == 1 && offsets == std::vector<int>({64}));
+    } else if (failure == "range_kernel") {
+      assert(rc == 0x1003 && flushes == 1 && offsets.empty());
+    } else {
+      assert(!rc && flushes == 2 && offsets.empty());
+    }
+  } else if (recycling) {
     if (failure == "none")
       assert(!rc && calls == 8 && grants == 6 && drops == 6);
     else if (failure == "iova_timeout")
