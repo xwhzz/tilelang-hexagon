@@ -1,0 +1,274 @@
+// Streamed Session stages. Included by the generated skel after its dispatch
+// and turn helpers. One pipeline RPC owns this PD's table until it returns.
+#pragma once
+
+struct tl_stream_buffer {
+  int fd;
+  uint32_t size;
+  bool writable;
+  uint8_t *base;
+};
+
+static tl_stream_buffer tl_stream_buffers[TL_SESSION_MAPS];
+static int tl_stream_count;
+
+static tl_stream_buffer *tl_stream_find(int fd) {
+  for (int i = 0; i < tl_stream_count; ++i)
+    if (tl_stream_buffers[i].fd == fd)
+      return &tl_stream_buffers[i];
+  return nullptr;
+}
+
+static AEEResult tl_stream_register(int fd, uint32_t size, int writable) {
+  if (fd < 0 || !size || size > INT32_MAX || tl_stream_find(fd) ||
+      tl_stream_count >= TL_SESSION_MAPS)
+    return AEE_EBADPARM;
+  tl_stream_buffers[tl_stream_count++] = {fd, size, writable != 0, nullptr};
+  return AEE_SUCCESS;
+}
+
+// Drop exactly the registration acquired at offset zero, even on error.
+// A failed unmap remains visible to release/close for final cleanup.
+static bool tl_stream_drop(tl_stream_buffer &b) {
+  if (!b.base)
+    return true;
+  bool ok = !b.writable || qurt_mem_cache_clean((qurt_addr_t)b.base, b.size,
+                                                QURT_MEM_CACHE_FLUSH_INVALIDATE,
+                                                QURT_MEM_DCACHE) == QURT_EOK;
+#if __HEXAGON_ARCH__ >= 79
+  if (HAP_munmap2(b.base, b.size))
+#else
+  if (HAP_munmap(b.base, b.size))
+#endif
+    return false;
+  b.base = nullptr;
+  return ok;
+}
+
+// A stage starts with its global turn index, kernel index and argument count.
+// The following triples use fds, never VAs from a previous mapping.
+struct tl_stage {
+  const int32_t *words;
+  int index() const { return words[0]; }
+  int kernel() const { return words[1]; }
+  int count() const { return words[2]; }
+  const int32_t *arg(int i) const { return words + 3 + 3 * i; }
+  bool uses(int fd) const {
+    if (words)
+      for (int i = 0; i < count(); ++i)
+        if (arg(i)[0] == TL_STREAMED && arg(i)[1] == fd)
+          return true;
+    return false;
+  }
+};
+
+struct tl_stage_maps {
+  uint32_t budget, used;
+
+  bool acquire(tl_stage stage) {
+    for (int i = 0; i < stage.count(); ++i) {
+      const int32_t *arg = stage.arg(i);
+      if (arg[0] != TL_STREAMED)
+        continue;
+      auto *b = tl_stream_find(arg[1]);
+      if (!b || (uint32_t)arg[2] >= b->size)
+        return false;
+      if (b->base)
+        continue;
+      if (b->size > budget - used)
+        return false;
+#if __HEXAGON_ARCH__ >= 79
+      void *base = HAP_mmap2(nullptr, b->size, HAP_PROT_READ | HAP_PROT_WRITE,
+                             0, b->fd, 0);
+#else
+      void *base = HAP_mmap(nullptr, b->size, HAP_PROT_READ | HAP_PROT_WRITE, 0,
+                            b->fd, 0);
+#endif
+      if (!base || base == (void *)-1)
+        return false;
+      b->base = (uint8_t *)base;
+      used += b->size;
+    }
+    return true;
+  }
+
+  // Keep only next-use mappings. Publish writable data across process
+  // boundaries even if this PD needs the buffer again on its next turn.
+  bool retire(tl_stage next, tl_stage handoff = {}) {
+    bool ok = true;
+    for (int i = 0; i < tl_stream_count; ++i) {
+      auto &b = tl_stream_buffers[i];
+      if (!b.base || (next.uses(b.fd) && !(b.writable && handoff.uses(b.fd))))
+        continue;
+      if (!tl_stream_drop(b))
+        ok = false;
+      if (!b.base)
+        used -= b.size;
+    }
+    return ok;
+  }
+};
+
+// One helper for the whole call. Only the helper changes mappings during a
+// kernel, and only for missing arguments of the following local stage.
+// Semaphore handoffs protect the table, byte counter and request lifetime.
+struct tl_stage_mapper {
+  tl_stage_maps &maps;
+  qurt_thread_t thread{};
+  qurt_sem_t go{}, done{};
+  void *stack = nullptr;
+  tl_stage next{};
+  bool ok = true;
+
+  static void worker(void *arg) {
+    auto &m = *static_cast<tl_stage_mapper *>(arg);
+    for (;;) {
+      qurt_sem_down(&m.go);
+      if (!m.next.words)
+        break;
+      m.ok = m.maps.acquire(m.next);
+      qurt_sem_up(&m.done);
+    }
+    // No more references to the caller's request, even if join fails.
+    qurt_sem_up(&m.done);
+  }
+
+  bool open() {
+    constexpr int bytes = 65536;
+    stack = malloc(bytes);
+    if (!stack)
+      return false;
+    qurt_sem_init_val(&go, 0);
+    qurt_sem_init_val(&done, 0);
+    qurt_thread_attr_t attr;
+    qurt_thread_attr_init(&attr);
+    qurt_thread_attr_set_stack_addr(&attr, stack);
+    qurt_thread_attr_set_stack_size(&attr, bytes);
+    qurt_thread_attr_set_priority(
+        &attr, qurt_thread_get_priority(qurt_thread_get_id()));
+    if (qurt_thread_create(&thread, &attr, worker, this) == QURT_EOK)
+      return true;
+    destroy();
+    return false;
+  }
+
+  void destroy() {
+    qurt_sem_destroy(&go);
+    qurt_sem_destroy(&done);
+    free(stack);
+    stack = nullptr;
+  }
+
+  bool close() {
+    if (!stack)
+      return true;
+    next.words = nullptr;
+    qurt_sem_up(&go);
+    qurt_sem_down(&done);
+    int status;
+    int rc = qurt_thread_join(thread, &status);
+    if (rc != QURT_EOK && rc != QURT_ENOTHREAD)
+      return false;
+    destroy();
+    return true;
+  }
+};
+
+static AEEResult tl_stage_run(tl_stage stage, tl_stage next, uint32_t step,
+                              tl_stage_mapper &mapper, bool prefetch) {
+  if (!mapper.maps.acquire(stage))
+    return AEE_EFAILED;
+  void *args[TL_STAGE_PARAMS];
+  for (int i = 0; i < stage.count(); ++i) {
+    const int32_t *arg = stage.arg(i);
+    int kind = arg[0], value = arg[1];
+    if (kind == TL_STREAMED || kind == TL_RESIDENT) {
+      uint8_t *base = kind == TL_STREAMED ? tl_stream_find(value)->base
+                                          : tl_session_address(value);
+      if (!base)
+        return AEE_EFAILED;
+      args[i] = base + (uint32_t)arg[2];
+    } else if (kind == TL_STEP) {
+      args[i] = (void *)(uintptr_t)((uint32_t)value + step);
+    } else if (kind == TL_SCALAR) {
+      args[i] = (void *)(intptr_t)value;
+    } else {
+      return AEE_EBADPARM;
+    }
+  }
+  bool missing = false;
+  if (prefetch && next.words) {
+    for (int i = 0; i < next.count(); ++i) {
+      const int32_t *arg = next.arg(i);
+      if (arg[0] != TL_STREAMED)
+        continue;
+      auto *b = tl_stream_find(arg[1]);
+      if (!b)
+        return AEE_EBADPARM;
+      missing |= !b->base;
+    }
+  }
+  if (!missing)
+    return tl_session_dispatch_run(stage.kernel(), args);
+
+  if (!mapper.stack && !mapper.open())
+    return AEE_ENOMEMORY;
+  mapper.next = next;
+  // The special entry posts go only inside the admitted kernel callback.
+  // If taking resources fails, the helper was never woken.
+  tl_stage_wake = &mapper.go;
+  AEEResult rc = tl_session_dispatch_run(~stage.kernel(), args);
+  if (!tl_stage_wake)
+    qurt_sem_down(&mapper.done);
+  tl_stage_wake = nullptr;
+  return mapper.ok ? rc : AEE_EFAILED;
+}
+
+static AEEResult tl_session_stages(const int32_t *schedule, int words,
+                                   int steps, int total, int turn,
+                                   uint32_t budget, int prefetch) {
+  volatile uint32_t *word =
+      turn < 0 ? nullptr : (volatile uint32_t *)tl_session_address(turn);
+  if ((turn >= 0 && !word) || words < 3 || steps < 0 || total <= 0 ||
+      (uint64_t)steps * total > UINT32_MAX || !budget)
+    return AEE_EBADPARM;
+  const int32_t *end = schedule + words;
+  int last = -1;
+  for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
+    if (end - s.words < 3 || s.index() <= last || s.index() >= total ||
+        s.kernel() < 0 || s.count() < 0 || s.count() > TL_STAGE_PARAMS ||
+        s.count() > (end - s.words - 3) / 3)
+      return AEE_EBADPARM;
+    last = s.index();
+  }
+  tl_stage_maps maps{budget, 0};
+  tl_stage_mapper mapper{maps};
+  AEEResult rc = AEE_SUCCESS;
+  for (int step = 0; !rc && step < steps; ++step) {
+    for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
+      uint32_t mine = (uint32_t)step * total + s.index();
+      if (word && tl_turn_wait(word, mine, word + 32)) {
+        rc = TL_STAGE_GAVE_UP;
+        break;
+      }
+      tl_stage next{s.arg(s.count())};
+      if (next.words == end)
+        next.words = step + 1 < steps ? schedule : nullptr;
+      rc = tl_stage_run(s, next, step, mapper, prefetch != 0);
+      // Dispatch has joined workers and drained their DMA contexts. The
+      // mapper is idle, including on kernel and speculative map failures.
+      bool handoff =
+          word && next.words && next.index() != (s.index() + 1) % total;
+      if (!maps.retire(rc ? tl_stage{} : next, handoff ? s : tl_stage{}))
+        rc = AEE_EFAILED;
+      if (word)
+        tl_turn_write(word, rc ? TL_TURN_FAILED : mine + 1);
+      if (rc)
+        break;
+    }
+  }
+  bool joined = mapper.close();
+  if (!maps.retire({}) || !joined)
+    return AEE_EFAILED;
+  return rc;
+}

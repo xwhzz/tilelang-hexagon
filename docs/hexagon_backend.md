@@ -98,7 +98,7 @@ These are the decisions that keep the adaptation small and the code navigable.
   addresses: a buffer is mapped into the processes it names, and a kernel runs on
   the one it is called on. Each process caches its own lines of a buffer, so data
   that crosses processes moves by DMA (`T.annotate_dma_only`). `Session.pipeline`
-  runs steps of kernels on several processes with one FastRPC call each. The
+  runs ordered stages with one FastRPC call per participating process. The
   processes pass a turn word on the DSP, which costs 0.2 µs a turn; a FastRPC call
   costs about 300 µs. The VTCM changes hands with each turn, and the resource
   manager zeroes it when it does: about 72 µs for the 8 MiB on a v79, and this
@@ -488,6 +488,33 @@ barrier and does not release resources or drain DMA. See the
     the largest first. Before a host write, the DSP writes its cached lines of the
     bytes back and drops them, so a dirty line a kernel left cannot overwrite the
     host's bytes later; before a host read, it writes them back.
+  - **Streamed buffers.** `s.buffer(nbytes, streamed=True)` allocates the same
+    zeroed, uncached rpcmem. It registers the fd once per named process with
+    `FASTRPC_MAP_FD_DELAYED`. Use it in `s.pipeline` stages. Ordinary kernel calls
+    and sequence Runs require resident buffers. Host reads, writes and file loads
+    work between calls. Streamed weights are read-only on the DSP by default.
+    Set `writable=True` for streamed outputs and in-place updates, including
+    writes that the kernel signature does not describe. The skel flushes and
+    invalidates writable data before unmapping. No streamed VA survives a call.
+  - **Stage order and budget.** `s.pipeline([(kernel, process, args), ...], steps)`
+    permits repeated process indices. Each process runs its stages in list order
+    within each step. The global turn is `step * stage_count + stage_index`.
+    A single participating process needs no peer wait. The Session option
+    `streamed_budget` defaults to 512 MiB per process, separate from resident
+    buffers and runtime overhead. Before sending the pipeline, the host checks
+    the union of each local stage's streamed allocations and the next local
+    stage's, including the wrap between steps. Views of one allocation count
+    once at its full size. Allocate separate buffers for independent windows.
+    Each process's encoded stage list can occupy at most 1 MiB.
+  - **Mapping lifetime.** The skel maps whole fds at offset zero with
+    `HAP_mmap2` on v79 or `HAP_mmap` on v73. One QuRT helper per active process
+    maps missing data for the next local stage while the current kernel runs.
+    Set `prefetch=False` on the Session or an individual pipeline to map inline.
+    Both modes use the same budget. After workers and DMA complete, the process
+    retires unneeded mappings. A failed map ends the pipeline and closes the
+    Session. On the SA8650 BSP, DSP unmapping can leave the IOVA allocated
+    until host unregister. A small VA budget alone cannot make a large set of
+    streamed fds fit that board's IOVA space.
   - **Arguments.** Each parameter takes, per call, a `DeviceBuffer`, a tensor (copied
     inline), or a by-value int32, uint32 or float32 scalar. A uint32 argument accepts Python
     integers from 0 through 2³² − 1. The host converts a Python coefficient

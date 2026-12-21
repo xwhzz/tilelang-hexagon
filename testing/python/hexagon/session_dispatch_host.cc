@@ -69,7 +69,8 @@ static void qurt_thread_attr_set_priority(qurt_thread_attr_t *attr,
 }
 static int qurt_thread_create(qurt_thread_t *thread, qurt_thread_attr_t *attr,
                               void (*entry)(void *), void *arg) {
-  assert(attr->stack_addr && attr->stack_size == 256 * 1024);
+  assert(attr->stack_addr &&
+         (attr->stack_size == 256 * 1024 || attr->stack_size == 65536));
   assert(attr->priority == 240);
   if (failure == "create")
     return -1;
@@ -138,6 +139,7 @@ static void tl_power_unvote() {
   assert(!resources_live && power_owner == std::this_thread::get_id());
   ++unvotes;
 }
+#ifndef TL_TEST_STREAM
 static int test_kernel(void **args) {
   assert(resources_live && owner == std::this_thread::get_id());
   assert(votes == 1 && unvotes == 0);
@@ -199,3 +201,4 @@ int main(int argc, char **argv) {
   if (caller_stack >= 256 * 1024)
     assert(allocations == 0 && created == 0);
 }
+#endif

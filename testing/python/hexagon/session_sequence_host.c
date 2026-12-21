@@ -17,6 +17,7 @@ struct allocation {
       *dirty[MAX_PROCESSES];
   size_t size, lines;
   int fd;
+  int delayed[MAX_PROCESSES];
 };
 static struct allocation memory[1024];
 static int next_fd = 100, runs, acquires, releases, lease, sync_failure;
@@ -88,19 +89,16 @@ void rpcmem_free(void *p) {
   assert(!p);
 }
 int fastrpc_mmap(int d, int fd, void *p, int offset, uint64_t n, int flags) {
-  (void)d;
-  (void)fd;
-  (void)p;
-  (void)offset;
-  (void)n;
-  (void)flags;
+  if (flags == FASTRPC_MAP_FD_DELAYED) {
+    struct allocation *m = by_fd(fd);
+    assert(m && m->host == p && m->size == n && !offset);
+    m->delayed[d >> 16] = 1;
+  }
   return 0;
 }
 int fastrpc_munmap(int d, int fd, void *p, uint64_t n) {
-  (void)d;
-  (void)fd;
-  (void)p;
-  (void)n;
+  assert(by_fd(fd)->host == p && by_fd(fd)->size == n);
+  assert(by_fd(fd)->delayed[d >> 16] != 2);
   return 0;
 }
 int seq_test_open(const char *uri, remote_handle64 *h) {
@@ -118,8 +116,43 @@ int seq_test_close(remote_handle64 h) {
   return getenv("TL_TEST_CLOSE_ERROR") ? 0x1005 : 0;
 }
 int seq_test_release(remote_handle64 h, int32_t fd) {
-  (void)h;
-  (void)fd;
+  struct allocation *m = by_fd(fd);
+  if (m && m->delayed[h]) {
+    assert(m->delayed[h] == 2);
+    m->delayed[h] = 0;
+  }
+  return 0;
+}
+
+int seq_test_stream(remote_handle64 h, int32_t fd, uint32_t bytes,
+                    int32_t writable) {
+  struct allocation *m = by_fd(fd);
+  assert(m && m->delayed[h] == 1 && m->size == bytes);
+  assert(writable == 0 || writable == 1);
+  m->delayed[h] = 2;
+  return 0;
+}
+
+// Validate grouped RPC framing here. The skel test exercises the actual
+// turn loop, helper synchronization and temporary address lifetime.
+int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
+                    int32_t steps, int32_t total, int32_t turn, uint32_t budget,
+                    int32_t prefetch) {
+  assert(steps >= 0 && budget > 0 && (prefetch == 0 || prefetch == 1));
+  assert(turn == -1 || turn == g_turn_fd);
+  __atomic_add_fetch(&pipeline_calls, 1, __ATOMIC_SEQ_CST);
+  int last = -1;
+  for (int i = 0; i < words;) {
+    const int32_t *s = schedule + i;
+    assert(s[0] > last && s[0] < total && s[2] == 2);
+    last = s[0];
+    struct allocation *m = by_fd(s[4]);
+    assert(m && m->delayed[h] == (s[3] == 6 ? 2 : 0));
+    assert(s[6] == 3 || s[6] == 4);
+    if (s[1] == 1)
+      return AEE_EBADPARM;
+    i += 3 + 3 * s[2];
+  }
   return 0;
 }
 
@@ -138,6 +171,7 @@ int seq_test_sync(remote_handle64 h, int32_t fd, uint32_t off, uint32_t size,
   if (sync_failure && --sync_failure == 0)
     return (int)0x80000073u;
   struct allocation *m = by_fd(fd);
+  assert(!m || !m->delayed[h]);
   if (!m || off > m->size || size > m->size - off)
     return AEE_EBADPARM;
   if (!size)

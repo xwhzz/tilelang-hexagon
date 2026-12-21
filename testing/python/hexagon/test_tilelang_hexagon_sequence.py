@@ -47,6 +47,7 @@ int remote_session_control(int, void*, unsigned int);
 #define RPCMEM_DEFAULT_FLAGS 0
 #define RPCMEM_FLAG_UNCACHED 1
 #define FASTRPC_MAP_FD 0
+#define FASTRPC_MAP_FD_DELAYED 1
 void* rpcmem_alloc(int, int, int);
 void rpcmem_free(void*);
 int rpcmem_to_fd(void*);
@@ -62,6 +63,9 @@ static domain* get_domain(int id) { static domain d = {"domain"}; (void)id; retu
         "seq_test.h": """#include <stdint.h>
 #include "remote.h"
 #define seq_test_URI "sequence"
+int seq_test_stream(remote_handle64, int32_t, uint32_t, int32_t);
+int seq_test_stages(remote_handle64, const int32_t*, int, int32_t, int32_t, int32_t, uint32_t, int32_t);
+int seq_test_worker_capacity(remote_handle64, int32_t*);
 int seq_test_pipeline(remote_handle64, int32_t, const int32_t*, int, int32_t, int32_t, int32_t, int32_t);
 int seq_test_open(const char*, remote_handle64*);
 int seq_test_close(remote_handle64);
@@ -613,3 +617,75 @@ def test_pipeline_thread_creation_failure_starts_no_stage_and_recovers(agent, cr
     assert after[3] == 3 and after[4] == after[5] == before[4] + 3
     assert agent.run_sequence([Run(agent.kernels[0], (buffer, 7))]).completed_operations == 1
     assert _ints(buffer)[1] == 7
+
+
+@pytest.mark.parametrize("agent", [2], indirect=True)
+def test_streamed_pipeline_groups_by_process_and_budgets_whole_allocations(agent, tmp_path):
+    k = agent.kernels[0]
+    agent.streamed_budget = 384
+    a = agent.buffer(256, streamed=True)
+    b = agent.buffer(128, [0], streamed=True)
+    c = agent.buffer(256, [0], streamed=True)
+    d = agent.buffer(256, [1], streamed=True)
+    view = a.at(128)
+    assert view.streamed
+    view.write(b"weight")
+    assert view.read(6) == b"weight"
+    path = tmp_path / "data"
+    path.write_bytes(b"replacement")
+    assert view.load(str(path)) == 11
+    assert view.read(11) == b"replacement"
+
+    def stage(buf, process=0):
+        return (k, process, [buf, session.Session.STEP + 5])
+
+    # Distinct processes have independent budgets. Aliases and repeated
+    # arguments count once, but a 128-byte view still costs 256 bytes.
+    stages = [stage(view), stage(d, 1), stage(a), stage(b), stage(c)]
+    agent.pipeline(stages, 1)
+    with pytest.raises(ValueError, match="512 streamed bytes"):
+        agent.pipeline(stages, 2)  # last -> first
+    with pytest.raises(ValueError, match="512 streamed bytes"):
+        agent.pipeline([stage(view), stage(d, 1), stage(c)], 1, prefetch=False)
+    with pytest.raises(ValueError, match="runs on process"):
+        agent.pipeline([stage(b, 1)], 1)
+    agent.pipeline([stage(a), stage(b), stage(a)], 2, prefetch=False)
+    stats = agent.buffer(128)
+    agent.pipeline([stage(stats), stage(stats)], 1)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [4, 2, 2]
+    view.free()
+    with pytest.raises(ValueError, match="no longer live"):
+        agent.pipeline([stage(a)], 1)
+    replacement = agent.buffer(128)
+    assert replacement.id == a.id and not replacement.streamed
+    k(replacement, 1)
+
+
+def test_streamed_buffers_require_stages_and_explicit_writes(agent):
+    k = agent.kernels[0]
+    ro = agent.buffer(128, streamed=True)
+    with pytest.raises(ValueError, match="pipeline"):
+        k(ro, 1)
+    with pytest.raises(ValueError, match="pipeline"):
+        agent.run_sequence([Run(k, (ro, 1))])
+    with pytest.raises(ValueError, match="writable"):
+        agent.buffer(128, writable=True)
+    with pytest.raises(ValueError, match="prefetch"):
+        agent.pipeline([(k, 0, [ro, 1])], 1, prefetch=2)
+    k.out_idx = [0]
+    with pytest.raises(ValueError, match="writable"):
+        agent.pipeline([(k, 0, [ro, 1])], 1)
+    state = agent.buffer(128, streamed=True, writable=True)
+    agent.pipeline([(k, 0, [state, 1])], 1)
+    with pytest.raises(RuntimeError, match="closing the session"):
+        agent.pipeline([(agent.kernels[1], 0, [ro, 0])], 1)
+    assert agent._closed
+    with pytest.raises(ValueError, match="no longer live"):
+        state.read()
+
+
+@pytest.mark.parametrize("budget", [True, -1, 0, 2**32, 1.5])
+def test_bad_streamed_budget_fails_before_build(budget):
+    with pytest.raises(ValueError, match="streamed_budget"):
+        session.Session.of_lowered([], streamed_budget=budget)

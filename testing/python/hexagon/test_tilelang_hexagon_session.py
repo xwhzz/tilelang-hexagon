@@ -956,13 +956,13 @@ def test_pipeline_stages_take_resident_buffers_and_scalars_on_their_processes():
     s._allocations = {0: a0, 1: a1}
     on0 = session.DeviceBuffer(s, 0, N * 4, processes=(0,), _allocation=a0)
     on1 = session.DeviceBuffer(s, 1, N * 4, processes=(1,), _allocation=a1)
-    with pytest.raises(ValueError, match="distinct processes"):
-        s.pipeline([(k, 0, [on0, on0]), (k, 0, [on0, on0])], 1)
+    with pytest.raises(ValueError, match="at least one stage"):
+        s.pipeline([], 1)
     with pytest.raises(ValueError, match=r"runs on process 1, its buffer is mapped into \[0\]"):
         s.pipeline([(k, 1, [on0, on1])], 1)
     with pytest.raises(ValueError, match="Session.STEP stands for a scalar"):
         s.pipeline([(k, 0, [session.Session.STEP, on0])], 1)
-    with pytest.raises(TypeError, match="resident buffers and scalars"):
+    with pytest.raises(TypeError, match="device buffers and scalars"):
         s.pipeline([(k, 0, [torch.zeros(N), on0])], 1)
 
 
@@ -1032,7 +1032,7 @@ def test_session_pipeline_error_propagation_on_host(tmp_path):
     agent = session.gen_agent("tl_session_x")
     launch = agent[agent.index("struct launch_gate {") : agent.index("static int sync_buffer(")]
     start = agent.index(f"  if (op == {session._OP_PIPELINE}) {{")
-    handler = agent[start : agent.index(f"  if (op == {session._OP_ALLOC}) {{", start)]
+    handler = agent[start : agent.index(f"  if (op == {session._OP_ALLOC} ||", start)]
     harness = Path(__file__).with_name("session_pipeline_host.c").read_text()
     source, executable = tmp_path / "pipeline.c", tmp_path / "pipeline"
     source.write_text(harness.replace("// GENERATED_PIPELINE_LAUNCH", launch).replace("// GENERATED_PIPELINE_HANDLER", handler))
@@ -1489,6 +1489,24 @@ def _wire_session(sock):
     instance._buffer_generations = {0: 1}
     instance.kernels = [session.SessionKernel(instance, 0, "empty", [], [])]
     return instance, session.DeviceBuffer(instance, 0, 128, _allocation=allocation)
+
+
+def test_resident_allocation_run_and_pipeline_keep_original_frames():
+    from tilelang.engine.param import KernelParam
+
+    sock = _WireSocket(reply=struct.pack("<i", 1) + bytes(2))
+    instance, _ = _wire_session(sock)
+    instance.processes = 2
+    kernel = session.SessionKernel(instance, 0, "read", [KernelParam("int32", [32]), KernelParam("int32", [])], [])
+    buffer = instance.buffer(256).at(128)
+    kernel(buffer, 7, process=1)
+    instance.pipeline([(kernel, 1, [buffer, 7]), (kernel, 0, [buffer, instance.STEP])], 3)
+    assert sock.sent == [
+        struct.pack("<BQI", 3, 256, 3),
+        struct.pack("<B11i", 1, 0, 2, 0, 1, 0, 1, 128, 3, 7, 0, 0),
+        struct.pack("<B20i", 9, 2, 3, 0, 1, 2, 0, 1, 128, 3, 7, 0, 0, 0, 2, 0, 1, 128, 4, 0, 0),
+    ]
+    instance.close()
 
 
 @pytest.mark.parametrize("reply_kind", ["success", "kernel error", "truncated"])

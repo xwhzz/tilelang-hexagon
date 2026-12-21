@@ -1,0 +1,154 @@
+// Use the same QuRT and compute-resource doubles as the dispatch tests.
+#define TL_TEST_STREAM
+#include "session_dispatch_host.cc"
+#include <atomic>
+#include <cstdint>
+#include <vector>
+
+using qurt_addr_t = uintptr_t;
+enum {
+  HAP_PROT_READ = 1,
+  HAP_PROT_WRITE = 2,
+  QURT_MEM_CACHE_FLUSH_INVALIDATE = 3,
+  QURT_MEM_DCACHE = 4,
+  TL_SESSION_MAPS = 256
+};
+static int qurt_thread_get_priority(qurt_thread_t) { return 240; }
+
+static uint8_t pages[4][2][256];
+static uint8_t *mapped[4];
+static int maps[4], live, peak, flushes, unmaps, calls;
+static bool cleaned, ahead;
+static std::atomic<int> speculative;
+static std::thread::id caller;
+static std::vector<int> seen;
+
+static void *map_page(void *base, int bytes, int prot, int flags, int fd,
+                      int offset) {
+  assert(!base && bytes == 256 && prot == 3 && !flags && !offset);
+  assert(fd > 0 && fd < 4 && !mapped[fd]);
+  bool helper = std::this_thread::get_id() != caller;
+  assert(!helper || ahead);
+  if ((failure == "first" && fd == 1) || (failure == "next" && fd == 2)) {
+    if (helper)
+      ++speculative;
+    return (void *)-1;
+  }
+  // Alternate VAs on every remap. A cached pointer will fail the kernel.
+  mapped[fd] = pages[fd][maps[fd]++ % 2];
+  peak = std::max(peak, ++live);
+  if (helper)
+    ++speculative;
+  return mapped[fd];
+}
+static int qurt_mem_cache_clean(qurt_addr_t ptr, int bytes, int how,
+                                int cache) {
+  assert((void *)ptr == mapped[2] && bytes == 256);
+  assert(how == QURT_MEM_CACHE_FLUSH_INVALIDATE && cache == QURT_MEM_DCACHE);
+  cleaned = true;
+  ++flushes;
+  return failure == "cache" ? -1 : 0;
+}
+static int unmap_page(void *ptr, int bytes) {
+  assert(!resources_live && bytes == 256);
+  for (int fd = 1; fd <= 3; ++fd) {
+    if (ptr != mapped[fd])
+      continue;
+    assert((fd == 2) == cleaned);
+    cleaned = false;
+    if (failure == "unmap" && !unmaps++)
+      return -1;
+    --live;
+    mapped[fd] = nullptr;
+    return 0;
+  }
+  abort();
+}
+#if __HEXAGON_ARCH__ >= 79
+#define HAP_mmap2 map_page
+#define HAP_munmap2 unmap_page
+#else
+#define HAP_mmap map_page
+#define HAP_munmap unmap_page
+#endif
+
+static uint32_t turn[64];
+static uint8_t *tl_session_address(int fd) {
+  assert(fd == 9);
+  return (uint8_t *)turn;
+}
+static int tl_turn_wait(volatile uint32_t *word, uint32_t mine,
+                        volatile uint32_t *cancel) {
+  assert(word == turn && cancel == turn + 32);
+  seen.push_back(mine);
+  return failure == "peer" && mine == 2;
+}
+#define TL_TURN_FAILED UINT32_MAX
+static void tl_turn_write(volatile uint32_t *word, uint32_t value) {
+  *word = value;
+}
+
+static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
+  assert(resources_live && owner == std::this_thread::get_id());
+  assert(p == (int32_t *)(mapped[fd] + 128));
+  assert(step == 17 + calls / 4);
+  ++calls;
+  // Force real overlap. The first map of fd 2 must finish while this
+  // invocation still owns the execution resources.
+  if (ahead && calls == 1 && failure != "budget")
+    while (!speculative.load())
+      std::this_thread::yield();
+  return failure == "kernel" ? 3 : 0;
+}
+
+// GENERATED_STREAM
+
+int main(int argc, char **argv) {
+  assert(argc == 3);
+  caller = std::this_thread::get_id();
+  caller_stack = 16 * 1024; // execute through the persistent worker
+  ahead = std::string(argv[1]) == "ahead";
+  assert(tl_session_dispatch_open() == 0);
+  failure = argv[2];
+  for (int fd = 1; fd <= 3; ++fd)
+    assert(tl_stream_register(fd, 256, fd == 2) == 0);
+  std::vector<int32_t> schedule;
+  // Keep fd 2 over consecutive stages. The next step reacquires fd 1.
+  int index = 0;
+  for (int fd : {1, 2, 2, 3}) {
+    schedule.insert(schedule.end(), {index, 0, 3, TL_STREAMED, fd, 128,
+                                     TL_SCALAR, fd, 0, TL_STEP, 17, 0});
+    index += index == 0 ? 2 : 1; // another process owns turn 1
+  }
+  bool single = failure == "single";
+  int rc =
+      tl_session_stages(schedule.data(), schedule.size(), 2, 5, single ? -1 : 9,
+                        failure == "budget" ? 255 : 512, ahead);
+  assert(!live && peak <= 2 && !resources_live);
+  if (failure == "none" || single) {
+    assert(!rc && calls == 8 && flushes == 2);
+    assert(maps[1] == 2 && maps[2] == 2 && maps[3] == 2);
+    assert(speculative == (ahead ? 5 : 0));
+    if (single)
+      assert(seen.empty());
+    else {
+      assert((seen == std::vector<int>{0, 2, 3, 4, 5, 7, 8, 9}));
+      assert(turn[0] == 10);
+    }
+  } else if (failure == "peer") {
+    assert(rc == TL_STAGE_GAVE_UP && calls == 1);
+  } else {
+    assert(rc && turn[0] == TL_TURN_FAILED);
+    if (failure == "kernel")
+      assert(rc == 0x1003);
+    int expected = failure == "first" || failure == "budget" ||
+                           failure == "take" || failure == "create"
+                       ? 0
+                   : failure == "cache" ? 3
+                                        : 1;
+    assert(calls == expected);
+  }
+  failure = "none";
+  assert(tl_session_dispatch_close() == 0);
+  assert(created == joined && !semaphores && opened == closed);
+}

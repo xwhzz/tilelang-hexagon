@@ -16,8 +16,8 @@ typedef uint64_t remote_handle64;
 #define MAX_BUFFERS 4
 static int g_processes;
 static remote_handle64 g_handles[MAX_PROCESSES];
-static uint32_t turn;
-static uint8_t *g_turn = (uint8_t *)&turn;
+static uint32_t turn_storage[64];
+static uint8_t *g_turn = (uint8_t *)turn_storage;
 static int g_turn_fd = 99;
 static int64_t g_last_run_ns;
 static struct {
@@ -59,7 +59,7 @@ static int tl_session_x_sync(remote_handle64 h, int fd, uint32_t offset,
                              uint32_t size, int writeback) {
   assert(fd == g_turn_fd && offset == 0 && size == 128 && writeback == 0);
   assert(h == (remote_handle64)sync_calls && atomic_load(&launched) == 0);
-  assert(turn == 0);
+  assert(turn_storage[0] == 0);
   return sync_calls++ == fail_sync ? 123 : AEE_SUCCESS;
 }
 static AEEResult tl_session_x_pipeline(remote_handle64 h, int kernel,
@@ -71,10 +71,24 @@ static AEEResult tl_session_x_pipeline(remote_handle64 h, int kernel,
   assert(args_len == 6 && args[0] == TEST_RESIDENT && args[1] == 100 + stage &&
          args[2] == 128 && args[3] == TEST_STEP && args[4] == 0 &&
          args[5] == 0);
-  assert(steps == 4 && turn_fd == g_turn_fd && turn == 0);
+  assert(steps == 4 && turn_fd == g_turn_fd && turn_storage[0] == 0);
   assert((stages == 1) == !!pthread_equal(pthread_self(), caller));
   atomic_fetch_add(&launched, 1);
   return injected[stage];
+}
+
+static AEEResult tl_session_x_stages(remote_handle64 h, const int32_t *schedule,
+                                     int words, int steps, int total, int fd,
+                                     uint32_t budget, int prefetch) {
+  (void)h;
+  (void)schedule;
+  (void)words;
+  (void)steps;
+  (void)total;
+  (void)fd;
+  (void)budget;
+  (void)prefetch;
+  abort();
 }
 
 #define malloc counted_malloc
@@ -96,14 +110,14 @@ static void run_case(int processes, int sync_failure, int a, int b, int c,
   injected[0] = a;
   injected[1] = b;
   injected[2] = c;
-  turn = UINT32_MAX; // Every attempt must initialize the turn anew.
+  turn_storage[0] = UINT32_MAX; // Every attempt must initialize the turn anew.
   caller = pthread_self();
   wire[0] = processes;
   wire[1] = 4;
   size_t n = 2;
   for (int p = 0; p < processes; ++p) {
     g_handles[p] = p;
-    g_buffers[p].ptr = &turn;
+    g_buffers[p].ptr = turn_storage;
     g_buffers[p].fd = 100 + p;
     g_buffers[p].procs = 1u << p;
     int32_t stage[] = {7, p, 2, TEST_RESIDENT, p, 128, TEST_STEP, 0, 0};
