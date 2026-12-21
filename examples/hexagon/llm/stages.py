@@ -714,7 +714,16 @@ def open_qwen3(
         key = (st.first, st.last)
         if key not in indices:
             indices[key] = len(kernels)
-            func = q.make_decode(c, shapes, max_pos, max_tokens, st.layers, tensor_parallel=tensor_parallel, profile=profile_decode)
+            func = q.make_decode(
+                c,
+                shapes,
+                max_pos,
+                max_tokens,
+                st.layers,
+                tensor_parallel=tensor_parallel,
+                profile=profile_decode,
+                streamed_kv=hexagon_arch(target) == "v79" and plan.buffers[st.index, "kv_k"].streamed,
+            )
             kernels.append(q.lower_stage(func, target))
         st.kernel = indices[key]
         if rows:

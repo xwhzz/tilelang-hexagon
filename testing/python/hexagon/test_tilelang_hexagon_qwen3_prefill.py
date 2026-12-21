@@ -331,7 +331,8 @@ def test_streamed_kv_device(tmp_path):
     path = str(tmp_path / "tiny.bundle")
     bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
     prefix = [11, 23, 19]
-    prompt = [(i * 17) % c.vocab for i in range(513)]
+    # The first three-step decode call at 542 crosses the tile edge at 544.
+    prompt = [(i * 17) % c.vocab for i in range(539)]
     end = len(prefix) + len(prompt)
 
     def run(streamed_kv):

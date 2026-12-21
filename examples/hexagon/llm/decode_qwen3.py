@@ -410,6 +410,7 @@ def make_decode(
     cooperative: bool = True,
     tensor_parallel: bool = False,
     profile: bool = False,
+    streamed_kv: bool = False,
 ):
     """One Qwen3 step. shapes describes the unsplit bundle from quantize.py.
 
@@ -704,6 +705,21 @@ def make_decode(
                     T.copy(x, xv)
                     T.dma_copy(xv, xs)
                     T.dma_wait()
+
+            if streamed_kv:
+                # Only the new position is stored through cache. fetch_layer
+                # reads the prefix by DMA. Cover the whole physical tile in
+                # each K head and V panel of every local layer.
+                tile = pos // TILE
+                if w == 0:
+                    T.evaluate(
+                        T.call_extern("void", "tl_stream_cache_range", kv_k.data, tile * TILE * HD * 2, TILE * HD * 2, max_pos * HD * 2)
+                    )
+                    T.evaluate(
+                        T.call_extern(
+                            "void", "tl_stream_cache_range", kv_v.data, tile * TILE * TILE * 2, TILE * TILE * 2, max_pos * TILE * 2
+                        )
+                    )
 
     if profile:
         return decode

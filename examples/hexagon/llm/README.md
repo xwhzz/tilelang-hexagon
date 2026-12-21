@@ -98,6 +98,10 @@ each stage has a read-only weight allocation and two writable cache
 allocations shared by prefill and decode. The current and next stage must
 fit together, including the wrap between steps. The full cache still
 occupies device memory. The runtime flushes writable data before unmapping.
+On v79, decode reads the prefix by DMA and stores only the new position
+through cache. Each stage declares the 32-position tile containing that
+token in every K head and V panel for flush and invalidation. Prefill
+retains whole-buffer maintenance.
 
 On v79 the planner allows 3072 MiB total when streaming writable KV. This
 leaves address space for the runtime and for gaps between mappings. The

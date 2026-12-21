@@ -212,6 +212,18 @@ def test_qwen3_forced_streamed_kv_budget():
         assert plan.check()[0] <= budget
 
 
+def test_streamed_kv_decode_ranges():
+    """At 32K depth the tile index uses the absolute position, including pos0."""
+    c = _wide(36)
+    func = qwen.make_decode(c, _shapes(c), 33024, 33024, range(4, 8), streamed_kv=True)
+    _, src, _, _ = qwen.lower_stage(func, target={"kind": "hexagon", "mcpu": "hexagonv79"})
+    assert src.count("tl_stream_cache_range(") == 2
+    for buf, width in (("kv_k", 128), ("kv_v", 32)):
+        tile, stride = 32 * width * 2, 33024 * width * 2
+        assert f"tl_stream_cache_range({buf}_w, (((pos0_w + t_w) >> 5) * {tile}), {tile}, {stride})" in src
+        assert f"tl_hexagon_cache_writeback((&({buf}_w[" in src
+
+
 @pytest.mark.parametrize(("arch", "stage"), [("v79", "single"), ("v73", "first"), ("v79", "middle"), ("v73", "last")])
 def test_qwen3_decode_stage_lowers(arch, stage):
     c = _wide(1 if stage == "single" else 3)
@@ -227,6 +239,7 @@ def test_qwen3_decode_stage_lowers(arch, stage):
     assert func.script(show_meta=True) == other.script(show_meta=True)
     ((_, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagon" + arch})
     assert ("TL_HEXAGON_USES_COOPERATIVE" in src) == cooperative
+    assert "tl_stream_cache_range" not in src
     assert "int32_t const count_w = count;" in src
     assert src.count("for (int32_t layer = 0;") == 1
     assert "tl_hvx_gemm_weight_row_pairs<256, 128>" in src

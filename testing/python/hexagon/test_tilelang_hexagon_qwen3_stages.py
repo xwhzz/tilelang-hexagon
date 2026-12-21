@@ -429,9 +429,16 @@ def test_streamed_window_wrap_and_handle_limit():
         plan.check()
 
 
-def test_streamed_kv_schedules(model, host_session):
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_streamed_kv_schedules(model, host_session, monkeypatch, arch):
+    from tilelang.hexagon import target
+
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: arch)
+    factory = Mock(wraps=qwen.make_decode)
+    monkeypatch.setattr(qwen, "make_decode", factory)
     d = Decoder(model, max_pos=1024, max_tokens=1024, prefill_workers=4, streamed_kv=True)
     try:
+        assert [call.kwargs["streamed_kv"] for call in factory.call_args_list] == [arch == "v79"] * 3
         for st in d.stages:
             assert st.kv == st.decode[19:21] == st.prefill[16:18]
             assert all(kv.streamed and kv._allocation.writable for kv in st.kv)
