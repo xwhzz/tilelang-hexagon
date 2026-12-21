@@ -16,14 +16,13 @@ import torch
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime import fastrpc, session
 from tilelang.hexagon.runtime.config import domain_id, hlos
+from session_test_utils import HEAVY, N, dma_step, stamp
 
 DEVICE = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
 MULTI_PROCESS = pytest.mark.skipif(
     hlos() == "android" and domain_id() != 3,
     reason="multiple DSP processes on Android require the default cDSP domain",
 )
-
-N = 4096
 
 
 @T.prim_func
@@ -53,21 +52,6 @@ def deep(a: T.Tensor((N,), "float32"), out: T.Tensor((N,), "float32")):
 
 
 @T.prim_func
-def dma_step(a: T.Tensor((N,), "float32"), out: T.Tensor((N,), "float32")):
-    """out = a + 1 through VTCM, its DDR buffers moved by DMA alone: data that
-    crosses DSP processes, whose caches are their own."""
-    with T.Kernel(1):
-        T.annotate_dma_only(a, out)
-        s = T.alloc_shared((N,), "float32")
-        T.dma_copy(a, s)
-        T.dma_wait()
-        for i in T.Parallel(N):
-            s[i] = s[i] + T.float32(1)
-        T.dma_copy(s, out)
-        T.dma_wait()
-
-
-@T.prim_func
 def hmx_gemm(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 32), "float16"), C: T.Tensor((64, 32), "float32")):
     with T.Kernel(1):
         a = T.alloc_shared((64, 64), "float16")
@@ -77,13 +61,6 @@ def hmx_gemm(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 32), "float16"),
         T.copy(B, b)
         T.gemm(a, b, c, clear_accum=True)
         T.copy(c, C)
-
-
-@T.prim_func
-def stamp(step: T.int32, out: T.Tensor((128,), "int32")):
-    """out[step] = step + 1: a pipeline stage's step index."""
-    with T.Kernel(1):
-        out[step] = step + 1
 
 
 def _exp(fast: bool):
@@ -512,11 +489,24 @@ def test_uint32_tensor_and_scalar_arguments_keep_all_bits():
             assert struct.unpack("<4I", dst.read()) == tuple((word + first + 1) & 0xFFFFFFFF for word in words)
 
 
-def test_imported_helper_preceding_the_kernel_entry(monkeypatch):
+@pytest.fixture
+def offline_jit(monkeypatch):
+    """Capture the adapter's Session inputs without SDK setup or device discovery."""
+    from tilelang.hexagon.runtime.env import HexagonSDK
+
+    seen = []
+    fake = SimpleNamespace(kernels=[lambda *args: None], close=lambda: None)
+    # The JIT cache resolves its deployment identity before opening a Session.
+    monkeypatch.setenv("TILELANG_HEXAGON_DEVICE", "offline-jit")
+    monkeypatch.setattr(HexagonSDK, "validate", lambda self: self)
+    monkeypatch.setattr(session.Session, "of_lowered", classmethod(lambda cls, lowered, **kw: seen.extend(lowered) or fake))
+    return seen
+
+
+def test_imported_helper_preceding_the_kernel_entry(offline_jit):
     import tilelang
     from tilelang import tvm
     from tilelang.hexagon.runtime.adapter import HexagonKernelAdapter
-    from tilelang.hexagon.runtime.env import HexagonSDK
 
     @T.prim_func
     def add_one(x: T.Tensor((1,), "int32"), y: T.Tensor((1,), "int32")):
@@ -529,13 +519,9 @@ def test_imported_helper_preceding_the_kernel_entry(monkeypatch):
     assert name == "add_one_kernel"
     assert source.index("int increment(") < source.index(f"int32_t {name}(")
 
-    captured = []
-    monkeypatch.setattr(HexagonSDK, "validate", lambda self: self)
-    fake = SimpleNamespace(kernels=[lambda *args: None], close=lambda: None)
-    monkeypatch.setattr(session.Session, "of_lowered", classmethod(lambda cls, kernels, **kwargs: captured.extend(kernels) or fake))
     tilelang.compile(add_one, target="hexagon", out_idx=[1])
-    assert captured[0][:2] == lowered[:2]
-    assert "tl_hexagon_run_kernel<false, false>" not in session.gen_dsp("jit", [(captured[0][0], captured[0][1], [])])
+    assert offline_jit[0][:2] == lowered[:2]
+    assert "tl_hexagon_run_kernel<false, false>" not in session.gen_dsp("jit", [(offline_jit[0][0], offline_jit[0][1], [])])
     # The exported C symbol and the IRModule's lookup key can differ.
     func = add_one.with_attr("global_symbol", name).with_attr("tl.readonly_param_indices", [0])
     mod = tvm.IRModule({"internal": func})
@@ -746,7 +732,7 @@ def test_mixed_session_selects_resource_policy_per_kernel():
     assert "return tl_hexagon_run_kernel<true>([&]() { return cooperative(); });" in oneshot
 
 
-def test_session_skips_take_and_give_only_for_proven_resource_free_kernels(tmp_path, monkeypatch):
+def test_session_skips_take_and_give_only_for_proven_resource_free_kernels(tmp_path, monkeypatch, offline_jit):
     import json
     import tilelang
     from tilelang.env import env
@@ -783,15 +769,10 @@ def test_session_skips_take_and_give_only_for_proven_resource_free_kernels(tmp_p
         assert "tl_hexagon_run_kernel<false, false>" not in session.gen_dsp("mixed", [*kernels, opaque])
 
     from tilelang.hexagon.runtime.adapter import HexagonKernelAdapter
-    from tilelang.hexagon.runtime.env import HexagonSDK
 
-    seen = []
-    fake = SimpleNamespace(kernels=[lambda *args: None], close=lambda: None)
-    monkeypatch.setattr(HexagonSDK, "validate", lambda self: self)
-    monkeypatch.setattr(session.Session, "of_lowered", classmethod(lambda cls, lowered, **kw: seen.extend(lowered) or fake))
     tilelang.compile(add, target="hexagon", out_idx=2)
     HexagonKernelAdapter(kernels[0][2], [], None, str(source)).close()
-    generated, supplied = [(n, src, []) for n, src, _, _ in seen]
+    generated, supplied = [(n, src, []) for n, src, _, _ in offline_jit]
     assert "tl_hexagon_run_kernel<false, false>" in session.gen_dsp("jit", [generated])
     assert "tl_hexagon_run_kernel<false, false>" not in session.gen_dsp("raw", [supplied])
 
@@ -1237,6 +1218,7 @@ int32_t stack_info(int32_t* out) {
 
 
 @DEVICE
+@HEAVY
 def test_a_large_resident_argument_adds_no_cost(sess):
     _, k_add = sess.kernels
     x = torch.randn(N)
@@ -1263,12 +1245,16 @@ def _f32(buf):
 
 @DEVICE
 @MULTI_PROCESS
-def test_processes_have_their_own_addresses():
-    # The same 2.5 GiB mapped into two processes: 5 GiB of mappings, more than
-    # one process's 4 GB of addresses hold.
+@pytest.mark.parametrize("size", [pytest.param(N * 4, id="small"), pytest.param(512 << 20, id="5GiB-mapped", marks=HEAVY)])
+def test_processes_have_their_own_addresses(size):
+    # Keep the same five mappings on both processes in the small case.
+    # The stress case exceeds a single process's 4 GB address space.
     with session.Session([(fill, [1])], processes=2) as s:
-        bufs = [s.buffer(512 << 20) for _ in range(5)]
-        for buf in bufs:
+        bufs = [s.buffer(size) for _ in range(5)]
+        for i, buf in enumerate(bufs):
+            s.kernels[0](torch.tensor([float(i + 1)]), buf.at(0, N * 4), process=i % 2)
+        for i, buf in enumerate(bufs):
+            torch.testing.assert_close(_f32(buf.at(0, N * 4)), torch.full((N,), float(i + 1)))
             buf.free()
 
 

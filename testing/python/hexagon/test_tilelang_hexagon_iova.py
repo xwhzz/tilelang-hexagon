@@ -10,9 +10,9 @@ import pytest
 from tilelang.engine.param import KernelParam
 from tilelang.hexagon.runtime import session
 from tilelang.hexagon.runtime.config import hlos
+from session_test_utils import HEAVY, LAYER, MIB, build_offline, measure_model, streamed_kernels
 
 BOARD = os.environ.get("HEXAGON_DSP_ARCH") == "v73" and hlos() == "linux"
-MIB = 1 << 20
 
 
 def _kernels():
@@ -80,10 +80,9 @@ def probe_agent(monkeypatch):
 
 
 @pytest.mark.skipif(not BOARD, reason="requires the v73 Linux SDK")
+@HEAVY
 def test_iova_probe_offline(tmp_path, probe_agent):
-    from testing.python.hexagon.test_tilelang_hexagon_streamed import _build_offline
-
-    _build_offline(tmp_path, _kernels())
+    build_offline(tmp_path, _kernels())
 
 
 def _probe_samples(mib, count):
@@ -129,6 +128,7 @@ def _probe_samples(mib, count):
     not BOARD or os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("TL_HEXAGON_IOVA_PROBE") != "1",
     reason="explicit opt-in for the SA8650 registration probe",
 )
+@HEAVY
 def test_iova_probe_device(probe_agent):
     _probe_samples(64, 1)
     print("IOVA probe verified and closed", flush=True)
@@ -139,6 +139,7 @@ def test_iova_probe_device(probe_agent):
     reason="explicit opt-in for the SA8650 registration sweep",
 )
 @pytest.mark.parametrize("mib", [1, 16, 64, 104, 256, 512])
+@HEAVY
 def test_iova_cost_device(probe_agent, mib):
     first, *warm = _probe_samples(mib, 4)
     release, register = (statistics.median(column) for column in zip(*warm, strict=True))
@@ -157,8 +158,6 @@ def _case(name):
 
 @_case("tiny")
 def test_iova_tiny_device(monkeypatch):
-    from testing.python.hexagon.test_tilelang_hexagon_streamed import _kernels as streamed_kernels
-
     monkeypatch.setattr(session, "CALL_TIMEOUT", 30.0)
     with session.Session.of_lowered(streamed_kernels(), domain=3, streamed_budget=2 * MIB, iova_budget=2 * MIB) as s:
         assert s._recycle_iova
@@ -185,8 +184,6 @@ def test_iova_tiny_device(monkeypatch):
 
 @_case("gang")
 def test_iova_gang_device(monkeypatch):
-    from testing.python.hexagon.test_tilelang_hexagon_streamed import _kernels as streamed_kernels
-
     monkeypatch.setattr(session, "CALL_TIMEOUT", 30.0)
     with session.Session.of_lowered(streamed_kernels(), domains=[3, 4], processes=2, iova_budget=8192) as s:
         assert s._recycle_iova
@@ -204,15 +201,13 @@ def test_iova_gang_device(monkeypatch):
 
 
 @_case("model")
+@HEAVY
 def test_iova_model_device(monkeypatch):
-    from testing.python.hexagon.test_tilelang_hexagon_streamed import LAYER, _measure_model
-    from testing.python.hexagon.test_tilelang_hexagon_streamed import _kernels as streamed_kernels
-
     monkeypatch.setattr(session, "CALL_TIMEOUT", 60.0)
     print("Allocating 44 x 104 MiB on domain 3, 20 resident and 24 streamed", flush=True)
     with session.Session.of_lowered(streamed_kernels(), domain=3, streamed_budget=2 * LAYER, iova_budget=2 * LAYER) as s:
         assert s._recycle_iova
-        _measure_model(s)
+        measure_model(s)
     print("IOVA model completed and closed", flush=True)
 
 

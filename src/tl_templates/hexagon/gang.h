@@ -98,12 +98,3 @@ static inline int32_t tl_gang_barrier(void *control) {
 static inline int32_t tl_gang_ok() {
   return tl_gang::active.control && tl_gang::active.status == tl_gang::ok;
 }
-
-// Time one round trip in 19.2 MHz qtimer ticks, without timing the store
-// of the sample into a kernel output buffer.
-static inline int32_t tl_gang_barrier_ticks(void *control) {
-  uint64_t start = HAP_perf_get_qtimer_count();
-  if (tl_gang_barrier(control))
-    return -1;
-  return (int32_t)(HAP_perf_get_qtimer_count() - start);
-}

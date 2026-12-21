@@ -12,6 +12,7 @@ import torch
 
 from tilelang.hexagon.runtime import session
 from tilelang.hexagon.runtime.config import hlos
+from session_test_utils import N, build_offline, dma_step, stamp
 
 CASES = ("open", "trivial", "handoff", "concurrent", "pipeline")
 DOMAINS = (3, 4)
@@ -24,12 +25,8 @@ def _kernels(case):
     if case == "open":
         return []
     if case == "trivial":
-        from testing.python.hexagon.test_tilelang_hexagon_session import stamp
-
         return [(stamp, [1])]
     if case == "handoff":
-        from testing.python.hexagon.test_tilelang_hexagon_session import dma_step
-
         return [(dma_step, [1])]
     from examples.hexagon.example_gemv_w4a16 import make_gemv
 
@@ -40,9 +37,7 @@ def _kernels(case):
 @pytest.mark.parametrize("case", ["open", "trivial", "handoff", "pipeline"])
 def test_domains_offline(tmp_path, case):
     """Build each distinct skel and its agent, without a device transport."""
-    from testing.python.hexagon.test_tilelang_hexagon_streamed import _build_offline
-
-    _build_offline(tmp_path, session.lower_kernels(_kernels(case)))
+    build_offline(tmp_path, session.lower_kernels(_kernels(case)))
 
 
 def _trivial(s):
@@ -58,8 +53,6 @@ def _trivial(s):
 
 
 def _handoff(s):
-    from testing.python.hexagon.test_tilelang_hexagon_session import N
-
     src, shared, out = s.buffer(N * 4, [0]), s.buffer(N * 4, [0, 1]), s.buffer(N * 4, [1])
     src.write(torch.arange(N, dtype=torch.float32))
     k = s.kernels[0]

@@ -11,8 +11,9 @@ import pytest
 
 from tilelang.engine.param import KernelParam
 from tilelang.hexagon import language as T
-from tilelang.hexagon.runtime.config import hlos
 from tilelang.hexagon.runtime import fastrpc, session
+from tilelang.hexagon.runtime.config import hlos
+from session_test_utils import HEAVY, build_offline, heavy_if
 
 
 def test_concurrent_scheduler_on_host(tmp_path):
@@ -49,10 +50,23 @@ SWEEP_BYTES = max(SWEEP_MIB) << 20
 SWEEP_CHUNKS = SWEEP_BYTES // CHUNK
 
 
+BARRIER_TIMER = """
+// Time one round trip in 19.2 MHz qtimer ticks, without timing the store
+// of the sample into a kernel output buffer.
+static inline int32_t tl_gang_barrier_ticks(void *control) {
+  uint64_t start = HAP_perf_get_qtimer_count();
+  if (tl_gang_barrier(control))
+    return -1;
+  return (int32_t)(HAP_perf_get_qtimer_count() - start);
+}
+"""
+
+
 def _latency(count):
     @T.prim_func
     def latency(control: T.Tensor((1024,), "int32"), ticks: T.Tensor((count,), "int32")):
         with T.Kernel(1):
+            T.import_source(BARRIER_TIMER)
             for i in T.serial(count):
                 ticks[i] = T.call_extern("int32", "tl_gang_barrier_ticks", control.access_ptr("rw"))
 
@@ -212,10 +226,8 @@ def _kernels(case):
 
 
 @pytest.mark.skipif(os.environ.get("HEXAGON_DSP_ARCH") != "v73" or hlos() != "linux", reason="requires the v73 Linux SDK")
-@pytest.mark.parametrize("case", ["smoke", "latency", "exchange", "stream", "ring", "sweep"])
+@pytest.mark.parametrize("case", ["smoke", "latency", "exchange", "stream", "ring", pytest.param("sweep", marks=HEAVY)])
 def test_gangs_offline(tmp_path, case):
-    from testing.python.hexagon.test_tilelang_hexagon_streamed import _build_offline
-
     lowered = session.lower_kernels(_kernels(case))
     if case == "exchange":
         cached, dma = (entry[1] for entry in lowered)
@@ -223,7 +235,7 @@ def test_gangs_offline(tmp_path, case):
         before, after = dma.split("tl_gang_barrier(")
         assert before.index("dma_async_wait") < before.index("tl_cooperative_checkpoint")
         assert after.index("tl_cooperative_checkpoint") < after.index("dma_async_submit")
-    _build_offline(tmp_path, lowered)
+    build_offline(tmp_path, lowered)
 
 
 def _ints(buf):
@@ -374,6 +386,7 @@ def _ring(s, page):
     os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or not os.environ.get("TL_HEXAGON_GANG_CASE"),
     reason="select one SA8650 gang case explicitly",
 )
+@heavy_if(os.environ.get("TL_HEXAGON_GANG_CASE") == "sweep")
 def test_gangs_device(monkeypatch):
     case = os.environ["TL_HEXAGON_GANG_CASE"]
     assert hlos() == "linux" and os.environ.get("HEXAGON_DSP_ARCH") == "v73"

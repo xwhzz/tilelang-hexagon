@@ -822,6 +822,7 @@ def test_qwen3_tensor_parallel_profile_device(model):
     [
         (512, {"processes": 1}),
         (512, {"domains": [3, 4]}),
+        (512, {"processes": 3}),
         (1024, {"processes": 3}),
         (1024, {"streamed": True}),
         (512, {"streamed_kv": True}),
@@ -858,10 +859,10 @@ def test_qwen3_batch_pipeline(model, host_session, monkeypatch, rows, options):
     try:
         assert d.w8a8 and d.prefill_rows == rows
         assert all(st.prefill[16:18] == st.kv for st in d.stages)
-        d.CALL_STEPS = 1
         for n in (1, 127, 128, 129, 511, 512, 513, 1023, 1024, 1025):
             ids = (torch.arange(n) * 11 + 1) % d.c.vocab
             pos = 1536 - n
+            d.CALL_STEPS = 1
             d.session.calls.clear()
             d.prefill(ids.tolist(), pos)
             count = -(-n // rows)
@@ -872,6 +873,13 @@ def test_qwen3_batch_pipeline(model, host_session, monkeypatch, rows, options):
             last = (count - 1) * rows
             got = torch.frombuffer(bytearray(d.batch_x.read(4 * (n - last))), dtype=torch.int32)
             assert torch.equal(got, ids[last:] + torch.arange(pos + last, 1536) + 3)
+            if count > 1 and d.session.processes == 3:
+                d.CALL_STEPS = Decoder.CALL_STEPS
+                d.session.calls.clear()
+                d.batch_x.write(bytes(d.batch_x.nbytes))
+                d.prefill(ids.tolist(), pos)
+                assert d.session.calls == [(0, count)]
+                assert d.batch_x.read(got.nbytes) == got.numpy().tobytes()
         for ids, pos in (([], 0), ([0], -1), ([0], 1536), ([d.c.vocab], 0)):
             with pytest.raises(ValueError):
                 d.prefill(ids, pos)

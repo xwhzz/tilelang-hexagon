@@ -1,22 +1,24 @@
 """Sliced Qwen3 W8A8 projections and streamed arithmetic."""
 
+import hashlib
 import os
 import re
 import sys
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from tilelang.hexagon.runtime.session import lower_kernels
-from test_tilelang_hexagon_qwen3_decode import _shapes, _wide
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
 import bundle  # noqa: E402
 import prefill_qwen3 as pp  # noqa: E402
 import quantize  # noqa: E402
 from tiny import tiny_qwen3  # noqa: E402
+from qwen3_test_utils import _header, _shapes, _wide, _write_model  # noqa: E402
 
 
 def test_streamed_token_batch(tmp_path, monkeypatch):
@@ -123,7 +125,6 @@ def test_single_slice_tiny_lowers(dim):
 
 
 def test_prefill_8b_placements():
-    from test_tilelang_hexagon_qwen3_decode import _header
     import stages
 
     c = _wide(36)
@@ -172,7 +173,6 @@ def test_overlap_residual_dma(start):
 
 def test_overlap_8b_plan():
     import stages
-    from test_tilelang_hexagon_qwen3_decode import _header
 
     c = _wide(36)
     args = c, _header(c), 4096, "auto", 4096
@@ -186,7 +186,6 @@ def test_overlap_8b_plan():
 
 def test_tensor_parallel_8b_plan():
     import stages
-    from test_tilelang_hexagon_qwen3_decode import _header
 
     c = _wide(36)
     h = _header(c)
@@ -232,12 +231,57 @@ def test_tensor_parallel_8b_lowers():
             assert any(f", {direction}))" in line for line in accesses), name
 
 
+def _first(mask):
+    return tuple(mask.nonzero()[0].tolist())
+
+
+def _mismatch(got, expected, mask):
+    i = _first(mask)
+    error = (got.float() - expected.float()).abs()
+    finite = error[torch.isfinite(error)]
+    peak = finite.max().item() if finite.numel() else float("nan")
+    return (
+        f"first={i} got={got[i].item()} expected={expected[i].item()} max_abs_finite={peak} "
+        f"finite got={torch.isfinite(got).sum().item()}/{got.numel()} expected={torch.isfinite(expected).sum().item()}/{expected.numel()}"
+    )
+
+
+def _same(got, expected, where):
+    assert got.shape == expected.shape, (where, got.shape, expected.shape)
+    assert torch.equal(got, expected), f"{where} {_mismatch(got, expected, got != expected)}"
+
+
 def _peak(got, expected, tolerance):
     error = float((got - expected).abs().max() / expected.abs().max().clamp_min(1e-8))
-    assert error <= tolerance, error
+    if not error <= tolerance:
+        diff = (got - expected).abs()
+        bad = ~torch.isfinite(diff) | (diff > tolerance * expected.abs().max().clamp_min(1e-8))
+        raise AssertionError(f"relative peak={error} limit={tolerance} {_mismatch(got, expected, bad if bad.any() else diff != 0)}")
 
 
-def _append(d, prefix, prompt):
+def _check_phases(phases, names):
+    bad = ~(phases > 0)
+    if bad.any():
+        b, layer, worker, phase = _first(bad)
+        raise AssertionError(
+            f"batch={b} layer={layer} worker={worker} phase={names[phase]} cycles={phases[b, layer, worker, phase].item()}"
+        )
+
+
+def test_prefill_failure_details():
+    actual = torch.tensor([[1.0, 2.0], [3.0, float("nan")]])
+    expected = torch.tensor([[1.0, 5.0], [3.0, 4.0]])
+    with pytest.raises(AssertionError, match=r"K0 first=\(0, 1\).*max_abs_finite=3.0.*got=3/4 expected=4/4"):
+        _same(actual, expected, "K0")
+    with pytest.raises(AssertionError, match=r"relative peak=nan.*first=\(0, 1\)"):
+        _peak(actual, expected, 0.06)
+    phases = torch.ones((2, 1, 4, 2), dtype=torch.int64)
+    phases[1, 0, 2, 1] = 0
+    with pytest.raises(AssertionError, match="batch=1 layer=0 worker=2 phase=gate/up cycles=0"):
+        _check_phases(phases, ("norm", "gate/up"))
+
+
+def _append(d, prefix, prompt, *, split=None):
     # Poison the physical tail and check every untouched key and value.
     d.reset()
     for st in d.stages:
@@ -245,21 +289,70 @@ def _append(d, prefix, prompt):
             buf.write(torch.full((buf.nbytes // 2,), float("nan"), dtype=torch.float16))
     d.run(prefix, 0, len(prefix), len(prefix))
     before = d.kv_positions(d.max_pos)
-    d.prefill(prompt, len(prefix))
+    if split is None:
+        d.prefill(prompt, len(prefix))
+    else:
+        # Only vary prefill RPC boundaries, leaving the prefix and continuation alone.
+        steps = -(-len(prompt) // d.prefill_rows)
+        with (
+            patch.object(d, "CALL_STEPS", 1 if split else d.CALL_STEPS),
+            patch.object(d.session, "pipeline", wraps=d.session.pipeline) as calls,
+        ):
+            d.prefill(prompt, len(prefix))
+        assert [call.args[1] for call in calls.call_args_list] == ([1] * steps if split else [steps])
     end = len(prefix) + len(prompt)
     after = d.kv_positions(d.max_pos)
     cache = []
     for layer, (old, new) in enumerate(zip(before, after, strict=True)):
         for kind, a, b in zip(("K", "V"), old[:2], new[:2], strict=True):
             where = f"{len(d.stages)} stage(s), layer {layer} {kind}, append [{len(prefix)}, {end})"
-            assert torch.equal(a[:, : len(prefix)], b[:, : len(prefix)]), where
-            assert torch.isnan(b[:, end:]).all(), where
-            finite = torch.isfinite(b[:, :end]).all(dim=-1)
-            assert finite.all(), f"{where}, first nonfinite (head, position) {(~finite).nonzero()[0].tolist()}"
+            _same(b[:, : len(prefix)], a[:, : len(prefix)], f"{where} prefix")
+            tail = torch.isnan(b[:, end:])
+            assert tail.all(), f"{where} first changed tail offset={_first(~tail)}"
+            finite = torch.isfinite(b[:, :end])
+            assert finite.all(), (
+                f"{where} first nonfinite (head, position, channel)={_first(~finite)} finite={finite.sum().item()}/{finite.numel()}"
+            )
             cache.append(b[:, :end])
     rows = (len(prompt) - 1) % d.prefill_rows + 1
     x = torch.frombuffer(bytearray(d.batch_x.read(rows * d.c.dim * 4)), dtype=torch.float32).reshape(rows, d.c.dim)
     return x, cache
+
+
+@device
+def test_three_process_prefill_device(tmp_path):
+    """#561. Exercise several turns in one RPC on three PDs on the same cDSP."""
+    from decode import Decoder
+
+    c, w, q = tiny_qwen3(vocab=1409, layers=3)
+    path = str(tmp_path / "tiny.bundle")
+    bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+    d = Decoder(path, max_pos=1536, max_tokens=1536, prefill_rows=512, processes=3)
+    try:
+        assert d.w8a8 and len(d.session.domains) == 3 and len(set(d.session.domains)) == 1
+        assert [st.process for st in d.stages] == [0, 1, 2]
+        prefix = [11, 23, 19]
+
+        def run(tokens, split):
+            print(f"3 PDs workers={d.prefill_workers} append={len(tokens)} split={split}", flush=True)
+            x, kv = _append(d, prefix, tokens, split=split)
+            ids, logits = d.run([40], len(prefix) + len(tokens), 4, 1)
+            return ids, [x, *kv, logits]
+
+        for n in (513, 1025):
+            tokens = [(i * 37) % c.vocab for i in range(n)]
+            ids, tensors = run(tokens, split=False)
+            expected, reference = run(tokens, split=True)
+            _compare_prefill(n, c.layers, ids, expected, tensors, reference)
+    finally:
+        d.close()
+
+
+def _compare_prefill(n, layers, ids, expected, tensors, reference):
+    names = ["residual", *(f"{key}{i}" for i in range(layers) for key in ("K", "V")), "logits"]
+    for name, a, b in zip(names, tensors, reference, strict=True):
+        _same(a, b, f"append={n} {name}")
+    _same(torch.tensor(ids), torch.tensor(expected), f"append={n} continuation")
 
 
 @device
@@ -388,80 +481,99 @@ def test_overlap_prefill_device(tmp_path):
             d.close()
 
 
+def _wide_bundle(tmp_path):
+    """Identify the actual input bytes, including for a reused decode fixture."""
+    existing = os.environ.get("TL_HEXAGON_QWEN3_WIDE_BUNDLE")
+    path = existing or str(tmp_path / "exact.bundle")
+    print(f"exact-width fixture setup path={path} reused={bool(existing)}", flush=True)
+    if not existing:
+        _write_model(path, True)
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    print(f"fixture sha256={digest.hexdigest()}", flush=True)
+    config = bundle.read_header(path)["config"]
+    shape = tuple(config[k] for k in ("dim", "ff", "heads", "kv_heads", "layer_types", "vocab"))
+    assert shape == (4096, 12288, 32, 8, ["full_attention"], 1409), f"unexpected exact-width fixture {shape}"
+    return path
+
+
+def _open_prefill(path, **options):
+    """Report a real FastRPC build or cache hit independently of numerical checks."""
+    from decode import Decoder
+    from tilelang.hexagon.runtime import build
+
+    print(f"decoder setup arch={os.environ.get('HEXAGON_DSP_ARCH')} {options}", flush=True)
+    with patch.object(build, "_build", wraps=build._build) as compile_project:
+        try:
+            d = Decoder(path, max_pos=1536, max_tokens=1536, **options)
+        except Exception:
+            print(f"decoder setup failed, FastRPC build attempted={compile_project.called}", flush=True)
+            raise
+    state = "cold (built)" if compile_project.called else "warm (cache hit)"
+    print(f"decoder ready FastRPC={state} domains={d.session.domains} rows={d.prefill_rows} workers={d.prefill_workers}", flush=True)
+    return d
+
+
 @device
 @pytest.mark.skipif(os.environ.get("TL_HEXAGON_DOMAINS") != "3,4", reason="requires both SA8650 cDSPs")
 @pytest.mark.parametrize("wide", [False, True], ids=["tiny", "exact-width"])
 def test_tensor_parallel_prefill_device(tmp_path, wide):
     """One process and P4 share the same model, prompt and greedy continuation."""
-    from decode import Decoder
-    from test_tilelang_hexagon_qwen3_decode import _write_model
-
-    path = str(tmp_path / "model.bundle")
     if wide:
-        # Allow reusing the one-layer fixture from the decode checks.
-        existing = os.environ.get("TL_HEXAGON_QWEN3_WIDE_BUNDLE")
-        if existing:
-            path = existing
-        else:
-            _write_model(path, True)
+        path = _wide_bundle(tmp_path)
         lengths = (128, 513)
     else:
+        path = str(tmp_path / "model.bundle")
         c, w, q = tiny_qwen3(vocab=1409, layers=3)
         bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
         lengths = (5, 129, 512, 513, 1025)
     prefix = [11, 1408, 19]
     baseline = {}
     for tp in (False, True):
-        print(f"tensor_parallel={tp} opening decoder", flush=True)
-        d = Decoder(path, max_pos=1536, max_tokens=1536, processes=2 if tp else 1, tensor_parallel=tp)
+        d = _open_prefill(path, processes=2 if tp else 1, tensor_parallel=tp)
         try:
             assert d.w8a8 and (d.prefill_rows, d.prefill_workers) == (512, 4)
-            if wide:
-                assert (d.c.dim, d.c.ff, d.c.heads, d.c.kv_heads, d.c.layers, d.c.vocab) == (4096, 12288, 32, 8, 1, 1409)
             for n in lengths:
                 print(f"tensor_parallel={tp} append={n}", flush=True)
                 # Visit both embedding owners, including the last real row.
                 prompt = [(7, 1408, 767, 768, 11)[i] if i < 5 else (i * 37) % d.c.vocab for i in range(n)]
-                d.CALL_STEPS = 2 if tp else Decoder.CALL_STEPS
-                x, kv = _append(d, prefix, prompt)
-                d.CALL_STEPS = Decoder.CALL_STEPS
+                with patch.object(d, "CALL_STEPS", 2 if tp else d.CALL_STEPS):
+                    x, kv = _append(d, prefix, prompt)
                 ids, logits = d.run([40], len(prefix) + n, 4, 1)
                 tensors = [x, *kv, logits]
                 if not tp:
                     baseline[n] = ids, tensors
                 else:
                     expected, ref = baseline[n]
-                    assert ids == expected, n
-                    names = ["residual", *(f"{key}{i}" for i in range(d.c.layers) for key in ("K", "V")), "logits"]
-                    for name, a, b in zip(names, tensors, ref, strict=True):
-                        assert torch.equal(a, b), (n, name, (a.float() - b.float()).abs().max().item())
+                    _compare_prefill(n, d.c.layers, ids, expected, tensors, ref)
         finally:
             d.close()
 
 
 @device
 def test_exact_width_prefill_device(tmp_path):
-    from test_tilelang_hexagon_qwen3_decode import _write_model
-    from decode import Decoder
     from prefill_int8 import PHASES, COUNTERS
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
 
-    path = str(tmp_path / "exact.bundle")
-    c, _ = _write_model(path, True)
+    path = _wide_bundle(tmp_path)
     arch = hexagon_arch(determine_target("hexagon", return_object=True))
     ref = quantize.StreamedW8A8Model(path, arch=arch)
     for rows, workers in [(512, 4), (1024, 4)] + ([(512, 6)] if arch == "v79" else []):
-        d = Decoder(path, max_pos=1536, max_tokens=1536, prefill_rows=rows, prefill_workers=workers, profile_prefill=True)
+        d = _open_prefill(path, prefill_rows=rows, prefill_workers=workers, profile_prefill=True)
         try:
+            c = d.c
             prompt = torch.arange(rows + 1) % c.vocab
+            print(f"profile append={len(prompt)}", flush=True)
             d.prefill(prompt.tolist())
             phases, counts = d.prefill_profile(len(prompt), details=True)
-            assert (phases > 0).all()
+            _check_phases(phases, PHASES)
             for batch, valid in enumerate((rows, 1)):
                 gate = counts[batch, 0, :, PHASES.index("gate/up")].sum(0)
-                assert gate[COUNTERS.index("FP32 chunks")] == -(-valid // 128) * 2 * (c.ff // 64)
-                assert gate[COUNTERS.index("FP16 chunks")] == 0
+                assert gate[COUNTERS.index("FP32 chunks")] == -(-valid // 128) * 2 * (c.ff // 64), (batch, valid, gate)
+                assert gate[COUNTERS.index("FP16 chunks")] == 0, (batch, valid, gate)
                 for i, name in enumerate(PHASES):
                     counters = {k: int(v) for k, v in zip(COUNTERS, counts[batch, 0, :, i].sum(0), strict=True) if v}
                     print(rows, workers, batch, name, int(phases[batch, 0, :, i].max()), counters)
