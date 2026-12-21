@@ -578,6 +578,7 @@ def add_placement_arguments(parser) -> None:
     parser.add_argument("--processes", default="auto", help="DSP processes for staged bundles (default: fewest that fit)")
     parser.add_argument("--domains", type=lambda s: [int(d) for d in s.split(",")], help="Qwen3 FastRPC domains in process order, e.g. 3,4")
     parser.add_argument("--streamed", action="store_true", help="Qwen3: stream layer weights on a single process")
+    parser.add_argument("--tensor-parallel", action="store_true", help="Qwen3: split every layer across cDSP domains 3 and 4")
 
 
 def placement_options(args) -> dict:
@@ -590,6 +591,8 @@ def placement_options(args) -> dict:
         opts["domains"] = args.domains
     if args.streamed:
         opts["streamed"] = True
+    if args.tensor_parallel:
+        opts["tensor_parallel"] = True
     return opts
 
 
@@ -613,7 +616,9 @@ class Decoder:
     that fit at max_pos). Each step goes through the stages in strict
     order. Qwen3 can assign one FastRPC domain per process via `domains`,
     or map only the current and next stages' layer weights on one process
-    via `streamed=True`. Embedding, head and KV stay resident.
+    via `streamed=True`. With `tensor_parallel=True` the two cDSPs instead
+    run every layer together on domains 3 and 4. Embedding, head and KV
+    stay resident.
 
     An LFM2 bundle of group-64 Q4 projections prefills with the token-batch
     W8A8 kernel (prefill_int8.py) unless `w8a8` is False (select_w8a8); True
@@ -634,6 +639,7 @@ class Decoder:
         *,
         streamed: bool = False,
         domains: list[int] | None = None,
+        tensor_parallel: bool = False,
         w8a8: bool | None = None,
         prefill_workers: int | None = None,
         profile_prefill: bool = False,
@@ -644,13 +650,14 @@ class Decoder:
         # The fp16 bundle has no quantized tensors.
         self.fp16 = fp16 = not header["quant"]
         self.qwen3 = not fp16 and not c.tied
+        self.tensor_parallel = tensor_parallel
         if self.qwen3:
             if prefill_rows not in ("auto", None):
                 raise ValueError("Qwen3 runs prompts through decode, use prefill_rows=None")
             prefill_rows = None
         else:
-            if streamed or domains is not None:
-                raise ValueError("streamed weights and domain placement are only available for Qwen3 Q4")
+            if streamed or domains is not None or tensor_parallel:
+                raise ValueError("streamed weights, domain placement and tensor parallelism are only available for Qwen3 Q4")
             assert max_pos % POS_BLOCK == 0
         self.w8a8 = w8a8 = select_w8a8(header, prefill_rows, w8a8)
         if prefill_workers is not None and not w8a8:
@@ -662,7 +669,16 @@ class Decoder:
         self.prefill_rows = (512 if w8a8 else 256 if fp16 else 128) if prefill_rows == "auto" else prefill_rows
         if self.qwen3:
             self.session, self.stages, bufs = stages.open_qwen3(
-                c, header, bundle_path, device_path, max_pos, max_tokens, processes, streamed=streamed, domains=domains
+                c,
+                header,
+                bundle_path,
+                device_path,
+                max_pos,
+                max_tokens,
+                processes,
+                streamed=streamed,
+                domains=domains,
+                tensor_parallel=tensor_parallel,
             )
             self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
         elif fp16:
@@ -793,6 +809,10 @@ class Decoder:
         positions of [0, n) its cache holds (decode_fp16.kv_positions)."""
         import decode_fp16
 
+        if self.tensor_parallel:
+            # Both layouts put the KV head outside all layer and tile axes.
+            k, v = (b"".join(st.kv[j].read() for st in self.stages) for j in range(2))
+            return decode_fp16.kv_positions(self.c, self.max_pos, k, v, n)
         out = []
         for st in self.stages:
             if any(self.c.is_attention(i) for i in st.layers):

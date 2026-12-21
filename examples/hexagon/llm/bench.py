@@ -70,6 +70,8 @@ def main():
     )
     stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
     if decoder.qwen3 and stages:
+        if args.tensor_parallel:
+            stages = f"[0, {decoder.c.layers}) tensor parallel"
         stages += f" on domains {decoder.session.domains}"
         if args.streamed:
             stages += f", {decoder.session.streamed_budget} streamed bytes at once"

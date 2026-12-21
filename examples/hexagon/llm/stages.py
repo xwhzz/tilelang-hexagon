@@ -38,6 +38,8 @@ class Stage:
     kv: list = field(default_factory=list)
     conv_state: DeviceBuffer | None = None
     kernel: int | None = None
+    # Set for the two concurrent members of a single tensor-parallel stage.
+    control: DeviceBuffer | None = None
 
 
 def _stages(parts, streamed=False):
@@ -175,7 +177,12 @@ def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, 
         for st, a in zip(stages, args, strict=True):
             k = st.index if st.kernel is None else st.kernel
             calls.append((session.kernels[first + k], st.process, [*a, session.STEP + s0]))
-        session.pipeline(calls, min(call_steps, steps - s0))
+        count = min(call_steps, steps - s0)
+        control = stages[0].control
+        if control is None:
+            session.pipeline(calls, count)
+        else:
+            session.pipeline([calls], count, control=control)
         seconds += session.last_run_seconds()
     return seconds
 
@@ -371,7 +378,74 @@ def _validate_qwen3(c, header):
             raise ValueError(f"invalid dtype, layout or byte count for {name}")
 
 
-def _qwen3_buffers(c: Config, header: dict, max_pos: int, max_tokens: int, stages: list[Stage], streamed: bool) -> BufferPlan:
+def _shard(header, rank, name, rows):
+    """Pack this rank's half of each row range in every (layer, K slice).
+
+    The ranges are multiples of a whole panel or scale block. Consequently
+    the byte intervals are identical fractions for codes and scales, even
+    for the two parts of W13 and the three parts of QKV.
+    """
+    t = header["tensors"][name]
+    if name in ("embed", "embed.scale"):
+        # The writer pads the head only. Reserve matching embedding slots
+        # for both ranks but never read beyond the real vocabulary.
+        half = rows[0] // 2
+        start = rank * half
+        count = min(half, t["shape"][0] - start)
+
+        def embed(buf, path, device_path):
+            if count > 0:
+                bundle.load_part(buf, path, header, name, start, count, device_path)
+
+        return (rank, name), bundle.part_nbytes(header, name, half), embed
+
+    planes = prod(t["shape"][:2])
+    stride = t["nbytes"] // (planes * sum(rows))
+
+    def fill(buf, path, device_path):
+        src = dst = 0
+        for _ in range(planes):
+            for span in rows:
+                n = span // 2 * stride
+                bundle.load_bytes(buf.at(dst, n), path, header, name, src + rank * n, n, device_path)
+                src += 2 * n
+                dst += n
+
+    return (rank, name), t["nbytes"] // 2, fill
+
+
+def _gang_buffers(plan, c, header, max_pos, max_tokens, tensor):
+    """P4. Shared read-only norms and tables, private weights and KV."""
+    import decode_qwen3 as q
+    from tilelang.hexagon.runtime.session import Session
+
+    kv = c.kv_heads * c.head_dim
+    padded = header["tensors"]["head"]["shape"][2]
+    projections = {"attn.qkv": (c.dim, kv, kv), "out_proj": (c.dim,), "ffn.w13": (c.ff, c.ff), "ffn.w2": (c.dim,)}
+    plan.pack("norms", [tensor(k) for k in ("op_norm", "ffn_norm", "q_norm", "k_norm", "final_norm")], None)
+    for p in range(2):
+        weights = [_shard(header, p, name + suffix, rows) for name, rows in projections.items() for suffix in ("", ".scale")]
+        plan.pack((p, "weights"), weights, [p])
+        for name in ("embed", "head"):
+            parts = [_shard(header, p, name + suffix, (padded,)) for suffix in ("", ".scale")]
+            plan.pack((p, name + "_rows"), parts, [p])
+        for key in ("kv_k", "kv_v"):
+            plan.add((p, key), c.layers * max_pos * (kv // 2) * 2, [p])
+
+    plan.add("control", Session.control_bytes(1))
+    plan.add("tokens", max_tokens * 4)
+    plan.add("scores", max_tokens * 4)
+    plan.add("sampling", 8)
+    plan.add("logits", padded * 4)
+    plan.add("cand", 2 * q.gang_workers(c) * 4 * 4)
+    plan.add("x", c.dim * 4)
+    plan.add("mix", c.dim * 4)
+    plan.add("ff", c.ff * 4)
+
+
+def _qwen3_buffers(
+    c: Config, header: dict, max_pos: int, max_tokens: int, stages: list[Stage], streamed: bool, *, tensor_parallel=False
+) -> BufferPlan:
     """Pack the stacks by layer range. Only these roots can be streamed."""
     import decode_fp16 as fp
     import decode_qwen3 as q
@@ -394,6 +468,9 @@ def _qwen3_buffers(c: Config, header: dict, max_pos: int, max_tokens: int, stage
     rope = fp.RopeLayout(c)
     for j, key in enumerate(("cos", "sin")):
         plan.add(key, rope.nbytes(max_pos), fill=lambda buf, path, device, j=j: buf.write(tables()[j]))
+    if tensor_parallel:
+        _gang_buffers(plan, c, header, max_pos, max_tokens, tensor)
+        return plan
     plan.add("xs", c.dim * 4)
     plan.add("tokens", max_tokens * 4, sorted({first, last}))
     plan.add("logits", c.vocab * 4, [last])
@@ -425,11 +502,12 @@ def _qwen3_buffers(c: Config, header: dict, max_pos: int, max_tokens: int, stage
     return plan
 
 
-def plan_qwen3(c: Config, header: dict, max_pos: int, processes, max_tokens: int, *, streamed=False, domains=None):
+def plan_qwen3(c: Config, header: dict, max_pos: int, processes, max_tokens: int, *, streamed=False, domains=None, tensor_parallel=False):
     """P1 balances equal-cost FULL layers plus the two resident endpoints.
 
     P2 keeps endpoints, scratch and all KV in one process. Space successive
     cuts evenly to minimize the largest cyclic pair of weight mappings.
+    P4 runs one gang with a resident half of every layer on each domain.
     """
     import decode_fp16 as fp
     import decode_qwen3 as q
@@ -438,6 +516,13 @@ def plan_qwen3(c: Config, header: dict, max_pos: int, processes, max_tokens: int
     if not 0 < max_pos <= 40960 or max_pos % fp.POS_BLOCK or max_tokens < 2:
         raise ValueError("Qwen3 needs a 256-aligned context in [256, 40960] and at least two token slots")
     _validate_qwen3(c, header)
+    if tensor_parallel:
+        if streamed or processes not in ("auto", 2) or (domains is not None and list(domains) != [3, 4]):
+            raise ValueError("tensor-parallel Qwen3 needs two resident processes on domains 3,4")
+        parts = [Stage(p, range(c.layers), p, first=True, last=True) for p in range(2)]
+        plan = _qwen3_buffers(c, header, max_pos, max_tokens, parts, False, tensor_parallel=True)
+        plan.check()
+        return parts, plan
     limit = Session.MAX_PROCESSES
     if domains is not None:
         if not domains or processes not in ("auto", len(domains)):
@@ -482,16 +567,29 @@ def plan_qwen3(c: Config, header: dict, max_pos: int, processes, max_tokens: int
 
 
 def open_qwen3(
-    c: Config, header: dict, path: str, device_path: str | None, max_pos: int, max_tokens: int, processes, *, streamed=False, domains=None
+    c: Config,
+    header: dict,
+    path: str,
+    device_path: str | None,
+    max_pos: int,
+    max_tokens: int,
+    processes,
+    *,
+    streamed=False,
+    domains=None,
+    tensor_parallel=False,
 ):
-    """Open a strict-turn pipeline, sharing identical stage kernels."""
+    """Share identical stage kernels, including both ranks of a gang."""
     import decode_qwen3 as q
-    from decode import make_decode
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
     from tilelang.hexagon.runtime.session import Session
 
-    stages, plan = plan_qwen3(c, header, max_pos, processes, max_tokens, streamed=streamed, domains=domains)
+    stages, plan = plan_qwen3(
+        c, header, max_pos, processes, max_tokens, streamed=streamed, domains=domains, tensor_parallel=tensor_parallel
+    )
+    if tensor_parallel:
+        domains = [3, 4]
     shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
     target = determine_target("hexagon", return_object=True)
     kernels, indices = [], {}
@@ -499,26 +597,34 @@ def open_qwen3(
         key = (st.first, st.last)
         if key not in indices:
             indices[key] = len(kernels)
-            kernels.append(q.lower_stage(make_decode(c, shapes, max_pos, max_tokens, st.layers), target))
+            func = q.make_decode(c, shapes, max_pos, max_tokens, st.layers, tensor_parallel=tensor_parallel)
+            kernels.append(q.lower_stage(func, target))
         st.kernel = indices[key]
 
     options = {"streamed_budget": plan.streamed_budget} if streamed else {}
     session = Session.of_lowered(kernels, dsp_arch=hexagon_arch(target), processes=plan.processes, domains=domains, **options)
     try:
-        if min(session.worker_capacities) < q.NW:
-            raise ValueError(f"Qwen3 needs {q.NW} workers on every process")
+        workers = q.gang_workers(c) if tensor_parallel else q.NW
+        if min(session.worker_capacities) < workers:
+            raise ValueError(f"Qwen3 needs {workers} workers on every process")
         bufs = plan.allocate(session, path, device_path)
-        keys = q.BUFFER_ARGS
+        keys = q.GANG_ARGS if tensor_parallel else q.BUFFER_ARGS
         for st in stages:
             st.kv = [bufs[st.index, k] for k in ("kv_k", "kv_v")]
             st.decode = [bufs[st.index, k] if (st.index, k) in bufs else bufs[k] for k in keys]
             # Session's static signature describes one layer. Check every
             # stack and cache against the full span before binding the count.
             params = session.kernels[st.kernel].plans
-            for name, buf, param in zip(keys, st.decode, params[:-4], strict=True):
+            for name, buf, param in zip(keys, st.decode, params[: len(keys)], strict=True):
                 if name in q.LAYER_ARGS and buf.nbytes != len(st.layers) * param.nbytes:
                     raise ValueError(f"invalid {name} buffer for {len(st.layers)} layers")
+            if tensor_parallel:
+                st.control = bufs["control"]
+                st.decode.append(st.process)
             st.decode.append(len(st.layers))
+        if tensor_parallel:
+            # DMA publishes whole worker stripes. Hide the padded last rows.
+            bufs["logits"] = bufs["logits"].at(0, c.vocab * 4)
     except BaseException:
         session.close()
         raise

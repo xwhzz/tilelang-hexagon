@@ -4,6 +4,10 @@ The caller supplies layer-local slices of the bundle stacks, including the
 scales. Only the first stage embeds and only the last reads the untied head.
 Between them xs carries an fp32 residual by DMA. The token buffer is shared
 by the two ends. The final scalar is the pipeline step, relative to pos0.
+
+In a two-cDSP gang both members run every layer. Each computes disjoint
+output rows over all K slices, then gathers the complete vector by DMA.
+KV and the paired query heads stay local throughout.
 """
 
 from dataclasses import replace
@@ -21,6 +25,12 @@ STACKS = tuple(key for p in PROJECTIONS for key in (p, p + ".scale")) + ("op_nor
 BUNDLE_ARGS = (*STACKS, "embed", "embed.scale", "head", "head.scale", "final_norm")
 LAYER_ARGS = (*STACKS, "kv_k", "kv_v")
 BUFFER_ARGS = (*BUNDLE_ARGS, "cos", "sin", "kv_k", "kv_v", "x", "mix", "ff", "cand", "tokens", "logits", "scores", "sampling", "xs")
+GANG_ARGS = (*BUFFER_ARGS[:-1], "control")
+
+
+def gang_workers(c: Config) -> int:
+    """Workers per cDSP. A worker owns whole GQA groups and row blocks."""
+    return NW if c.kv_heads % (2 * NW) == 0 and c.ff % (2 * NW * BLOCK) == 0 else NW // 2
 
 
 def lower_stage(func, target="hexagon"):
@@ -42,7 +52,7 @@ def lower_stage(func, target="hexagon"):
     return name, src, params, out
 
 
-def stage_shapes(c: Config, shapes: dict, layers: range) -> dict:
+def stage_shapes(c: Config, shapes: dict, layers: range, *, tensor_parallel=False) -> dict:
     """Check the full bundle shapes and return the stage's weight extents.
 
     Absent endpoints use small, unread arguments. No layer has a conv stack.
@@ -87,6 +97,16 @@ def stage_shapes(c: Config, shapes: dict, layers: range) -> dict:
     check("embed.scale", (V,))
     check("final_norm", (D,))
     local = {name: tuple(shapes[name]) for name in BUNDLE_ARGS}
+    if tensor_parallel:
+        if layers != range(c.layers):
+            raise ValueError("both Qwen3 gang members must run every layer")
+        for name in (*PROJECTIONS, "head"):
+            for key in (name, name + ".scale"):
+                count, slices, rows, *rest = local[key]
+                local[key] = (count, slices, rows // 2, *rest)
+        # Match the padded head split. The last embedding rows are unread.
+        local["embed"], local["embed.scale"] = (padded // 2, D), (padded // 2,)
+        return local
     for name in STACKS:
         local[name] = (len(layers), *local[name][1:])
     if layers.start:
@@ -165,10 +185,11 @@ def head_block(
     hx,
     hy,
     cooperative: bool,
+    local: bool,
 ):
     """Merge a 64-row block into this worker's log-sum-exp and proposal.
 
-    Only real logits go to DDR. Padding contributes neither probability nor
+    Only real logits go to the caller. Padding contributes neither probability nor
     a proposal, including for sampling. All workers reach the same barriers.
     """
     v0 = first + b * HEAD_BLOCK
@@ -176,7 +197,7 @@ def head_block(
         gemv_block(xq, sa, rw, rs, k, acc, 0, D, D, True)
         for j in T.Parallel(HEAD_BLOCK):
             if v0 + j < V:
-                logits[0, v0 + j] = acc[0, j]
+                logits[0, b * HEAD_BLOCK + j if local else v0 + j] = acc[0, j]
             else:
                 acc[0, j] = -T.infinity("float32")
         T.reduce_max(acc, bm, dim=1)
@@ -201,7 +222,7 @@ def head_block(
 
 
 @T.macro
-def propose(st, phase: int, w, xq, sa, logits, cand, pos, sampling, D: int, V: int, VW: int, cooperative: bool):
+def propose(st, phase: int, w, xq, sa, logits, cand, pos, sampling, D: int, V: int, VW: int, cooperative: bool, local: bool = False):
     """Publish the winning ID and unperturbed softmax statistics for worker w."""
     acc_h = T.alloc_fragment((1, HEAD_BLOCK), "float32")
     ex = T.alloc_fragment((1, HEAD_BLOCK), "float32")
@@ -221,7 +242,7 @@ def propose(st, phase: int, w, xq, sa, logits, cand, pos, sampling, D: int, V: i
     besti[0] = T.float32(0)
     st.run(phase, lambda b, rw, rs, k: head_block(
         b, rw, rs, k, xq, sa, acc_h, D, V, logits, w * VW, pos, sampling,
-        run_m, run_s, best, besti, bm, bs, bi, ex, idx, hx, hy, cooperative,
+        run_m, run_s, best, besti, bm, bs, bi, ex, idx, hx, hy, cooperative, local,
     ))  # fmt: skip
     cand[w, 0] = best[0]
     cand[w, 1] = besti[0]
@@ -230,36 +251,53 @@ def propose(st, phase: int, w, xq, sa, logits, cand, pos, sampling, D: int, V: i
 
 
 @T.macro
-def finish_head(cand, tokens, logits, scores, t, n_forced, V: int, max_tokens: int):
+def finish_head(cand, tokens, logits, scores, t, n_forced, V: int, max_tokens: int, workers: int = NW, dma: bool = False):
     """Worker zero combines the proposals in vocabulary order. Score before noise."""
     best = T.alloc_fragment((1,), "float32")
     besti = T.alloc_fragment((1,), "float32")
     best[0] = cand[0, 0]
     besti[0] = cand[0, 1]
-    for v in list(range(1, NW)):
+    for v in list(range(1, workers)):
         better = cand[v, 0] > best[0]
         besti[0] = T.if_then_else(better, cand[v, 1], besti[0])
         best[0] = T.if_then_else(better, cand[v, 0], best[0])
     if t + 1 < max_tokens:
+        tv = T.alloc_shared((32,), "int32") if dma else None
+        lv = T.alloc_shared((1, 32), "float32") if dma else None
+        at = T.max(0, T.min(t + 1, max_tokens - 1)) if dma else None
         if t + 1 >= n_forced:
-            tokens[t + 1] = T.Cast("int32", besti[0])
+            if dma:
+                tv[0] = T.Cast("int32", besti[0])
+                T.dma_copy(tv[0:1], tokens[at : at + 1])
+                T.dma_wait()
+            else:
+                tokens[t + 1] = T.Cast("int32", besti[0])
         else:
             top = cand[0, 2]
-            for v in list(range(1, NW)):
+            for v in list(range(1, workers)):
                 top = T.max(top, cand[v, 2])
             total = cand[0, 3] * T.exp(cand[0, 2] - top)
-            for v in list(range(1, NW)):
+            for v in list(range(1, workers)):
                 total = total + cand[v, 3] * T.exp(cand[v, 2] - top)
-            token = tokens[t + 1]
+            if dma:
+                T.dma_copy(tokens[at : at + 1], tv[0:1])
+                T.dma_wait()
+            token = tv[0] if dma else tokens[t + 1]
             if token >= 0 and token < V:
-                scores[t] = logits[0, token] - top - T.log(total)
+                if dma:
+                    col = T.max(0, T.min(token, V - 1))
+                    T.dma_copy(logits[:, col : col + 1], lv[:, 0:1])
+                    T.dma_wait()
+                    scores[t] = lv[0, 0] - top - T.log(total)
+                else:
+                    scores[t] = logits[0, token] - top - T.log(total)
             else:
                 scores[t] = -T.infinity("float32")
 
 
-def gate_phase(w13, layer, w, F: int):
+def gate_phase(w13, layer, w, F: int, workers=NW):
     """One worker's pairs of gate and up blocks, slices innermost."""
-    fw, slices = F // NW, w13.slices
+    fw, slices = F // workers, w13.slices
 
     def row(b):
         r = b // slices
@@ -319,32 +357,74 @@ def fetch_layer(kv_k, kv_v, kb, vb, block, blocks: int, planes, b, slot):
         T.dma_copy(kv_v[planes[1 + j], at : at + POS_BLOCK, :], vb[slot, :, j * TILE : (j + 1) * TILE])
 
 
-def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True):
+@T.macro
+def gang_barrier(control, w):
+    """Publish completed writes, with one participant per cDSP even on error."""
+    T.dma_wait()
+    T.sync_grid()
+    if w == 0:
+        T.evaluate(T.call_extern("int32", "tl_gang_barrier", control.access_ptr("rw")))
+    T.sync_grid()
+
+
+@T.macro
+def exchange(local, shared, width: int, gang, reload: bool = True):
+    """Each worker publishes its rows. A different exchange separates reuses."""
+    if gang is not None:
+        control, w, worker = gang
+        start = worker * width
+        T.dma_copy(local[:, start : start + width], shared[:, start : start + width])
+        gang_barrier(control, w)
+        if T.call_extern("int32", "tl_gang_ok") != 0:
+            T.dma_copy(shared, local)
+            T.dma_wait()
+    else:
+        T.sync_grid()
+        if reload:
+            T.copy(shared, local)
+
+
+def make_decode(
+    c: Config,
+    shapes: dict,
+    max_pos: int,
+    max_tokens: int,
+    layers: range | None = None,
+    *,
+    cooperative: bool = True,
+    tensor_parallel: bool = False,
+):
     """One Qwen3 step. shapes describes the unsplit bundle from quantize.py.
 
     The caller checks the prompt IDs and position bounds, supplies a token
     slot for each step and starts each stage at the same absolute position.
     """
     layers = range(c.layers) if layers is None else layers
-    sh = stage_shapes(c, shapes, layers)
+    tp = tensor_parallel
+    sh = stage_shapes(c, shapes, layers, tensor_parallel=tp)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
         raise ValueError("Qwen3 needs a positive token capacity and 256-aligned context up to 40960")
     first, last = layers.start == 0, layers.stop == c.layers
     D, F, V, HD = c.dim, c.ff, c.vocab, c.head_dim
-    DW, FW, VW = D // NW, F // NW, shapes["head"][2] // NW
-    KH, group = c.kv_heads // NW, c.heads // c.kv_heads
+    nw = gang_workers(c) if tp else NW
+    members = 2 if tp else 1
+    workers = members * nw
+    local_d, local_f, kv_heads = D // members, F // members, c.kv_heads // members
+    padded = shapes["head"][2]
+    DW, FW, VW = D // workers, F // workers, padded // workers
+    KH, group = kv_heads // nw, c.heads // c.kv_heads
     KW = KH * HD
     eps = c.eps
     rope = RopeLayout(c)
     span = rope.spans[FULL]
     # Static layout bounds, independent of the stage cut. Each KV buffer
     # fits one fd and every logical element index fits a signed int32.
-    limit = (2**31 - 1) // max(c.kv_heads * max_pos * HD * 2, *(prod(sh[k][1:]) for k in STACKS))
+    limit = (2**31 - 1) // max(kv_heads * max_pos * HD * 2, *(prod(sh[k][1:]) for k in STACKS))
     if len(layers) > limit:
         raise ValueError(f"Qwen3 stage exceeds {limit} addressable layers")
     for name in STACKS:
         sh[name] = (limit, *sh[name][1:])
-    vl = V if last else 32
+    vl = padded if tp else V if last else 32
 
     @T.prim_func
     def decode(
@@ -367,34 +447,40 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
         final_norm: T.Tensor(sh["final_norm"], "float32"),
         rope_cos: T.Tensor(rope.shape(max_pos), "float32"),
         rope_sin: T.Tensor(rope.shape(max_pos), "float32"),
-        kv_k: T.Tensor((limit * c.kv_heads, max_pos, HD), "float16"),
-        kv_v: T.Tensor((limit * c.kv_heads * (HD // TILE), max_pos, TILE), "float16"),
+        kv_k: T.Tensor((limit * kv_heads, max_pos, HD), "float16"),
+        kv_v: T.Tensor((limit * kv_heads * (HD // TILE), max_pos, TILE), "float16"),
         x: T.Tensor((1, D), "float32"),
         mix: T.Tensor((1, D), "float32"),
         ff: T.Tensor((1, F), "float32"),
-        cand: T.Tensor((NW, 4), "float32"),
+        cand: T.Tensor((workers, 4), "float32"),
         tokens: T.Tensor((max_tokens,), "int32"),
         logits: T.Tensor((1, vl), "float32"),
         scores: T.Tensor((max_tokens,), "float32"),
         sampling: T.Tensor((2,), "float32"),
-        xs: T.Tensor((1, D), "float32"),
+        # A gang has no inter-stage residual. Bind its control page here.
+        xs: T.Tensor((1024,) if tp else (1, D), "int32" if tp else "float32"),
+        rank: T.int32,
         count: T.int32,
         pos0: T.int32,
         n_forced: T.int32,
         t: T.int32,
     ):
-        with T.Kernel(NW, num_workers=NW, cooperative=cooperative) as w:
+        with T.Kernel(nw, num_workers=nw, cooperative=cooperative) as w:
+            # w indexes local weights and KV. bx is the global block index
+            # for activation stripes, proposal slots and vocabulary offsets.
+            bx = T.max(0, T.min(rank, 1)) * nw + w if tp else w
+            gang = (xs, w, bx) if tp else None
             qkv_p = Projection(qkv_w, qkv_s, 64, BLOCK)
             out_p = Projection(out_w, out_s, 64, BLOCK)
             w13 = Projection(w13_w, w13_s, 64, BLOCK)
             w2 = Projection(w2_w, w2_s, 64, BLOCK)
             head = Projection(head_w, head_s, D, HEAD_BLOCK, bits=8) if last else None
 
-            xf = T.alloc_fragment((1, D), "float32")
-            hf = T.alloc_fragment((1, D), "float32")
+            xf = T.alloc_shared((1, D), "float32") if tp else T.alloc_fragment((1, D), "float32")
+            hf = T.alloc_shared((1, D), "float32") if tp else T.alloc_fragment((1, D), "float32")
             sq = T.alloc_fragment((1, D), "float32")
             xq = T.alloc_fragment((1, D), "int16")
-            ffx = T.alloc_fragment((1, F), "float32")
+            ffx = T.alloc_shared((1, F), "float32") if tp else T.alloc_fragment((1, F), "float32")
             ffq = T.alloc_fragment((1, F), "int16")
             s1 = T.alloc_fragment((1,), "float32")
             sa = T.alloc_fragment((1,), "float32")
@@ -426,17 +512,20 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             S = w13.slices
             phases = [
                 Phase.rows(qkv_p, 0, w * DW, DW // BLOCK),
-                Phase.rows(qkv_p, 0, D + w * KW, KW // BLOCK),
-                Phase.rows(qkv_p, 0, D + c.kv_heads * HD + w * KW, KW // BLOCK),
+                Phase.rows(qkv_p, 0, local_d + w * KW, KW // BLOCK),
+                Phase.rows(qkv_p, 0, local_d + kv_heads * HD + w * KW, KW // BLOCK),
                 Phase.rows(out_p, 0, w * DW, DW // BLOCK),
-                gate_phase(w13, 0, w, F),
+                gate_phase(w13, 0, w, local_f, nw),
                 Phase.rows(w2, 0, w * DW, DW // BLOCK),
             ]
             n_layers = T.max(1, T.min(count, limit))
             st = LayerStream(phases, n_layers, Phase.rows(head, 0, w * VW, VW // HEAD_BLOCK) if last else None)
             T.annotate_layout({**st.layouts(), **kv_layouts(kv_k, kv_v), **kv_layouts(kb, vb)})
-            T.annotate_dma_only(xs)
-            if last:
+            if tp:
+                T.annotate_dma_only(x, mix, ff, tokens, cand, logits)
+            else:
+                T.annotate_dma_only(xs)
+            if last and not tp:
                 T.annotate_write_through(kv_k, kv_v, tokens)
             else:
                 T.annotate_write_through(kv_k, kv_v)
@@ -447,20 +536,34 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                 T.dma_copy(tokens[at : at + 1], tv[0:1])
                 T.dma_wait()
                 token = T.max(T.min(tv[0], V - 1), 0)
-                T.dma_copy(embed[token : token + 1, :], erow)
-                T.dma_wait()
-                for i, j in T.Parallel(1, D):
-                    xf[i, j] = T.Cast("float32", erow[i, j]) * embed_s[token]
+                if tp:
+                    if w == 0 and token // (padded // 2) == rank:
+                        row = token % (padded // 2)
+                        T.dma_copy(embed[row : row + 1, :], erow)
+                        T.dma_wait()
+                        for i, j in T.Parallel(1, D):
+                            xf[i, j] = T.Cast("float32", erow[i, j]) * embed_s[row]
+                        T.dma_copy(xf, x)
+                    gang_barrier(xs, w)
+                    if T.call_extern("int32", "tl_gang_ok") != 0:
+                        T.dma_copy(x, xf)
+                        T.dma_wait()
+                else:
+                    T.dma_copy(embed[token : token + 1, :], erow)
+                    T.dma_wait()
+                    for i, j in T.Parallel(1, D):
+                        xf[i, j] = T.Cast("float32", erow[i, j]) * embed_s[token]
             else:
                 T.dma_copy(xs, xv)
                 T.dma_wait()
                 T.copy(xv, xf)
-            for j in T.Parallel(DW):
-                x[0, w * DW + j] = xf[0, w * DW + j]
+            if not tp:
+                for j in T.Parallel(DW):
+                    x[0, w * DW + j] = xf[0, w * DW + j]
 
             for i in T.serial(n_layers):
                 st.begin(i)
-                if i > 0:
+                if not tp and i > 0:
                     T.copy(x, xf)
                 rms_norm(xf, lambda j, i=i: op_norm[i, j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
@@ -490,35 +593,58 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                         [key, *panels], pos, 0, att, q0, lambda q: T.float32(1), group, HD, qg, kb, vb, sc, pr, pr16,
                         o, m, mb, ls, lb, alpha, cooperative, True, fetch_layer, 1 + HD // TILE,
                     )  # fmt: skip
+                # In a gang the full VTCM vectors also hold each worker's
+                # output stripe. No cached read or store touches the exchange.
                 for j in T.Parallel(DW):
-                    mix[0, w * DW + j] = T.Cast("float32", att[0, j])
-                T.sync_grid()
-                T.copy(mix, hf)
+                    if tp:
+                        hf[0, bx * DW + j] = T.Cast("float32", att[0, j])
+                    else:
+                        mix[0, w * DW + j] = T.Cast("float32", att[0, j])
+                exchange(hf, mix, DW, gang)
                 quantize(hf, xq, sa, amax, D)
-                st.run(3, lambda b, rw, rs, k: residual_block(b, rw, rs, k, xq, sa, acc, out_p.cols, out_p.slices, x, w * DW))
-                T.sync_grid()
-                T.copy(x, xf)
+                st.run(
+                    3,
+                    lambda b, rw, rs, k: residual_block(b, rw, rs, k, xq, sa, acc, out_p.cols, out_p.slices, xf if tp else x, bx * DW),
+                )
+                exchange(xf, x, DW, gang)
                 rms_norm(xf, lambda j, i=i: ffn_norm[i, j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                st.run(4, lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, w13.cols, S, gate, ff, w * FW))
-                T.sync_grid()
-                T.copy(ff, ffx)
+                st.run(4, lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, w13.cols, S, gate, ffx if tp else ff, bx * FW))
+                exchange(ffx, ff, FW, gang)
                 quantize(ffx, ffq, sa, amax, F)
-                st.run(5, lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, w2.cols, w2.slices, x, w * DW))
-                T.sync_grid()
+                st.run(5, lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, w2.cols, w2.slices, xf if tp else x, bx * DW))
+                exchange(xf, x, DW, gang, reload=False)
 
             if last:
-                T.copy(x, xf)
+                if not tp:
+                    T.copy(x, xf)
                 rms_norm(xf, lambda j: final_norm[j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                propose(st.head, 0, w, xq, sa, logits, cand, pos, sampling, D, V, VW, cooperative)
-                T.sync_grid()
-                if w == 0:
-                    finish_head(cand, tokens, logits, scores, t, n_forced, V, max_tokens)
+                if tp:
+                    # Keep global IDs for masking and Gumbel noise. Publish
+                    # raw logits and proposals together before worker 0 scores.
+                    raw = T.alloc_shared((1, VW), "float32")
+                    proposals = T.alloc_shared((workers, 4), "float32")
+                    T.clear(raw)
+                    propose(st.head, 0, bx, xq, sa, raw, proposals, pos, sampling, D, V, VW, cooperative, True)
+                    T.dma_copy(raw, logits[:, bx * VW : bx * VW + VW])
+                    T.dma_copy(proposals[bx, :], cand[bx, :])
+                    gang_barrier(xs, w)
+                    if bx == 0 and T.call_extern("int32", "tl_gang_ok") != 0:
+                        T.dma_copy(cand, proposals)
+                        T.dma_wait()
+                        finish_head(proposals, tokens, logits, scores, t, n_forced, V, max_tokens, workers, True)
+                    # The pipeline joins both members before the next token.
+                else:
+                    propose(st.head, 0, w, xq, sa, logits, cand, pos, sampling, D, V, VW, cooperative)
+                    T.sync_grid()
+                    if w == 0:
+                        finish_head(cand, tokens, logits, scores, t, n_forced, V, max_tokens)
             else:
                 if w == 0:
                     T.copy(x, xv)
                     T.dma_copy(xv, xs)
                     T.dma_wait()
 
-    return decode
+    # Preserve the existing strict-turn ABI. Only a gang takes a rank.
+    return decode if tp else decode.specialize({decode.params[-5]: 0})

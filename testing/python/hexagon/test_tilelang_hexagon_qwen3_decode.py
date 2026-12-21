@@ -96,6 +96,42 @@ def test_qwen3_resident_8b_plan(capacity, counts):
         stages.plan_qwen3(c, header, capacity, len(counts) - 1, capacity)
 
 
+def test_qwen3_tensor_parallel_8b_plan():
+    c = _wide(36)
+    header = _header(c)
+    parts, plan = stages.plan_qwen3(c, header, 4096, 2, 4096, domains=[3, 4], tensor_parallel=True)
+    assert [(st.process, st.layers) for st in parts] == [(0, range(36)), (1, range(36))]
+    assert plan.streamed_budget == 0 and plan.check()[0] == plan.check()[1] <= decode_fp16.PROCESS_BUDGET
+    assert plan.buffers["control"].nbytes == Session.control_bytes(1)
+    for rank in range(2):
+        for name in (*qwen.PROJECTIONS, "head"):
+            for key in (name, name + ".scale"):
+                root, off, n = plan.views[rank, key]
+                assert n == header["tensors"][key]["nbytes"] // 2 and off % 128 == 0
+                assert plan.buffers[root].processes == [rank]
+        for key in ("kv_k", "kv_v"):
+            assert plan.buffers[rank, key].nbytes == 36 * 4096 * 4 * 128 * 2
+    with pytest.raises(ValueError, match="budget"):
+        stages.plan_qwen3(c, header, 32768, "auto", 32768, tensor_parallel=True)
+
+
+def test_qwen3_tensor_parallel_8b_lowers():
+    c = _wide(36)
+    func = qwen.make_decode(c, _shapes(c), 4096, 4096, tensor_parallel=True)
+    _, src, params, _ = qwen.lower_stage(func, {"kind": "hexagon", "mcpu": "hexagonv73"})
+    assert qwen.gang_workers(c) == 4 and len(params) == len(qwen.GANG_ARGS) + 5
+    assert int(re.search(r"tl_vtcm_worker_arenas\((\d+)u\)", src)[1]) * 4 <= 8 << 20
+    assert src.count("for (int32_t layer = 0;") == 1
+    # Embedding broadcast, mix, O residual, SwiGLU, W2 residual, head.
+    assert src.count("tl_gang_barrier(") == src.count("tl_gang_ok()") == 6
+    for region in src.split("tl_gang_barrier(")[1:]:
+        assert region.index("tl_cooperative_checkpoint(") < region.index("tl_gang_ok()")
+    for name in ("x", "mix", "ff", "cand", "logits", "tokens"):
+        copies = [line for line in src.splitlines() if "_submit(" in line and f"&({name}_w[" in line]
+        for direction in (3, 4):
+            assert any(f", {direction}))" in line for line in copies), name
+
+
 def test_qwen3_streamed_8b_plan():
     c = _wide(36)
     header = _header(c)

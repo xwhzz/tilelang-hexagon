@@ -38,6 +38,7 @@ class HostSession(runtime.Session):
 
     def __init__(self, kernels, *, processes, domains, streamed_budget=0):
         self.processes, self._domains = processes, tuple(domains or [3] * processes)
+        self._multiple_domains = len(set(self._domains)) > 1
         self.streamed_budget = streamed_budget
         self._closed = False
         self._allocations, self.storage, self.calls = {}, [], []
@@ -151,6 +152,69 @@ def test_qwen3_bindings_and_feedback(model, options, host_session, tmp_path):
         d.close()
 
 
+@pytest.mark.parametrize("device_file", [False, True])
+def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
+    h = bundle.read_header(model)
+    d = Decoder(model, model if device_file else None, max_pos=512, max_tokens=300, tensor_parallel=True)
+    try:
+        assert d.session.domains == (3, 4) and len(d.session.kernels) == 1
+        assert d.logits.nbytes == d.c.vocab * 4
+        control = d.stages[0].control
+        assert control.offset == 0 and control.nbytes == runtime.Session.control_bytes(1)
+        assert len(d.stages) == 2
+        for rank, st in enumerate(d.stages):
+            assert st.first and st.last and st.layers == range(3) and st.kernel == 0
+            assert st.decode[-2:] == [rank, 3]
+            args = dict(zip(qwen.GANG_ARGS, st.decode[:-2], strict=True))
+            assert st.control is args["control"] is control
+            for key, buf in args.items():
+                private = key.startswith((*qwen.PROJECTIONS, "embed", "head", "kv_"))
+                assert buf.processes == ((rank,) if private else (0, 1))
+                assert not buf.streamed
+            # Reconstruct the expected physical panels from the unsplit
+            # bundle, keeping each half of Q, K, V, gate and up separately.
+            with open(model, "rb") as f:
+                for key in qwen.BUNDLE_ARGS:
+                    t = h["tensors"][key]
+                    f.seek(h["data_offset"] + t["offset"])
+                    data = f.read(t["nbytes"])
+                    if key.startswith("embed"):
+                        size = args[key].nbytes
+                        data = data[rank * size : (rank + 1) * size].ljust(size, b"\0")
+                    elif key.startswith((*qwen.PROJECTIONS, "head")):
+                        # Tiny has twice as many Q heads as K or V heads.
+                        parts = {"attn.qkv": [4, 2, 2], "ffn.w13": [2, 2]}.get(key.removesuffix(".scale"), [2])
+                        planes = torch.frombuffer(bytearray(data), dtype=torch.uint8).view(*t["shape"][:2], sum(parts), -1)
+                        halves = [part.chunk(2, dim=2)[rank] for part in planes.split(parts, dim=2)]
+                        data = torch.cat(halves, dim=2).numpy().tobytes()
+                    assert args[key].read() == data, key
+
+        def gang(calls, steps, *, control):
+            records, groups, depths = d.session._pipeline_plan(calls)
+            assert depths == [0] and [(r.index, r.process) for r in records] == [(0, 0), (0, 1)]
+            assert control is d.stages[0].control
+            for p, local in groups.items():
+                runtime._stage_schedule(p, local, steps, 0)
+            assert calls[0][0][2][-1].first == calls[0][1][2][-1].first
+            d.session.calls.append((calls[0][0][2][-1].first, steps))
+
+        d.session.pipeline = gang
+        d.prefill([7] * 257)
+        assert d.session.calls == [(0, 128), (128, 128), (256, 1)]
+        assert d.last_run_seconds() == 0.75
+        for p, st in enumerate(d.stages):
+            for buf in st.kv:
+                buf.write(struct.pack("e", p) * (buf.nbytes // 2))
+        cache = d.kv_positions(2)
+        assert len(cache) == 3
+        for k, v, positions in cache:
+            assert positions.tolist() == [0, 1]
+            for t in (k, v):
+                assert torch.equal(t, torch.tensor([0, 0, 1, 1]).view(4, 1, 1).expand(4, 2, 128))
+    finally:
+        d.close()
+
+
 def test_qwen3_unequal_middle_stages_share_kernel(tmp_path, host_session):
     c, w, q = tiny_qwen3(vocab=1409, layers=5)
     path = tmp_path / "uneven.bundle"
@@ -219,6 +283,9 @@ def test_qwen3_rejects_prefill_and_bad_capacity_before_session(model, monkeypatc
         Decoder(model, w8a8=True)
     with pytest.raises(ValueError, match="256-aligned"):
         Decoder(model, max_pos=384)
+    for options in ({"domains": [3, 3]}, {"domains": [3]}, {"processes": 1}, {"streamed": True}):
+        with pytest.raises(ValueError, match="two resident processes"):
+            Decoder(model, tensor_parallel=True, **options)
 
 
 def test_qwen3_cli(monkeypatch, tmp_path, capsys):
@@ -242,9 +309,10 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(generate, "Decoder", make)
     monkeypatch.setattr(generate, "Text", lambda _: text)
     args = ["generate", "host", "device", "ckpt", "--prompt", "hi", "--no-think", "--show-ids", "--domains", "3,4"]
-    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(sys, "argv", [*args, "--tensor-parallel"])
     generate.main()
     assert make.call_args.kwargs["domains"] == [3, 4]
+    assert make.call_args.kwargs["tensor_parallel"]
     text.chat.assert_called_once_with([{"role": "user", "content": "hi"}], enable_thinking=False)
     assert "reply IDs [17, 18]" in capsys.readouterr().out
 
@@ -310,4 +378,17 @@ def test_qwen3_domains_device(model):
     across = _device_result(model, domains=[3, 4])
     assert local[:3] == across[:3]
     for a, b in zip(local[-1], across[-1], strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(
+    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("TL_HEXAGON_DOMAINS") != "3,4",
+    reason="requires both SA8650 cDSPs",
+)
+def test_qwen3_tensor_parallel_device(model):
+    """Match one cDSP across forced, greedy and sampled steps, including KV."""
+    single = _device_result(model, domains=[3])
+    gang = _device_result(model, tensor_parallel=True)
+    assert single[:3] == gang[:3]
+    for a, b in zip(single[-1], gang[-1], strict=True):
         assert torch.equal(a, b)

@@ -61,8 +61,14 @@ through the stages in strict order before the next token starts.
   together, including the transition to the next token. At 4096 positions
   Qwen3-8B uses four stages of nine layers. The embedding, head, KV cache
   and scratch stay mapped, so this mode cannot fit the 32K cache.
+- `--tensor-parallel` runs a single gang stage on SA8650 domains 3 and 4.
+  Each cDSP holds half the output rows of every projection, half the KV
+  heads with their query groups, and half the padded vocabulary for both
+  embedding and classification. The two processes run each token together.
+  Use a 4096-position context for Qwen3-8B. Both halves stay resident, so
+  a 32K cache exceeds the per-process budget.
 
-In Python, pass `processes=2`, `domains=[3, 4]` or `streamed=True` to
+In Python, pass `processes=2`, `domains=[3, 4]`, `streamed=True` or `tensor_parallel=True` to
 `Decoder`. The planner checks the mapping budget before opening a session.
 Qwen3 has no initial BOS. The generation benchmark starts from token 0.
 Perplexity scores tokens 1 through 1023 in each 1024-token text window.
@@ -76,7 +82,7 @@ All FULL layers in a stage run in one loop. Each worker prefetches the next
 layer's QKV blocks while finishing the current layer, switching to the head
 on the last layer of the last stage.
 
-The stage takes `decode_qwen3.BUNDLE_ARGS` in order. Use `stage_shapes` for
+Each strict-turn stage takes `decode_qwen3.BUNDLE_ARGS` in order. Use `stage_shapes` for
 local extents and slice each entry of `STACKS` on the layer axis, including
 the scales. Supply `decode_fp16.rope_tables` and the stage's own tiled K and V,
 each logically `[kv_heads, len(layers) * max_pos, 128]`. Context capacity is
@@ -93,6 +99,17 @@ buffers, sampling parameters, then the DMA-only fp32 residual `xs` and
 logits and either scores a forced next token or generates it. The untied
 int8 head uses one scale per row across all columns. Padding never enters
 the softmax or the sampling distribution.
+
+For tensor parallelism both members share one kernel. `GANG_ARGS` replaces
+`xs` with the resident control page passed to `Session.pipeline`. The rank
+precedes the four step scalars. Each member keeps all K slices of its rows
+and caches only its own KV heads. The vocabulary owner broadcasts the
+embedding. Workers gather attention outputs, the post-attention residual,
+SwiGLU outputs and the final residual by DMA in every layer. Each exchange
+finishes its writes before worker zero enters the cross-cDSP barrier between
+two local grid checkpoints. One final exchange publishes logits and proposals
+in vocabulary order. Rank zero scores or writes the next token before the
+pipeline joins the members. Only real logits are returned to the caller.
 
 ## Weights
 
