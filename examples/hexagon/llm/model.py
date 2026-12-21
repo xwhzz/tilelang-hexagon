@@ -1,6 +1,6 @@
-"""LFM2 and LFM3 in plain PyTorch, with the state a device decode keeps: the reference.
+"""LFM2, LFM3 and Qwen3 in plain PyTorch, with the state a device decode keeps: the reference.
 
-Both stack gated short-conv blocks and GQA attention blocks, each followed by a
+LFM2 and LFM3 stack gated short-conv blocks and GQA attention blocks, each followed by a
 SwiGLU FFN, with pre-norm residuals; LFM3 also norms each branch's output
 (sandwich norm):
 
@@ -16,18 +16,22 @@ SwiGLU FFN, with pre-norm residuals; LFM3 also norms each branch's output
   over the last 256 positions, with its own RoPE base. An LFM3 head's output
   is gated by sigmoid(gate_proj(x)), one gate per head.
 
+Qwen3 uses only full attention, with whole-head RoPE and a head that can
+have its own weights.
+
 ``Model`` runs a prompt (``prefill``) and then one token at a time
 (``decode``) over explicit state, so that the device kernels can be checked
-step by step. ``linear`` is the one place a projection happens: a
-quantized model swaps in the device's arithmetic there.
+step by step. A quantized model supplies the device arithmetic for the
+layer projections in ``linear`` and for the head in ``logits``.
 """
 
 from __future__ import annotations
 
 import json
 import math
-import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 
@@ -50,8 +54,9 @@ class Config:
     sandwich_norm: bool = False
     head_gate: bool = False
     eps: float = 1e-5
-    bos: int = 1
+    bos: int | None = 1
     eos: int = 7
+    tied: bool = True
 
     @property
     def layers(self) -> int:
@@ -67,6 +72,8 @@ class Config:
     def to_dict(self) -> dict:
         """The config as JSON values, for a bundle's header."""
         d = dict(vars(self))
+        if self.tied:  # Preserve the original tied bundle header byte for byte.
+            del d["tied"]
         d["layer_types"] = list(self.layer_types)
         d["rope"] = {k: list(v) for k, v in self.rope.items()}
         return d
@@ -80,7 +87,7 @@ class Config:
 
     @classmethod
     def from_hf(cls, path: str) -> Config:
-        c = json.load(open(os.path.join(path, "config.json")))
+        c = json.loads((Path(path) / "config.json").read_text())
         if c["model_type"] == "lfm2":
             ff = c["block_ff_dim"]
             if c.get("block_auto_adjust_ff_dim"):
@@ -122,7 +129,22 @@ class Config:
                 bos=c["bos_token_id"],
                 eos=c["eos_token_id"],
             )
-        raise ValueError(f"not an LFM2 or LFM3 checkpoint: {c['model_type']}")
+        if c["model_type"] == "qwen3":
+            return cls(
+                vocab=c["vocab_size"],
+                dim=c["hidden_size"],
+                ff=c["intermediate_size"],
+                heads=c["num_attention_heads"],
+                kv_heads=c["num_key_value_heads"],
+                head_dim=c["head_dim"],
+                layer_types=(FULL,) * c["num_hidden_layers"],
+                rope={FULL: (c["rope_theta"], 1.0)},
+                eps=c["rms_norm_eps"],
+                bos=None,  # Qwen3's tokenizer adds no BOS, even when the config names one.
+                eos=c["eos_token_id"],
+                tied=c["tie_word_embeddings"],
+            )
+        raise ValueError(f"unsupported checkpoint: {c['model_type']}")
 
 
 def is_lfm2(c: Config) -> bool:
@@ -131,27 +153,69 @@ def is_lfm2(c: Config) -> bool:
     return c.conv_taps == 3 and set(c.layer_types) <= {CONV, FULL} and c.rope[FULL][1] == 1.0 and not (c.sandwich_norm or c.head_gate)
 
 
-def load_hf_weights(path: str, dtype: torch.dtype | None = torch.float32) -> dict:
-    """The checkpoint's tensors in `dtype` (None: as stored), under one set of
-    names: LFM3's q_norm/k_norm/o_proj are LFM2's q_layernorm/k_layernorm/out_proj."""
-    from safetensors import safe_open
+def _weight_name(name: str) -> str:
+    """LFM3 and Qwen3 checkpoint names in the reference's LFM2 spelling."""
+    for src, dst in (
+        (".self_attn.q_norm.", ".self_attn.q_layernorm."),
+        (".self_attn.k_norm.", ".self_attn.k_layernorm."),
+        (".self_attn.o_proj.", ".self_attn.out_proj."),
+        (".mlp.gate_proj.", ".feed_forward.w1."),
+        (".mlp.up_proj.", ".feed_forward.w3."),
+        (".mlp.down_proj.", ".feed_forward.w2."),
+        (".input_layernorm.", ".operator_norm."),
+        (".post_attention_layernorm.", ".ffn_norm."),
+        ("model.norm.", "model.embedding_norm."),
+    ):
+        name = name.replace(src, dst)
+    return name
 
-    rename = {
-        ".self_attn.q_norm.": ".self_attn.q_layernorm.",
-        ".self_attn.k_norm.": ".self_attn.k_layernorm.",
-        ".self_attn.o_proj.": ".self_attn.out_proj.",
-    }
-    weights = {}
-    for name in sorted(os.listdir(path)):
-        if name.endswith(".safetensors"):
-            with safe_open(os.path.join(path, name), "pt") as f:
-                for k in f.keys():
-                    v = f.get_tensor(k)
-                    for a, b in rename.items():
-                        k = k.replace(a, b)
-                    weights[k] = v if dtype is None else v.to(dtype)
-    # The LM head is the embedding.
-    weights.setdefault("lm_head.weight", weights["model.embed_tokens.weight"])
+
+class LazyWeights(Mapping):
+    """Index safetensors by name. Only the caller holds on to a loaded tensor."""
+
+    def __init__(self, path: str, dtype: torch.dtype | None = torch.float32):
+        from safetensors import safe_open
+
+        self.dtype = dtype
+        self.files = {}
+        for file in sorted(Path(path).glob("*.safetensors")):
+            with safe_open(file, "pt") as f:
+                for key in f.keys():
+                    self.files[_weight_name(key)] = (file, key)
+        if "lm_head.weight" not in self.files:
+            config = Path(path) / "config.json"
+            if config.exists() and not json.loads(config.read_text()).get("tie_word_embeddings", True):
+                raise ValueError("untied checkpoint is missing lm_head.weight")
+            self.files["lm_head.weight"] = self.files["model.embed_tokens.weight"]
+
+    def __contains__(self, name):
+        return name in self.files
+
+    def __iter__(self):
+        return iter(self.files)
+
+    def __len__(self):
+        return len(self.files)
+
+    def stored(self, name):
+        """The memory-mapped tensor, for reading just some rows."""
+        from safetensors import safe_open
+
+        file, key = self.files[name]
+        with safe_open(file, "pt") as f:
+            return f.get_tensor(key)
+
+    def __getitem__(self, name):
+        v = self.stored(name)
+        return v if self.dtype is None else v.to(self.dtype)
+
+
+def load_hf_weights(path: str, dtype: torch.dtype | None = torch.float32) -> dict:
+    """Load the whole checkpoint in `dtype` (None keeps the stored dtype)."""
+    lazy = LazyWeights(path, dtype)
+    weights = {name: lazy[name] for name in lazy if name != "lm_head.weight"}
+    tied = lazy.files["lm_head.weight"] == lazy.files["model.embed_tokens.weight"]
+    weights["lm_head.weight"] = weights["model.embed_tokens.weight"] if tied else lazy["lm_head.weight"]
     return weights
 
 
@@ -194,9 +258,9 @@ def rope(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
 
 
 class Model:
-    """LFM2 or LFM3 on explicit state; ``linear(name, x)`` computes ``x @ W[name].T``."""
+    """The reference on explicit state; ``linear(name, x)`` computes ``x @ W[name].T``."""
 
-    def __init__(self, config: Config, weights: dict):
+    def __init__(self, config: Config, weights: Mapping):
         self.c = config
         self.w = weights
 
@@ -206,16 +270,31 @@ class Model:
     normalize = staticmethod(rms_norm)
 
     def logits(self, x: torch.Tensor) -> torch.Tensor:
-        return self.linear("lm_head.weight", rms_norm(x, self.w["model.embedding_norm.weight"], self.c.eps))
+        h = rms_norm(x, self.w["model.embedding_norm.weight"], self.c.eps)
+        if isinstance(self.w, LazyWeights):
+            return self._head(h, lambda rows: self.w.stored("lm_head.weight")[rows].to(h.dtype))
+        return self.linear("lm_head.weight", h)
+
+    def _head(self, h, read_rows):
+        """Project in vocabulary blocks. The 8B head alone is 2.5 GB in fp32."""
+        logits = h.new_empty((*h.shape[:-1], self.c.vocab))
+        for first in range(0, self.c.vocab, 4096):
+            rows = slice(first, min(first + 4096, self.c.vocab))
+            logits[..., rows] = h @ read_rows(rows).t()
+        return logits
 
     def embed(self, tokens: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.w, LazyWeights):
+            rows = self.w.stored("model.embed_tokens.weight")[tokens]
+            return rows.to(self.w.dtype)
         return self.w["model.embed_tokens.weight"][tokens]
 
-    def new_state(self) -> State:
+    def new_state(self, layer: int | None = None) -> State:
         c = self.c
         s = State(pos=0)
-        for layer in range(c.layers):
-            if c.is_attention(layer):
+        layers = range(c.layers) if layer is None else [layer]
+        for i in layers:
+            if c.is_attention(i):
                 s.k.append(torch.zeros(c.kv_heads, 0, c.head_dim))
                 s.v.append(torch.zeros(c.kv_heads, 0, c.head_dim))
             else:
@@ -274,26 +353,51 @@ class Model:
             f = self.normalize(f, self.w[f"model.layers.{layer}.post_ffn_norm.weight"], self.c.eps)
         return residual + f
 
+    def _for_layer(self, layer: int) -> Model:
+        """Keep just this layer resident while all its windows run."""
+        if isinstance(self.w, LazyWeights):
+            prefix = f"model.layers.{layer}."
+            return Model(self.c, {name: self.w[name] for name in self.w if name.startswith(prefix)})
+        return self
+
+    def _layer(self, layer: int, x: torch.Tensor, state: State, slot: int) -> torch.Tensor:
+        c = self.c
+        p = f"model.layers.{layer}."
+        h = self.normalize(x, self.w[p + "operator_norm.weight"], c.eps)
+        if c.is_attention(layer):
+            out, state.k[slot], state.v[slot] = self._attention(layer, h, state.k[slot], state.v[slot], state.pos)
+        else:
+            out, state.conv[slot] = self._conv(layer, h, state.conv[slot])
+        if c.sandwich_norm:
+            out = self.normalize(out, self.w[p + "post_operator_norm.weight"], c.eps)
+        x = x + out
+        return self._add_ffn(layer, self.normalize(x, self.w[p + "ffn_norm.weight"], c.eps), x)
+
     def run(self, tokens: torch.Tensor, state: State) -> torch.Tensor:
         """Run `tokens` [T] from `state`; returns the hidden states [T, dim]."""
-        c = self.c
         x = self.embed(tokens)
         ai = ci = 0
-        for layer in range(c.layers):
-            p = f"model.layers.{layer}."
-            h = self.normalize(x, self.w[p + "operator_norm.weight"], c.eps)
-            if c.is_attention(layer):
-                out, state.k[ai], state.v[ai] = self._attention(layer, h, state.k[ai], state.v[ai], state.pos)
+        for layer in range(self.c.layers):
+            if self.c.is_attention(layer):
+                slot = ai
                 ai += 1
             else:
-                out, state.conv[ci] = self._conv(layer, h, state.conv[ci])
+                slot = ci
                 ci += 1
-            if c.sandwich_norm:
-                out = self.normalize(out, self.w[p + "post_operator_norm.weight"], c.eps)
-            x = x + out
-            x = self._add_ffn(layer, self.normalize(x, self.w[p + "ffn_norm.weight"], c.eps), x)
+            x = self._for_layer(layer)._layer(layer, x, state, slot)
         state.pos += tokens.shape[0]
         return x
+
+    def layer_major(self, windows) -> list:
+        """The hidden states of independent windows, one layer at a time.
+        Discard each window's KV or conv state as soon as the layer ends."""
+        hidden = [self.embed(ids) for ids in windows]
+        for layer in range(self.c.layers):
+            block = self._for_layer(layer)
+            for j, x in enumerate(hidden):
+                hidden[j] = block._layer(layer, x, self.new_state(layer), 0)
+            del block
+        return hidden
 
     def prefill(self, tokens: torch.Tensor) -> tuple:
         """The logits after `tokens`, and the state they leave."""

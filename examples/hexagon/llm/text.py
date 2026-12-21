@@ -5,7 +5,7 @@ It needs `tokenizers` and `jinja2`, not transformers: the template renders as
 """
 
 import json
-import os
+from pathlib import Path
 
 import jinja2
 import jinja2.ext
@@ -29,14 +29,20 @@ class Generation(jinja2.ext.Extension):
 
 class Text:
     """The tokenizer and the chat template of a checkpoint directory
-    (tokenizer.json, chat_template.jinja, special_tokens_map.json)."""
+    (separate files or entries in tokenizer_config.json)."""
 
     def __init__(self, checkpoint: str):
-        self.tokenizer = Tokenizer.from_file(os.path.join(checkpoint, "tokenizer.json"))
-        special = json.load(open(os.path.join(checkpoint, "special_tokens_map.json")))
+        path = Path(checkpoint)
+        self.tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
+        template = path / "chat_template.jinja"
+        special_map = path / "special_tokens_map.json"
+        config = {}
+        if not template.exists() or not special_map.exists():
+            config = json.loads((path / "tokenizer_config.json").read_text())
+        special = json.loads(special_map.read_text()) if special_map.exists() else config
 
         def token(name):  # LFM2 spells it {"content": ...}, LFM3 a string
-            t = special[name]
+            t = special.get(name)
             return t["content"] if isinstance(t, dict) else t
 
         self.bos_token = token("bos_token")
@@ -47,7 +53,8 @@ class Text:
 
         env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", Generation])
         env.globals["raise_exception"] = raise_exception
-        self.template = env.from_string(open(os.path.join(checkpoint, "chat_template.jinja")).read())
+        env.filters["tojson"] = lambda value, **kw: json.dumps(value, ensure_ascii=False, **kw)
+        self.template = env.from_string(template.read_text() if template.exists() else config["chat_template"])
 
     def encode(self, text: str) -> list:
         """The ids of `text`, no special tokens added (those it spells stay)."""

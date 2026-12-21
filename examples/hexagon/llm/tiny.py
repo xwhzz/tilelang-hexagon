@@ -1,4 +1,4 @@
-"""Small random LFM2 and LFM3 models with every structure of the real ones, for tests.
+"""Small random LFM2, LFM3 and Qwen3 models with every structure of the real ones, for tests.
 
 ``tiny()`` returns an LFM2's config, fp32 weights under the checkpoint's names
 and their round-to-nearest quantization in ``quantize.calibrate``'s format:
@@ -49,7 +49,7 @@ def random_weights(c: Config, seed: int = 0) -> dict:
 
     # A small embedding, so that the layers, not the token, decide the logits.
     w = {"model.embed_tokens.weight": torch.randn(V, D) * 0.05, "model.embedding_norm.weight": norm(D)}
-    w["lm_head.weight"] = w["model.embed_tokens.weight"]
+    w["lm_head.weight"] = w["model.embed_tokens.weight"] if c.tied else linear(V, D)
     for i in range(c.layers):
         p = f"model.layers.{i}."
         w[p + "operator_norm.weight"], w[p + "ffn_norm.weight"] = norm(D), norm(D)
@@ -57,8 +57,9 @@ def random_weights(c: Config, seed: int = 0) -> dict:
             w[p + "post_operator_norm.weight"], w[p + "post_ffn_norm.weight"] = norm(D), norm(D)
         if c.is_attention(i):
             KV = c.kv_heads * HD
-            for name, rows in (("q_proj", c.heads * HD), ("k_proj", KV), ("v_proj", KV), ("out_proj", D)):
+            for name, rows in (("q_proj", c.heads * HD), ("k_proj", KV), ("v_proj", KV)):
                 w[p + f"self_attn.{name}.weight"] = linear(rows, D)
+            w[p + "self_attn.out_proj.weight"] = linear(D, c.heads * HD)
             if c.head_gate:
                 w[p + "self_attn.gate_proj.weight"] = linear(c.heads, D)
             w[p + "self_attn.q_layernorm.weight"], w[p + "self_attn.k_layernorm.weight"] = norm(HD), norm(HD)
@@ -73,9 +74,33 @@ def random_weights(c: Config, seed: int = 0) -> dict:
 def tiny(seed: int = 0) -> tuple:
     """(config, weights, quantized projections) of a small random LFM2."""
     c = Config(vocab=4096, dim=1024, ff=2048, heads=16, kv_heads=8, head_dim=64, layer_types=(CONV, FULL, CONV))
+    return _quantized(c, seed)
+
+
+def tiny_qwen3(seed: int = 0, vocab: int = 4096) -> tuple:
+    """An untied Qwen3 with two full attention layers. Pass e.g. vocab=3971
+    to exercise head padding."""
+    c = Config(
+        vocab=vocab,
+        dim=1024,
+        ff=2048,
+        heads=8,
+        kv_heads=4,
+        head_dim=128,
+        layer_types=(FULL, FULL),
+        eps=1e-6,
+        bos=None,
+        tied=False,
+    )
+    return _quantized(c, seed)
+
+
+def _quantized(c, seed):
     w = random_weights(c, seed)
     q = {name: rtn(t, 4, 64) for name, t in w.items() if name.endswith("_proj.weight") or ".feed_forward." in name}
     q["lm_head.weight"] = rtn(w["lm_head.weight"], 8, None)
+    if not c.tied:
+        q["model.embed_tokens.weight"] = rtn(w["model.embed_tokens.weight"], 8, None)
     return c, w, q
 
 

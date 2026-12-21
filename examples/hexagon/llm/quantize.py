@@ -474,15 +474,20 @@ class BundleModel(_DecodeModel):
         return super().linear(name, x)
 
 
-def perplexity(model: Model, ids: torch.Tensor, bos: int, nwin: int) -> float:
-    step = 1023
+def perplexity(model: Model, ids: torch.Tensor, bos: int | None, nwin: int) -> float:
+    """Score positions 1..1023 of each window. Position zero is BOS when
+    the tokenizer adds one, otherwise the first token of the text."""
+    step = 1024 if bos is None else 1023
+    windows = list(ids[: min(nwin, len(ids) // step) * step].view(-1, step))
+    if bos is not None:
+        windows = [torch.cat([torch.tensor([bos]), x]) for x in windows]
     nll, count = 0.0, 0
-    for i in range(min(nwin, len(ids) // step)):
-        x = torch.cat([torch.tensor([bos]), ids[i * step : (i + 1) * step]])
-        h = model.run(x, model.new_state())
+    hidden = model.layer_major(windows)
+    for x, h in zip(windows, hidden):
         logits = model.logits(h[:-1])
         nll += torch.nn.functional.cross_entropy(logits, x[1:], reduction="sum").item()
-        count += step
+        count += len(x) - 1
+        del logits
     return math.exp(nll / count)
 
 

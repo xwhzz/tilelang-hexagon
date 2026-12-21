@@ -2,6 +2,7 @@
 bundles, and the 4-bit decode and prefill kernels, on small random models
 with the real ones' structures (tiny.py)."""
 
+import json
 import math
 import os
 import re
@@ -29,10 +30,10 @@ import convert  # noqa: E402
 import decode_fp16  # noqa: E402
 import prefill_fp16  # noqa: E402
 from decode import Decoder, add_gumbel, make_decode  # noqa: E402
-from model import CONV, FULL, SLIDING, Config, Model, load_hf_weights, rope_angles  # noqa: E402
+from model import CONV, FULL, SLIDING, Config, LazyWeights, Model, load_hf_weights, rope_angles  # noqa: E402
 from prefill import make_prefill  # noqa: E402
-from quantize import BundleModel, build_tensors  # noqa: E402
-from tiny import random_weights, rtn, tiny, tiny_lfm3  # noqa: E402
+from quantize import BundleModel, build_tensors, perplexity  # noqa: E402
+from tiny import random_weights, rtn, tiny, tiny_lfm3, tiny_qwen3  # noqa: E402
 
 DEVICE = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
 FP16_SOURCE_TARGET = {"kind": "hexagon", "mcpu": "hexagonv79"}
@@ -168,6 +169,91 @@ def test_reference_matches_transformers(checkpoint):
         assert ref.generate(ids, 12) == greedy[0, len(ids) :].tolist()
 
 
+def test_qwen3_config(tmp_path):
+    # The 0.6B has twice as many query channels as hidden channels.
+    config = dict(
+        model_type="qwen3",
+        vocab_size=151936,
+        hidden_size=1024,
+        intermediate_size=3072,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        num_hidden_layers=28,
+        rms_norm_eps=1e-6,
+        rope_theta=1e6,
+        bos_token_id=151643,
+        eos_token_id=151645,
+        tie_word_embeddings=True,
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    c = Config.from_hf(tmp_path)
+    assert c == Config(
+        vocab=151936,
+        dim=1024,
+        ff=3072,
+        heads=16,
+        kv_heads=8,
+        head_dim=128,
+        layer_types=(FULL,) * 28,
+        eps=1e-6,
+        bos=None,
+        eos=151645,
+    )
+    assert Config.from_dict(c.to_dict()) == c
+    assert Config.from_dict(Config().to_dict()).tied
+    config["tie_word_embeddings"] = False
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    c = Config.from_hf(tmp_path)
+    assert not c.tied and Config.from_dict(c.to_dict()) == c
+
+
+def test_lazy_checkpoint(tmp_path):
+    from safetensors.torch import save_file
+
+    embed = torch.randn(17, 8).bfloat16()
+    head = torch.randn_like(embed)
+    proj = torch.randn(8, 16).bfloat16()
+    save_file({"model.embed_tokens.weight": embed, "model.layers.0.self_attn.o_proj.weight": proj}, tmp_path / "a.safetensors")
+    (tmp_path / "config.json").write_text(json.dumps({"tie_word_embeddings": False}))
+    with pytest.raises(ValueError, match="lm_head"):
+        LazyWeights(tmp_path)
+    save_file({"lm_head.weight": head}, tmp_path / "b.safetensors")
+    expected = {"model.embed_tokens.weight": embed, "lm_head.weight": head, "model.layers.0.self_attn.out_proj.weight": proj}
+    eager, lazy = load_hf_weights(tmp_path), LazyWeights(tmp_path)
+    assert eager.keys() == lazy.keys() == expected.keys()
+    for name, tensor in expected.items():
+        torch.testing.assert_close(lazy[name], tensor.float())
+        torch.testing.assert_close(lazy[name], eager[name])
+        torch.testing.assert_close(LazyWeights(tmp_path, dtype=None)[name], tensor)
+
+
+def test_qwen3_layer_major(tmp_path):
+    from safetensors.torch import save_file
+
+    c, w, _ = tiny_qwen3()
+    save_file(w, tmp_path / "model.safetensors")
+    ref = Model(c, w)
+    model = Model(c, LazyWeights(tmp_path))
+    windows = [torch.randint(c.vocab, (length,)) for length in (11, 17, 9)]
+    for ids, h in zip(windows, model.layer_major(windows), strict=True):
+        logits, _ = ref.prefill(ids)
+        torch.testing.assert_close(model.logits(h[-1]), logits, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("bos", [None, 1])
+def test_perplexity_windows(bos):
+    c = Config(vocab=32, dim=16, ff=32, layer_types=(CONV,), bos=bos)
+    model = Model(c, random_weights(c))
+    ids = torch.randint(c.vocab, (2050,))
+    nll = 0.0
+    for i in range(2):
+        x = ids[i * 1024 : (i + 1) * 1024] if bos is None else torch.cat([torch.tensor([bos]), ids[i * 1023 : (i + 1) * 1023]])
+        h = model.run(x, model.new_state())
+        nll += torch.nn.functional.cross_entropy(model.logits(h[:-1]), x[1:], reduction="sum").item()
+    assert perplexity(model, ids, bos, 2) == math.exp(nll / 2046)
+
+
 def test_reference_decodes_past_the_window():
     """Decode steps after a prefill give the logits of one prefill of them
     all, across the sliding window (48 positions in the tiny LFM3)."""
@@ -177,6 +263,7 @@ def test_reference_decodes_past_the_window():
     ids = torch.randint(0, c.vocab, (120,))
     with torch.no_grad():
         want = model.logits(model.run(ids, model.new_state()))
+        torch.testing.assert_close(model.logits(model.layer_major([ids])[0]), want, rtol=0, atol=0)
         logits, state = model.prefill(ids[:90])
         got = [logits] + [model.decode(int(t), state) for t in ids[90:119]]
     torch.testing.assert_close(torch.stack(got), want[89:119], rtol=0, atol=1e-5 * want.abs().max().item())
