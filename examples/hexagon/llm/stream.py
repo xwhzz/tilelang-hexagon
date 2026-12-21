@@ -225,6 +225,10 @@ class Stream:
         """Start the rounds of a cycle: `cycle` is the loop's index."""
         self.cycle = cycle
 
+    def _next(self, offset: int):
+        """Prefetch one block of the next round."""
+        self._submit(*self.items[offset], self.cycle + 1)
+
     def run(self, i: int, consume):
         """Phase i: `consume(b, *rings, k)` each block b, in slot k of the
         rings (a projection's codes and scales, or its weights), once it
@@ -246,7 +250,7 @@ class Stream:
             if ahead < len(self.items):
                 self._submit(*self.items[ahead])
             elif self.cycle is not None:
-                self._submit(*self.items[ahead - len(self.items)], self.cycle + 1)
+                self._next(ahead - len(self.items))
 
 
 @T.macro

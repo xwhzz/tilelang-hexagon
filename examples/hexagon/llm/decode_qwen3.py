@@ -6,16 +6,40 @@ Between them xs carries an fp32 residual by DMA. The token buffer is shared
 by the two ends. The final scalar is the pipeline step, relative to pos0.
 """
 
+from dataclasses import replace
+from math import prod
+
 from tilelang.hexagon import language as T
 
 from decode import BLOCK, DEPTH, HEAD_BLOCK, NW, add_gumbel, residual_block, rms_norm
-from decode_fp16 import POS_BLOCK, RopeLayout, attend, kv_layouts, kv_plan, norm_rope
+from decode_fp16 import POS_BLOCK, TILE, RopeLayout, attend, kv_layouts, norm_rope
 from model import FULL, Config
-from stream import Phase, Projection, Stream, gemv_block, quantize
+from stream import Phase, Projection, Stream, gemv_block
 
 PROJECTIONS = ("attn.qkv", "out_proj", "ffn.w13", "ffn.w2")
 STACKS = tuple(key for p in PROJECTIONS for key in (p, p + ".scale")) + ("op_norm", "ffn_norm", "q_norm", "k_norm")
 BUNDLE_ARGS = (*STACKS, "embed", "embed.scale", "head", "head.scale", "final_norm")
+LAYER_ARGS = (*STACKS, "kv_k", "kv_v")
+BUFFER_ARGS = (*BUNDLE_ARGS, "cos", "sin", "kv_k", "kv_v", "x", "mix", "ff", "cand", "tokens", "logits", "scores", "sampling", "xs")
+
+
+def lower_stage(func, target="hexagon"):
+    """Lower a role once for Session.of_lowered.
+
+    Panel and Crouton layouts need static bounds. Only the outer axis
+    varies, so changing its extent leaves every stride intact. Register
+    the one-layer minimum with Session. The stage binder checks the full
+    spans for each invocation, including unequal stages sharing a role.
+    """
+    from tilelang.hexagon.runtime.session import lower_kernels
+
+    ((name, src, params, out),) = lower_kernels([(func, [])], target)
+    limit = params[0].shape[0]
+    for i, key in enumerate(BUFFER_ARGS):
+        if key in LAYER_ARGS:
+            n, *rest = params[i].shape
+            params[i] = replace(params[i], shape=[n // limit, *rest])
+    return name, src, params, out
 
 
 def stage_shapes(c: Config, shapes: dict, layers: range) -> dict:
@@ -71,6 +95,24 @@ def stage_shapes(c: Config, shapes: dict, layers: range) -> dict:
         local["head"], local["head.scale"] = (1, 1, 1, 128), (1, 1, 1, 1, HEAD_BLOCK)
         local["final_norm"] = (32,)
     return local
+
+
+@T.macro
+def quantize(src, xq, sa, amax, K: int):
+    """stream.quantize with the unrolled kernel's four-vector grouping.
+
+    A runtime loop changes VTCM reuse, so BatchMapLoads may leave these
+    casts unbatched. On v79 that can change rounding near a half-integer.
+    Both D and F are multiples of NW * BLOCK (512).
+    """
+    T.reduce_absmax(src, amax, dim=1)
+    for block in T.serial(K // 256):
+        for group in list(range(4)):
+            for j in T.Parallel(64):
+                k = block * 256 + group * 64 + j
+                v = src[0, k] * (T.float32(32767) / T.max(amax[0], T.float32(1e-30)))
+                xq[0, k] = T.Cast("int16", v + T.if_then_else(v >= T.float32(0), T.float32(0.5), T.float32(-0.5)))
+    sa[0] = T.max(amax[0], T.float32(1e-30)) / T.float32(32767)
 
 
 @T.macro
@@ -226,6 +268,57 @@ def gate_phase(w13, layer, w, F: int):
     return Phase(w13, layer, 2 * (fw // BLOCK) * slices, row, lambda b: b % slices)
 
 
+class LayerStream(Stream):
+    """Repeat one layer's phases, preserving the position of each ring.
+
+    The prologue starts layer zero. Only the final DEPTH submissions need
+    to decide between another layer and the (separately drained) head.
+    """
+
+    def __init__(self, phases, count, head):
+        super().__init__(phases, DEPTH)
+        self.count_layers = count
+        self.head = Stream([head], DEPTH) if head is not None else None
+
+    def layouts(self):
+        return super().layouts() | (self.head.layouts() if self.head else {})
+
+    def begin(self, layer):
+        super().begin(layer)
+        for phase in self.phases:
+            phase.layer = layer
+
+    def _next(self, offset):
+        i, b = self.items[offset]
+        ph = self.phases[i]
+        layer = self.cycle + 1
+        slot = (self._base(i, layer) + b) % self.depth
+        next_block(ph, self.rings[self._key(ph)], layer, self.count_layers, b, slot, self.head, offset)
+
+
+@T.macro
+def next_block(ph, rings, layer, count, b: int, slot, head, offset: int):
+    if layer < count:
+        ph.proj.submit(rings, layer, ph.slice(b), ph.row(b), slot)
+    else:
+        if head is not None:
+            if offset < len(head.items):
+                head._submit(0, offset)
+        elif offset == 0:
+            # No replacements. Finish the outstanding blocks before the
+            # remaining waits assume a full pipeline.
+            T.dma_wait()
+
+
+@T.macro
+def fetch_layer(kv_k, kv_v, kb, vb, block, blocks: int, planes, b, slot):
+    """K stacks layers per head. V stacks layers per 32-column panel."""
+    at = T.max(T.min(block(b), blocks - 1), 0) * POS_BLOCK
+    T.dma_copy(kv_k[planes[0], at : at + POS_BLOCK, :], kb[slot, :, :])
+    for j in list(range(128 // TILE)):
+        T.dma_copy(kv_v[planes[1 + j], at : at + POS_BLOCK, :], vb[slot, :, j * TILE : (j + 1) * TILE])
+
+
 def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True):
     """One Qwen3 step. shapes describes the unsplit bundle from quantize.py.
 
@@ -237,14 +330,20 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
         raise ValueError("Qwen3 needs a positive token capacity and 256-aligned context up to 40960")
     first, last = layers.start == 0, layers.stop == c.layers
-    D, F, V, HD, L = c.dim, c.ff, c.vocab, c.head_dim, len(layers)
+    D, F, V, HD = c.dim, c.ff, c.vocab, c.head_dim
     DW, FW, VW = D // NW, F // NW, shapes["head"][2] // NW
     KH, group = c.kv_heads // NW, c.heads // c.kv_heads
     KW = KH * HD
     eps = c.eps
     rope = RopeLayout(c)
     span = rope.spans[FULL]
-    rows = kv_plan(c, max_pos, layers)[2]
+    # Static layout bounds, independent of the stage cut. Each KV buffer
+    # fits one fd and every logical element index fits a signed int32.
+    limit = (2**31 - 1) // max(c.kv_heads * max_pos * HD * 2, *(prod(sh[k][1:]) for k in STACKS))
+    if len(layers) > limit:
+        raise ValueError(f"Qwen3 stage exceeds {limit} addressable layers")
+    for name in STACKS:
+        sh[name] = (limit, *sh[name][1:])
     vl = V if last else 32
 
     @T.prim_func
@@ -268,8 +367,8 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
         final_norm: T.Tensor(sh["final_norm"], "float32"),
         rope_cos: T.Tensor(rope.shape(max_pos), "float32"),
         rope_sin: T.Tensor(rope.shape(max_pos), "float32"),
-        kv_k: T.Tensor((c.kv_heads, rows, HD), "float16"),
-        kv_v: T.Tensor((c.kv_heads, rows, HD), "float16"),
+        kv_k: T.Tensor((limit * c.kv_heads, max_pos, HD), "float16"),
+        kv_v: T.Tensor((limit * c.kv_heads * (HD // TILE), max_pos, TILE), "float16"),
         x: T.Tensor((1, D), "float32"),
         mix: T.Tensor((1, D), "float32"),
         ff: T.Tensor((1, F), "float32"),
@@ -279,6 +378,7 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
         scores: T.Tensor((max_tokens,), "float32"),
         sampling: T.Tensor((2,), "float32"),
         xs: T.Tensor((1, D), "float32"),
+        count: T.int32,
         pos0: T.int32,
         n_forced: T.int32,
         t: T.int32,
@@ -324,17 +424,16 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             # All slices of a row block travel together. W13 alternates
             # complete gate and up blocks from the two halves of the stack.
             S = w13.slices
-            phases = []
-            for i in list(range(L)):
-                phases.append(Phase.rows(qkv_p, i, w * DW, DW // BLOCK))
-                phases.append(Phase.rows(qkv_p, i, D + w * KW, KW // BLOCK))
-                phases.append(Phase.rows(qkv_p, i, D + c.kv_heads * HD + w * KW, KW // BLOCK))
-                phases.append(Phase.rows(out_p, i, w * DW, DW // BLOCK))
-                phases.append(gate_phase(w13, i, w, F))
-                phases.append(Phase.rows(w2, i, w * DW, DW // BLOCK))
-            if last:
-                phases.append(Phase.rows(head, 0, w * VW, VW // HEAD_BLOCK))
-            st = Stream(phases, DEPTH)
+            phases = [
+                Phase.rows(qkv_p, 0, w * DW, DW // BLOCK),
+                Phase.rows(qkv_p, 0, D + w * KW, KW // BLOCK),
+                Phase.rows(qkv_p, 0, D + c.kv_heads * HD + w * KW, KW // BLOCK),
+                Phase.rows(out_p, 0, w * DW, DW // BLOCK),
+                gate_phase(w13, 0, w, F),
+                Phase.rows(w2, 0, w * DW, DW // BLOCK),
+            ]
+            n_layers = T.max(1, T.min(count, limit))
+            st = LayerStream(phases, n_layers, Phase.rows(head, 0, w * VW, VW // HEAD_BLOCK) if last else None)
             T.annotate_layout({**st.layouts(), **kv_layouts(kv_k, kv_v), **kv_layouts(kb, vb)})
             T.annotate_dma_only(xs)
             if last:
@@ -359,14 +458,15 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             for j in T.Parallel(DW):
                 x[0, w * DW + j] = xf[0, w * DW + j]
 
-            for i in list(range(L)):
+            for i in T.serial(n_layers):
+                st.begin(i)
                 if i > 0:
                     T.copy(x, xf)
                 rms_norm(xf, lambda j, i=i: op_norm[i, j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
                 for part, off in ((0, 0), (1, DW), (2, DW + KW)):
                     st.run(
-                        6 * i + part,
+                        part,
                         lambda b, rw, rs, k, off=off: store_block(b, rw, rs, k, xq, sa, acc, qkv_p.cols, qkv_p.slices, qkv, off),
                     )
                 # Q, K and V are concatenated, unlike the interleaved FP16
@@ -378,36 +478,40 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                     for q in list(range(group)):
                         norm_rope(qkv, q0 + q * HD, lambda d, i=i: q_norm[i, d], *coeffs)
                     norm_rope(qkv, DW + h * HD, lambda d, i=i: k_norm[i, d], *coeffs)
+                    key = kvh * n_layers + i
+                    panels = [(kvh * (HD // TILE) + j) * n_layers + i for j in range(HD // TILE)]
                     for d in T.Parallel(HD):
-                        kv_k[kvh, i * max_pos + pos, d] = T.Cast("float16", qkv[0, DW + h * HD + d])
-                        kv_v[kvh, i * max_pos + pos, d] = T.Cast("float16", qkv[0, DW + KW + h * HD + d])
+                        kv_k[key, pos, d] = T.Cast("float16", qkv[0, DW + h * HD + d])
+                    for j in list(range(HD // TILE)):
+                        for d in T.Parallel(TILE):
+                            kv_v[panels[j], pos, d] = T.Cast("float16", qkv[0, DW + KW + h * HD + j * TILE + d])
                     attend(
-                        qkv, q0, kv_k, kv_v, lambda b, i=i: i * (max_pos // POS_BLOCK) + b, rows // POS_BLOCK,
-                        kvh, pos, 0, att, q0, lambda q: T.float32(1), group, HD, qg, kb, vb, sc, pr, pr16,
-                        o, m, mb, ls, lb, alpha, cooperative, True,
+                        qkv, q0, kv_k, kv_v, lambda b: b, max_pos // POS_BLOCK,
+                        [key, *panels], pos, 0, att, q0, lambda q: T.float32(1), group, HD, qg, kb, vb, sc, pr, pr16,
+                        o, m, mb, ls, lb, alpha, cooperative, True, fetch_layer, 1 + HD // TILE,
                     )  # fmt: skip
                 for j in T.Parallel(DW):
                     mix[0, w * DW + j] = T.Cast("float32", att[0, j])
                 T.sync_grid()
                 T.copy(mix, hf)
                 quantize(hf, xq, sa, amax, D)
-                st.run(6 * i + 3, lambda b, rw, rs, k: residual_block(b, rw, rs, k, xq, sa, acc, out_p.cols, out_p.slices, x, w * DW))
+                st.run(3, lambda b, rw, rs, k: residual_block(b, rw, rs, k, xq, sa, acc, out_p.cols, out_p.slices, x, w * DW))
                 T.sync_grid()
                 T.copy(x, xf)
                 rms_norm(xf, lambda j, i=i: ffn_norm[i, j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                st.run(6 * i + 4, lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, w13.cols, S, gate, ff, w * FW))
+                st.run(4, lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, w13.cols, S, gate, ff, w * FW))
                 T.sync_grid()
                 T.copy(ff, ffx)
                 quantize(ffx, ffq, sa, amax, F)
-                st.run(6 * i + 5, lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, w2.cols, w2.slices, x, w * DW))
+                st.run(5, lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, w2.cols, w2.slices, x, w * DW))
                 T.sync_grid()
 
             if last:
                 T.copy(x, xf)
                 rms_norm(xf, lambda j: final_norm[j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                propose(st, 6 * L, w, xq, sa, logits, cand, pos, sampling, D, V, VW, cooperative)
+                propose(st.head, 0, w, xq, sa, logits, cand, pos, sampling, D, V, VW, cooperative)
                 T.sync_grid()
                 if w == 0:
                     finish_head(cand, tokens, logits, scores, t, n_forced, V, max_tokens)

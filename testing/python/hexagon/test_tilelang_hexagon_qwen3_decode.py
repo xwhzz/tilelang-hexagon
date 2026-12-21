@@ -124,8 +124,16 @@ def test_qwen3_decode_stage_lowers(arch, stage):
     has_head = layers.stop == c.layers
     cooperative = stage != "middle"
     func = make_decode(c, _shapes(c), 32768, 64, layers, cooperative=cooperative)
+    # Session keys its lowering cache by the script including metadata.
+    # Changing the local length must reuse that entry even for a single layer.
+    longer = _wide(14 if stage == "single" else 36)
+    span = {"single": range(14), "first": range(11), "middle": range(11, 25), "last": range(25, 36)}[stage]
+    other = make_decode(longer, _shapes(longer), 32768, 64, span, cooperative=cooperative)
+    assert func.script(show_meta=True) == other.script(show_meta=True)
     ((_, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagon" + arch})
     assert ("TL_HEXAGON_USES_COOPERATIVE" in src) == cooperative
+    assert "int32_t const count_w = count;" in src
+    assert src.count("for (int32_t layer = 0;") == 1
     assert "tl_hvx_gemm_weight_row_pairs<256, 128>" in src
     assert "tl_hvx_gemm_weight_row_pairs<128, 256>" in src
     assert "tl_hvx_gemm_int_scaled<" in src
@@ -179,7 +187,7 @@ def test_qwen3_decode_one_process(tmp_path, wide):
     shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
     capacity, slots = 256, 32
     func = make_decode(c, shapes, capacity, slots)
-    with Session([(func, [])]) as session:
+    with Session.of_lowered([qwen.lower_stage(func)]) as session:
         weights = bundle.load(session, path)
         tables = decode_fp16.rope_tables(c, capacity)
         rope = [session.buffer(t.nbytes) for t in tables]
@@ -193,7 +201,7 @@ def test_qwen3_decode_one_process(tmp_path, wide):
         x, mix, ff, cand, ids, out, logp, sampling, xs = [
             session.buffer(4 * count) for count in (c.dim, c.dim, c.ff, 4 * qwen.NW, slots, c.vocab, slots, 2, c.dim)
         ]
-        args = [*(weights[k] for k in qwen.BUNDLE_ARGS), *rope, *kv, x, mix, ff, cand, ids, out, logp, sampling, xs]
+        args = [*(weights[k] for k in qwen.BUNDLE_ARGS), *rope, *kv, x, mix, ff, cand, ids, out, logp, sampling, xs, c.layers]
 
         def run(scale=0.0, seed=0, split=False):
             ids.write(torch.tensor(prompt, dtype=torch.int32))

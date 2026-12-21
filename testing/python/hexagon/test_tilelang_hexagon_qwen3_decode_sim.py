@@ -22,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "examples/hexagon/llm"))
 from convert import crouton_weight  # noqa: E402
 from decode import DEPTH, residual_block  # noqa: E402
-from decode_fp16 import attend, kv_layouts  # noqa: E402
-from decode_qwen3 import finish_head, gate_phase, glu_block, propose, store_block  # noqa: E402
+from decode_fp16 import attend, fetch_kv, kv_layouts  # noqa: E402
+from decode_qwen3 import LayerStream, fetch_layer, finish_head, gate_phase, glu_block, propose, quantize, store_block  # noqa: E402
 from stream import Phase, Projection, Stream  # noqa: E402
 
 pytestmark = [
@@ -62,6 +62,7 @@ template<class Queue> int tl_hexagon_dma_async_wait(Queue&, unsigned) { return T
 """)
     types = {torch.uint8: "int8_t", torch.int16: "int16_t", torch.float16: "half", torch.float32: "float", torch.int32: "int32_t"}
     args = [f"arg{i}" for i in range(len(cases[0]))]
+    call = [f"{a}[0]" if t.ndim == 0 else a for a, t in zip(args, cases[0], strict=True)]
     decl = [f"alignas(128) static {types[t.dtype]} {a}[{t.numel()}];" for a, t in zip(args, cases[0], strict=True)]
     reads = [f"if (!fread({a}, sizeof {a}, 1, in)) return 2;" for a in args]
     writes = [f"if (!fwrite({a}, sizeof {a}, 1, out)) return 4;" for a in args[-outputs:]]
@@ -77,7 +78,7 @@ int main(int argc, char **argv) {{
   if (!in || !out) return 1;
   for (int i = 0; i < {len(cases)}; ++i) {{
     {" ".join(reads)}
-    if ({name}({", ".join(args)})) return 3;
+    if ({name}({", ".join(call)})) return 3;
     {" ".join(writes)}
   }}
   return fclose(out);
@@ -148,6 +149,62 @@ def test_sliced_q4_blocks(arch, tmp_path):
     torch.testing.assert_close(added, residual + 1, rtol=1e-5, atol=1e-5)
 
 
+def test_layer_quantization_rounding(arch, tmp_path):
+    @T.prim_func
+    def convert(X: T.Tensor((1, 1024), "float32"), Q: T.Tensor((1, 1024), "int16")):
+        with T.Kernel(1):
+            x = T.alloc_fragment((1, 1024), "float32")
+            q = T.alloc_fragment((1, 1024), "int16")
+            amax = T.alloc_fragment((1,), "float32")
+            sa = T.alloc_fragment((1,), "float32")
+            T.copy(X, x)
+            quantize(x, q, sa, amax, 1024)
+            T.copy(q, Q)
+
+    # Tiny layer 1, first token, attention output. At this scale the
+    # unrolled decode rounds -0.873046875 to -9877 on the int16 grid.
+    x = torch.full((1024,), -0.873046875)
+    x[::2] *= -1
+    x[0] = 2.896484375
+    ((out,),) = _simulate(tmp_path, arch, convert, [[x, torch.zeros(1024, dtype=torch.int16)]], 1)
+    assert out[0] == 32767 and (out[1::2] == -9877).all() and (out[2::2] == 9877).all()
+
+
+def test_layer_stream(arch, tmp_path):
+    # Four blocks per layer shift the depth-three ring at each boundary.
+    # The final two phases are shorter than the prefetch distance.
+    @T.prim_func
+    def layers(
+        W: T.Tensor((4, 1, 512, 64), "int4"),
+        S: T.Tensor((4, 1, 4, 1, 128), "float16"),
+        X: T.Tensor((1, 64), "int16"),
+        Sa: T.Tensor((1,), "float32"),
+        N: T.int32,
+        Out: T.Tensor((1, 2048), "float32"),
+    ):
+        with T.Kernel(1):
+            acc = T.alloc_fragment((1, 128), "float32")
+            p = Projection(W, S, 64, 128)
+            phases = [Phase.rows(p, 0, 0, 2), Phase.rows(p, 0, 256, 1), Phase.rows(p, 0, 384, 1)]
+            count = T.max(1, T.min(N, 4))
+            st = LayerStream(phases, count, None)
+            T.annotate_layout(st.layouts())
+            st.prologue()
+            for i in T.serial(count):
+                st.begin(i)
+                for part, row in ((0, 0), (1, 256), (2, 384)):
+                    st.run(part, lambda b, rw, rs, k, row=row, i=i: store_block(b, rw, rs, k, X, Sa, acc, 64, 1, Out, i * 512 + row))
+
+    w = torch.arange(-8, 8, dtype=torch.int8).repeat_interleave(128).view(4, 512, 1).expand(-1, -1, 64)
+    s = torch.arange(1, 17).half().repeat_interleave(128)
+    inputs = [pack_panel(w, 4), s, torch.ones(64, dtype=torch.int16), torch.tensor([1 / 64])]
+    cases = [[*inputs, torch.tensor(n, dtype=torch.int32), torch.full((2048,), 777.0)] for n in (1, 2, 3, 4)]
+    for n, (out,) in enumerate(_simulate(tmp_path, arch, layers, cases, 1), 1):
+        expected = w[:, :, 0].flatten().float() * s
+        expected[n * 512 :] = 777
+        assert torch.equal(out, expected)
+
+
 def test_wide_padded_head(arch, tmp_path):
     # 325 real IDs in 512 rows. The third worker ends in a partial block
     # and the fourth has only padding. Exercise both signs of a 34-bit dot.
@@ -208,13 +265,19 @@ def test_wide_padded_head(arch, tmp_path):
     assert 0 <= winners[4] < 325 and winners[4] != winners[2]
 
 
-def test_tiled_attention_ignores_poisoned_tail(arch, tmp_path):
+@pytest.mark.parametrize("layered", [False, True])
+def test_tiled_attention_ignores_poisoned_tail(arch, tmp_path, layered):
+    # In a two-layer cache, read layer one past a poisoned layer zero.
+    # K is one contiguous plane per layer. V has two planes per panel.
+    keys_shape = (2 if layered else 1, 512, 128)
+    values_shape = (8, 512, 32) if layered else keys_shape
+
     @T.prim_func
     def attention(
         Q: T.Tensor((1, 512), "float32"),
         N: T.Tensor((1,), "int32"),
-        K: T.Tensor((1, 512, 128), "float16"),
-        V: T.Tensor((1, 512, 128), "float16"),
+        K: T.Tensor(keys_shape, "float16"),
+        V: T.Tensor(values_shape, "float16"),
         Out: T.Tensor((1, 512), "float16"),
     ):
         with T.Kernel(1):
@@ -238,7 +301,7 @@ def test_tiled_attention_ignores_poisoned_tail(arch, tmp_path):
                 V,
                 lambda b: b,
                 2,
-                0,
+                [1, 1, 3, 5, 7] if layered else 0,
                 N[0] - 1,
                 0,
                 Out,
@@ -260,6 +323,8 @@ def test_tiled_attention_ignores_poisoned_tail(arch, tmp_path):
                 alpha,
                 False,
                 True,
+                fetch_layer if layered else fetch_kv,
+                5 if layered else 2,
             )
 
     torch.manual_seed(42)
@@ -270,6 +335,9 @@ def test_tiled_attention_ignores_poisoned_tail(arch, tmp_path):
         for tail in (0.0, float("nan"), float("inf")):
             kk, vv = k.clone(), v.clone()
             kk[n:], vv[n:] = tail, tail
+            if layered:
+                poison = torch.full_like(kk, float("nan"))
+                kk, vv = torch.cat([poison, kk]), torch.cat([poison, vv])
             cases.append(
                 [
                     q,

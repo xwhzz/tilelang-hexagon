@@ -32,12 +32,16 @@ def model(tmp_path_factory):
 class HostSession(runtime.Session):
     """Use the real parameter plans and buffer views. Simulate one add per layer."""
 
-    def __init__(self, kernels, *, target, processes, domains, streamed_budget=0):
+    @classmethod
+    def of_lowered(cls, lowered, *, dsp_arch, **options):
+        return cls(lowered, **options)
+
+    def __init__(self, kernels, *, processes, domains, streamed_budget=0):
         self.processes, self._domains = processes, tuple(domains or [3] * processes)
         self.streamed_budget = streamed_budget
         self._closed = False
         self._allocations, self.storage, self.calls = {}, [], []
-        self.kernels = [runtime.SessionKernel(self, i, "decode", extrac_params(f), out) for i, (f, out) in enumerate(kernels)]
+        self.kernels = [runtime.SessionKernel(self, i, name, params, out) for i, (name, _, params, out) in enumerate(kernels)]
 
     @property
     def worker_capacities(self):
@@ -68,14 +72,14 @@ class HostSession(runtime.Session):
             runtime._stage_schedule(p, local, steps, self.streamed_budget)
         self.calls.append((calls[0][2][-1].first, steps))
         for s in range(steps):
-            for i, (kernel, _, args) in enumerate(calls):
-                tokens, _, scores, _, xs, pos0, forced, step = args[-8:]
+            for i, (_, _, args) in enumerate(calls):
+                tokens, _, scores, _, xs, layers, pos0, forced, step = args[-9:]
                 t = step.first + s
                 if i == 0:
                     value = struct.unpack("i", tokens.read(4, 4 * t))[0] + pos0 + t
                 else:
                     value = struct.unpack("i", xs.read(4))[0]
-                value += int(kernel.params[0].shape[0])
+                value += layers
                 if i + 1 < len(calls):
                     xs.write(struct.pack("i", value))
                 elif t + 1 < forced:
@@ -90,9 +94,14 @@ class HostSession(runtime.Session):
         self._closed = True
 
 
-@pytest.mark.parametrize("options", [{"processes": 1}, {"domains": [3, 4]}, {"processes": 3}, {"streamed": True}])
-def test_qwen3_bindings_and_feedback(model, options, monkeypatch, tmp_path):
+@pytest.fixture
+def host_session(monkeypatch):
     monkeypatch.setattr(runtime, "Session", HostSession)
+    monkeypatch.setattr(runtime, "lower_kernels", lambda kernels, target: [("decode", "", extrac_params(f), out) for f, out in kernels])
+
+
+@pytest.mark.parametrize("options", [{"processes": 1}, {"domains": [3, 4]}, {"processes": 3}, {"streamed": True}])
+def test_qwen3_bindings_and_feedback(model, options, host_session, tmp_path):
     h = bundle.read_header(model)
     # Exercise both host writes and device file loads into nonzero offsets.
     header = tmp_path / "tiny.header"
@@ -104,8 +113,12 @@ def test_qwen3_bindings_and_feedback(model, options, monkeypatch, tmp_path):
         sizes = list(map(len, d.session.storage))
         assert sizes == sorted(sizes, reverse=True)
         for st in d.stages:
-            args = st.decode
-            assert [b.nbytes for b in args] == [p.nbytes for p in d.session.kernels[st.kernel].plans[:-3]]
+            *args, count = st.decode
+            assert count == len(st.layers)
+            sizes = [p.nbytes for p in d.session.kernels[st.kernel].plans[:-4]]
+            for j in [*range(len(qwen.STACKS)), len(qwen.BUNDLE_ARGS) + 2, len(qwen.BUNDLE_ARGS) + 3]:
+                sizes[j] *= count
+            assert [b.nbytes for b in args] == sizes
             assert len({a.id for a in args[: len(qwen.STACKS)]}) == 1
             with open(model, "rb") as f:
                 for k, buf in zip(qwen.BUNDLE_ARGS, args):
@@ -138,7 +151,35 @@ def test_qwen3_bindings_and_feedback(model, options, monkeypatch, tmp_path):
         d.close()
 
 
-def test_qwen3_short_load_closes_before_dispatch(model, tmp_path, monkeypatch):
+def test_qwen3_unequal_middle_stages_share_kernel(tmp_path, host_session):
+    c, w, q = tiny_qwen3(vocab=1409, layers=5)
+    path = tmp_path / "uneven.bundle"
+    bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
+    d = Decoder(str(path), max_pos=256, max_tokens=32, processes=4)
+    try:
+        assert [st.kernel for st in d.stages] == [0, 1, 1, 2]
+        assert [st.decode[-1] for st in d.stages] == [1, 2, 1, 1]
+        assert d.generate([7], 2) == [12, 18]
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize("key", ["attn.qkv.scale", "kv_v"])
+def test_qwen3_rejects_short_layer_span(model, host_session, monkeypatch, key):
+    allocate = stages.BufferPlan.allocate
+
+    def shorten(plan, *args):
+        bufs = allocate(plan, *args)
+        buf = bufs[0, key]
+        bufs[0, key] = buf.at(0, buf.nbytes // 3)
+        return bufs
+
+    monkeypatch.setattr(stages.BufferPlan, "allocate", shorten)
+    with pytest.raises(ValueError, match=f"invalid {key} buffer for 3 layers"):
+        Decoder(model, max_pos=256, max_tokens=32, processes=1)
+
+
+def test_qwen3_short_load_closes_before_dispatch(model, tmp_path, monkeypatch, host_session):
     closed = []
 
     class ShortLoad(HostSession):

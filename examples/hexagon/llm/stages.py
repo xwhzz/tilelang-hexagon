@@ -488,29 +488,37 @@ def open_qwen3(
     import decode_qwen3 as q
     from decode import make_decode
     from tilelang.backend.target import determine_target
+    from tilelang.hexagon.target import hexagon_arch
     from tilelang.hexagon.runtime.session import Session
 
     stages, plan = plan_qwen3(c, header, max_pos, processes, max_tokens, streamed=streamed, domains=domains)
     shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
+    target = determine_target("hexagon", return_object=True)
     kernels, indices = [], {}
     for st in stages:
-        key = (st.first, st.last, len(st.layers))
+        key = (st.first, st.last)
         if key not in indices:
             indices[key] = len(kernels)
-            kernels.append((make_decode(c, shapes, max_pos, max_tokens, st.layers), []))
+            kernels.append(q.lower_stage(make_decode(c, shapes, max_pos, max_tokens, st.layers), target))
         st.kernel = indices[key]
 
-    target = determine_target("hexagon", return_object=True)
     options = {"streamed_budget": plan.streamed_budget} if streamed else {}
-    session = Session(kernels, target=target, processes=plan.processes, domains=domains, **options)
+    session = Session.of_lowered(kernels, dsp_arch=hexagon_arch(target), processes=plan.processes, domains=domains, **options)
     try:
         if min(session.worker_capacities) < q.NW:
             raise ValueError(f"Qwen3 needs {q.NW} workers on every process")
         bufs = plan.allocate(session, path, device_path)
-        keys = (*q.BUNDLE_ARGS, "cos", "sin", "kv_k", "kv_v", "x", "mix", "ff", "cand", "tokens", "logits", "scores", "sampling", "xs")
+        keys = q.BUFFER_ARGS
         for st in stages:
             st.kv = [bufs[st.index, k] for k in ("kv_k", "kv_v")]
             st.decode = [bufs[st.index, k] if (st.index, k) in bufs else bufs[k] for k in keys]
+            # Session's static signature describes one layer. Check every
+            # stack and cache against the full span before binding the count.
+            params = session.kernels[st.kernel].plans
+            for name, buf, param in zip(keys, st.decode, params[:-4], strict=True):
+                if name in q.LAYER_ARGS and buf.nbytes != len(st.layers) * param.nbytes:
+                    raise ValueError(f"invalid {name} buffer for {len(st.layers)} layers")
+            st.decode.append(len(st.layers))
     except BaseException:
         session.close()
         raise

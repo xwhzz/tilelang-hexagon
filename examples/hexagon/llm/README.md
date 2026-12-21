@@ -71,17 +71,24 @@ Perplexity scores tokens 1 through 1023 in each 1024-token text window.
 Qwen3 kernel for untied Q4 bundles with full attention and 128-wide heads.
 Pass the whole bundle's tensor shapes and a contiguous layer range. Omitting
 the range builds a single stage for all layers. `stages.open_qwen3`
-binds these kernels for `Session.pipeline`.
+binds one kernel per role (first, middle, last or single) for `Session.pipeline`.
+All FULL layers in a stage run in one loop. Each worker prefetches the next
+layer's QKV blocks while finishing the current layer, switching to the head
+on the last layer of the last stage.
 
 The stage takes `decode_qwen3.BUNDLE_ARGS` in order. Use `stage_shapes` for
 local extents and slice each entry of `STACKS` on the layer axis, including
 the scales. Supply `decode_fp16.rope_tables` and the stage's own tiled K and V,
 each logically `[kv_heads, len(layers) * max_pos, 128]`. Context capacity is
-a multiple of 256 up to 40960. The caller checks token IDs and capacity.
+a multiple of 256 up to 40960. For a direct call, use
+`Session.of_lowered([decode_qwen3.lower_stage(func)])`. This gives Session
+the minimum buffer spans for one layer while the compiler uses static
+layout bounds. The caller checks the full spans for all layers, token IDs
+and capacity.
 
 Pass the stage's fp32 scratch (`x`, `mix`, `ff`, `cand`), token and output
 buffers, sampling parameters, then the DMA-only fp32 residual `xs` and
-`pos0, n_forced, Session.STEP`. Step `t` reads token `t` at position
+`len(layers), pos0, n_forced, Session.STEP`. Step `t` reads token `t` at position
 `pos0 + t`. The first stage embeds. The last writes only the real vocabulary
 logits and either scores a forced next token or generates it. The untied
 int8 head uses one scale per row across all columns. Padding never enters

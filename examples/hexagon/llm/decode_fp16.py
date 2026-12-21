@@ -378,11 +378,15 @@ def attend(
     alpha,
     cooperative: bool = False,
     mask_v_tail: bool = False,
+    fetch=fetch_kv,
+    fetch_groups: int = 2,
 ):
     """out[0, out0 + g * HD + d] = gate(g) softmax(q_g K^T / sqrt(HD)) V over
     positions [first, pos] of KV head kvh, for the `group` query heads at
     qkv[0, q0 + ...]: blocks of POS_BLOCK positions with an online softmax.
     block(b) is the layer's cache block (of `blocks`) of positions block b.
+    The fetch macro submits fetch_groups DMA groups per block. Qwen3
+    supplies separate value panels because its layer count varies at run time.
     The blocks come into two slots of kb and vb by DMA, a block ahead, the
     cache's tiles as they are: DMA streams them at its rate, where HVX loads
     from DDR read a third of it."""
@@ -395,13 +399,13 @@ def attend(
         o[g, d] = T.float32(0)
     b0 = first // POS_BLOCK
     b1 = T.ceildiv(pos + 1, POS_BLOCK)
-    fetch_kv(kv_k, kv_v, kb, vb, block, blocks, kvh, b0, 0)
+    fetch(kv_k, kv_v, kb, vb, block, blocks, kvh, b0, 0)
     for pb in T.serial(b0, b1):
         slot = (pb - b0) % 2
         if pb + 1 < b1:
-            fetch_kv(kv_k, kv_v, kb, vb, block, blocks, kvh, pb + 1, 1 - slot)
+            fetch(kv_k, kv_v, kb, vb, block, blocks, kvh, pb + 1, 1 - slot)
             # This block's keys and values are in; the next's are on their way.
-            T.dma_wait(2)
+            T.dma_wait(fetch_groups)
         else:
             T.dma_wait()
         T.gemm(qg, kb[slot, :, :], sc, transpose_B=True, clear_accum=True)
