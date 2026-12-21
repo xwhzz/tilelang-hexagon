@@ -80,6 +80,12 @@ def _check_tile_ops(mod: IRModule) -> None:
 
 def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     _check_tile_ops(mod)
+    # SplitHostDevice leaves user attributes on the host. Only enable
+    # this schedule for modules whose kernels all requested it.
+    batch_panels = all(
+        isinstance(fn, tirx.PrimFunc) and fn.attrs is not None and fn.attrs.get("hexagon.batch_panel_loads", 0)
+        for fn in mod.functions.values()
+    )
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.hexagon.transform.LowerKernelLaunch()(mod)
     mod = tilelang.transform.MaterializeKernelLaunch(lower_thread_binding=False, unsupported_annotations=["cluster_dims"])(mod)
@@ -175,7 +181,7 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.hexagon.transform.MergeBroadcastStrips()(mod)
     mod = tilelang.hexagon.transform.HoistBroadcastScalars()(mod)
     mod = tilelang.hexagon.transform.InterleaveMaps()(mod)
-    mod = tilelang.hexagon.transform.BatchMapLoads()(mod)
+    mod = tilelang.hexagon.transform.BatchMapLoads(batch_panels=batch_panels)(mod)
     # After the map's own scheduling passes, which expect one store a body.
     mod = fuse_panel_sums_into_maps(mod)
 

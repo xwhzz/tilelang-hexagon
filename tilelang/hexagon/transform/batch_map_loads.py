@@ -166,11 +166,12 @@ def _vector_registers(stmts, locals_):
 
 @tirx.functor.mutator
 class _Batcher(tirx.PyStmtExprMutator):
-    def __init__(self, regions):
+    def __init__(self, regions, batch_panels):
         super().__init__()
         self.regions = regions
         self.analyzer = arith.Analyzer()
         self.volatile = 0
+        self.batch_panels = batch_panels
 
     def visit_bind_(self, op):
         self.regions.bind(op.var, op.value)
@@ -256,6 +257,63 @@ class _Batcher(tirx.PyStmtExprMutator):
         new_allocs = [tirx.AllocBuffer(buffers[a.buffer.data]) for a in allocs]
         return new_allocs, [renamer.visit_stmt(s) for s in stmts]
 
+    def _panel(self, loop):
+        """Stage the eight vector results of a packed Q4 map before writing
+        the first byte. Keep the store loop intact for panel sum fusion."""
+        store = loop.body
+        if (
+            loop.extent.value != 8
+            or not self.analyzer.can_prove(loop.min == 0)
+            or not isinstance(store, tirx.BufferStore)
+            or store.value.dtype != "int8x128"
+            or not isinstance(store.value, tirx.Call)
+            or getattr(store.value.op, "name", "") != "tl.hexagon_mul_round_high_bytes"
+            or not _Body(loop).ok
+        ):
+            return loop
+        _, raw, factors = store.value.args
+
+        def operand(call, name, arg):
+            if not isinstance(call, tirx.Call) or getattr(call.op, "name", "") != name:
+                return None
+            address = call.args[arg]
+            if isinstance(address, tirx.Call) and getattr(address.op, "name", "") == "tirx.address_of":
+                load = address.args[0]
+                if isinstance(load, tirx.BufferLoad):
+                    return load.buffer
+            return None
+
+        packed = operand(raw, "tl.hexagon_load_widened_nibbles", 0)
+        scale = operand(factors, "tl.hexagon_load_repeat", 3)
+        if packed is None or packed.dtype != "int4" or scale is None or scale.dtype != "int16":
+            return loop
+        # Widened loads read a packed array. BufferRegions conservatively
+        # charges a full byte per int4 for arbitrary opaque operands.
+        if not self.analyzer.can_prove(packed.elem_offset == 0):
+            return loop
+        for source, _ in _memory_reads([store.value], set()):
+            if self.regions.disjoint(source, store.buffer):
+                continue
+            a, b = self.regions.region(source), self.regions.region(store.buffer)
+            if (
+                not source.same_as(packed)
+                or a is None
+                or b is None
+                or not a[0].same_as(b[0])
+                or not self.analyzer.can_prove(a[1] + tirx.ceildiv(a[2], 2) <= b[1])
+            ):
+                return loop
+        tmp = tirx.decl_buffer((8 * 128,), "int8", name="panel_group", scope="local")
+        i = tirx.Var("load", loop.loop_var.dtype)
+        value = substitute(store.value, {loop.loop_var: i})
+        load = tirx.BufferStore(tmp, value, [tirx.Ramp(i * 128, 1, 128)])
+        write = tirx.BufferStore(store.buffer, tirx.BufferLoad(tmp, [tirx.Ramp(loop.loop_var * 128, 1, 128)]), store.indices)
+        read_loop = tirx.For(i, loop.min, loop.extent, loop.kind, load, None, loop.annotations)
+        write_loop = tirx.For(loop.loop_var, loop.min, loop.extent, loop.kind, write, None, loop.annotations)
+        result = tirx.SeqStmt([tirx.AllocBuffer(tmp), read_loop, write_loop])
+        stamp_stmt_spans(result, get_stmt_span(loop))
+        return result
+
     def visit_for_(self, op):
         body = self.visit_stmt(op.body)
         loop = (
@@ -266,11 +324,18 @@ class _Batcher(tirx.PyStmtExprMutator):
         if (
             self.volatile
             or loop.kind not in (tirx.ForKind.SERIAL, tirx.ForKind.UNROLLED)
-            or constraints(loop)
             or loop.thread_binding is not None
             or not isinstance(loop.extent, tirx.IntImm)
             or (loop.step is not None and not self.analyzer.can_prove(loop.step == 1))
         ):
+            return loop
+        if constraints(loop):
+            if (
+                self.batch_panels
+                and list(loop.annotations) == ["hexagon.unroll_count"]
+                and int(loop.annotations["hexagon.unroll_count"]) == 8
+            ):
+                return self._panel(loop)
             return loop
         parts = _Body(loop)
         if not parts.ok or not any(s.value.dtype.lanes > 1 for s in parts.stores):
@@ -355,17 +420,18 @@ class _Renamer(tirx.PyStmtExprMutator):
         )
 
 
-def BatchMapLoads():
+def BatchMapLoads(*, batch_panels=False):
     """Interleave independent iterations of the innermost loops of vector maps.
 
     Runs after the VTCM arena is laid out, when ``BufferRegions`` can prove
-    that a loop's stores do not reach its loads.
+    that a loop's stores do not reach its loads. With batch_panels, also
+    stage eight Q4 conversion vectors in registers before the panel stores.
     """
 
     def transform(func, _mod, _ctx):
         target = func.attrs.get("target") if func.attrs is not None else None
         if target is None or target.kind.name != "hexagon":
             return func
-        return func.with_body(_Batcher(BufferRegions(func)).visit_stmt(func.body))
+        return func.with_body(_Batcher(BufferRegions(func), batch_panels).visit_stmt(func.body))
 
     return tirx.transform.prim_func_pass(transform, opt_level=0, name="tl.hexagon.BatchMapLoads")

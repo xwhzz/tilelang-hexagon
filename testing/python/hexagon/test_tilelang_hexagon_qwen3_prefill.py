@@ -66,6 +66,37 @@ def test_v_dma_stride_limit(arch, bits):
     assert pp.split_v_dma(rows, target)
 
 
+def _check_8b_maps(src):
+    helpers = re.findall(r"^static [^\n]+\{.*?^}", src, re.MULTILINE | re.DOTALL)
+    panels = [fn for fn in helpers if "tl_hvx_load_widened_nibbles(" in fn]
+    assert len(panels) == 12
+    for fn in panels:
+        assert re.search(r"int8_t panel_group\w*\[1024\]", fn)
+        assert fn.count("unroll_count(8)") == 2
+    gates = [fn for fn in helpers if "tl_hvx_sigmoid_fast(" in fn]
+    assert len(gates) == 1 and "unroll_count(2)" not in gates[0]
+
+
+def test_panel_batching_preserves_worker():
+    # The last-stage FFN quantizer is inlined into the worker. Changing
+    # its register allocation can change a QFloat product at a half step.
+    # Compare the entire worker, including all floating-point helpers.
+    def outside_panels(source):
+        def strip(match):
+            return match[1] if "tl_hvx_load_widened_nibbles(" in match[0] else match[0]
+
+        return re.sub(r"^(static [^\n]+\{).*?^}", strip, source, flags=re.MULTILINE | re.DOTALL)
+
+    c = _wide(36)
+    target = {"kind": "hexagon", "mcpu": "hexagonv79", "vtcm-capacity": 8 << 20}
+    fn = pp.make_prefill(c, _shapes(c), 512, 4096, 4096, range(18, 36), workers=6, target=target)
+    baseline = fn.with_attr("hexagon.batch_panel_loads", 0)
+    ((_, original, _, _), (_, source, _, _)) = lower_kernels([(baseline, []), (fn, [])], target=target)
+    assert "panel_group" not in original
+    _check_8b_maps(source)
+    assert outside_panels(original) == outside_panels(source)
+
+
 @pytest.mark.parametrize(
     ("arch", "workers", "tb", "start", "stop", "profile"),
     [
@@ -85,6 +116,7 @@ def test_sliced_arena(arch, workers, tb, start, stop, profile):
     fn = make_prefill(c, _shapes(c), tb, capacity, 4096, range(start, stop), workers=workers, profile=profile, target=target)
     ((_, src, _, _),) = lower_kernels([(fn, [])], target=target)
     assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 2048,") == 12
+    _check_8b_maps(src)
     assert "tl_hexagon_hmx_gemm_int<" not in src
     assert src.count("tl_hexagon_hmx_gemm<") == 2
     assert ("HAP_perf_get_pcycles" in src) == profile
@@ -215,6 +247,7 @@ def test_tensor_parallel_8b_lowers():
     panels = [int(params[i].shape[1] * params[i].shape[2]) // 64 for i in (0, 2, 4, 6)]
     assert panels == [96, 64, 384, 192]
     assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(") == 12
+    _check_8b_maps(src)
     # Drain each worker's DMA queue before worker zero publishes. Peers
     # must pass the next grid checkpoint before launching dependent DMAs.
     phases = src.split("tl_gang_barrier(")

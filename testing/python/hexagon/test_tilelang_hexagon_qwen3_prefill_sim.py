@@ -63,49 +63,70 @@ def test_slice_quantization(arch, tmp_path):
 
 
 def test_panel_requantization(arch, tmp_path):
+    size = pp.PRIVATE_BYTES - (pp.V_BYTES if arch == "v73" else 0)
+
     @T.prim_func
     def convert(
         W: T.Tensor((1, 2, 128, 2048), "int4"),
         S: T.Tensor((1, 2, 1, 32, 128), "float16"),
-        Q: T.Tensor((64, 2048), "int8"),
-        Scale: T.Tensor((64,), "float32"),
-        Bias: T.Tensor((64,), "int32"),
-        Shift: T.Tensor((64,), "int32"),
+        Q: T.Tensor((4, 64, 2048), "int8"),
+        Scale: T.Tensor((4, 64), "float32"),
+        Bias: T.Tensor((4, 64), "int32"),
+        Shift: T.Tensor((4, 64), "int32"),
     ):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(1):
-            work = T.alloc_shared((pp.PRIVATE_BYTES,), "uint8", align=2048)
-            tile = pp.weight_tile(work, 0, 2048)
-            T.annotate_layout(
-                {
-                    W: make_hvx_panel_layout(W),
-                    tile.raw: make_hvx_panel_layout(tile.raw),
-                    Q: make_hvx_panel_layout(Q, paired=True),
-                    tile.w: make_hvx_panel_layout(tile.w, paired=True),
-                }
-            )
+            work = T.alloc_shared((size,), "uint8", align=2048)
+            panels = pp._panels(work, 2048, 4)
+            tile = panels.tile
+            scales = [T.alloc_shared((64,), "float32") for _ in range(4)]
+            biases = [T.alloc_shared((64,), "int32") for _ in range(4)]
+            shifts = [T.alloc_shared((64,), "int32") for _ in range(4)]
+            layouts = {W: make_hvx_panel_layout(W), tile.raw: make_hvx_panel_layout(tile.raw), Q: make_hvx_panel_layout(Q, paired=True)}
+            for weight in panels.w:
+                layouts[weight] = make_hvx_panel_layout(weight, paired=True)
+            T.annotate_layout(layouts)
             bf = SimpleNamespace(profile=False)
-            pp.fetch_panel(bf, W, S, 0, 1, 64, tile, 1)
-            pp.wait(bf)
-            pp.prepare(bf, tile, 1, tile.w, Scale, Bias, Shift, 2048)
-            T.copy(tile.w, Q)
+            pp.fetch_panel(bf, W, S, 0, 0, 0, tile, 0)
+            for p in list(range(4)):
+                if p + 1 < 4:
+                    pp.fetch_panel(bf, W, S, 0, (p + 1) % 2, (p + 1) // 2 * 64, tile, (p + 1) % 2)
+                    pp.wait(bf, 2)
+                else:
+                    pp.wait(bf)
+                pp.prepare(bf, tile, p % 2, panels.w[p], scales[p], biases[p], shifts[p], 2048)
+            # A QKV epilogue needs two fp32 tiles and one fp16 tile.
+            # All four converted weights must survive until the next GEMM.
+            scratch = pp.workspace_view(work, (2, 64, 128), "float32", pp.EPILOGUE_OFFSET)
+            result = pp.workspace_view(work, (64, 128), "float16", pp.RESULT_OFFSET)
+            T.fill(scratch, 42)
+            T.fill(result, 17)
+            for p in list(range(4)):
+                T.copy(panels.w[p], Q[p, :, :])
+                T.copy(scales[p], Scale[p, :])
+                T.copy(biases[p], Bias[p, :])
+                T.copy(shifts[p], Shift[p, :])
 
+    convert = convert.with_attr("hexagon.batch_panel_loads", 1)
     torch.manual_seed(11)
     raw = torch.randint(-8, 8, (2, 128, 2048), dtype=torch.int8)
     scales = torch.rand(2, 128, 32).half() / 32
-    scales[1, 64] = 0
-    scales[1, 65] *= 0.001
-    raw[1, 66] = -8
-    args = [pack_panel(raw, 4), scales.transpose(1, 2), torch.empty(64, 2048, dtype=torch.uint8), torch.empty(64)]
-    args += [torch.empty(64, dtype=torch.int32)] * 2
+    scales[:, ::64] = 0
+    scales[:, 1::64] *= 0.001
+    raw[:, 2::64] = -8
+    raw[:, 3::64] = 7
+    args = [pack_panel(raw, 4), scales.transpose(1, 2), torch.empty(4, 64, 2048, dtype=torch.uint8), torch.empty(4, 64)]
+    args += [torch.empty(4, 64, dtype=torch.int32)] * 2
     ((q, s, bias, shift),) = _simulate(tmp_path, arch, convert, [args], 4)
-    want, scale = requantize_block(raw[1, 64:].numpy(), scales[1, 64:].numpy(), token_batch=True)
-    assert torch.equal(q.flatten(), pack_panel(torch.from_numpy(want), 8, paired=True))
-    bound = torch.from_numpy(want).int().abs().sum(1) * 128
-    expected = (torch.frexp(bound.double()).exponent - 15).clamp_min(0)
-    assert torch.equal(shift, expected)
-    assert torch.equal(bias, ((1 << expected) >> 1) - 128 * torch.from_numpy(want).int().sum(1))
-    torch.testing.assert_close(s, torch.from_numpy(scale) * (1 << expected), rtol=1e-6, atol=0)
+    for p in range(4):
+        rows = slice(p // 2 * 64, (p // 2 + 1) * 64)
+        want, scale = requantize_block(raw[p % 2, rows].numpy(), scales[p % 2, rows].numpy(), token_batch=True)
+        assert torch.equal(q[p].flatten(), pack_panel(torch.from_numpy(want), 8, paired=True))
+        bound = torch.from_numpy(want).int().abs().sum(1) * 128
+        expected = (torch.frexp(bound.double()).exponent - 15).clamp_min(0)
+        assert torch.equal(shift[p], expected)
+        assert torch.equal(bias[p], ((1 << expected) >> 1) - 128 * torch.from_numpy(want).int().sum(1))
+        torch.testing.assert_close(s[p], torch.from_numpy(scale) * (1 << expected), rtol=1e-6, atol=0)
 
 
 def test_gate_and_six_slice_down(arch, tmp_path):
@@ -131,9 +152,9 @@ def test_gate_and_six_slice_down(arch, tmp_path):
                 sa=Sa,
                 sw=scales,
                 narrow=narrow,
-                gate_out=T.alloc_shared((64, 64), "float16"),
-                acc=T.alloc_shared((64, 64), "float32"),
-                residual=T.alloc_shared((64, 64), "float32"),
+                gate_out=pp.workspace_view(work, (64, 64), "float16", pp.EPILOGUE_OFFSET),
+                acc=pp.workspace_view(work, (64, 64), "float32", pp.EPILOGUE_OFFSET),
+                residual=pp.workspace_view(work, (64, 64), "float32", pp.EPILOGUE_OFFSET + 64 * 64 * 4),
                 x=X,
                 x_base=64,
                 tp=True,
@@ -357,3 +378,80 @@ def test_sliced_norm_rope_and_qkv_order(arch, tmp_path):
     torch.testing.assert_close(q[:37], (rot * (pp.LOG2E / 128**0.5)).half(), rtol=0.002, atol=1e-5)
     torch.testing.assert_close(k.flatten(), crouton_weight(keys).flatten(), rtol=0.002, atol=1e-4)
     torch.testing.assert_close(v.flatten(), crouton_weight(values.T).flatten(), rtol=0.002, atol=1e-4)
+
+
+def test_value_cache_rounding(arch, tmp_path, monkeypatch):
+    """Two 512-row calls sharing tiled KV. Read back the prefix via flash DMA."""
+    from convert import crouton_weight, from_crouton_weight
+
+    split_v = pp.split_v_dma(1024, {"kind": "hexagon", "mcpu": "hexagon" + arch})
+    size = pp.PRIVATE_BYTES - (pp.V_BYTES if split_v else 0)
+
+    def heads():
+        @T.prim_func
+        def run(
+            Dots: T.Tensor((2, 8, 4, 64, 64), "int16"),
+            Sw: T.Tensor((4, 64), "float32"),
+            Sa: T.Tensor((1024,), "float32"),
+            K: T.Tensor((1, 1024, 128), "float16"),
+            V: T.Tensor((1, 1024, 128), "float16"),
+            Keys: T.Tensor((8, 128, 128), "float16"),
+            Values: T.Tensor((8, 128, 128), "float16"),
+        ):
+            T.annotate_pass_configs({"tl.enable_fast_math": True})
+            with T.Kernel(1):
+                work = T.alloc_shared((size,), "uint8", align=2048)
+                fa = pp.flash_workspace(work, 4, split_v)
+                T.annotate_layout({**pp.kv_layouts(K, V), **pp.kv_layouts(fa.k, fa.v)})
+                plan = SimpleNamespace(tb=512, parts=2)
+                narrow = [T.alloc_shared((64, 64), "int16") for _ in range(4)]
+                scales = [T.alloc_shared((64,), "float32") for _ in range(4)]
+                bf = SimpleNamespace(work=work, profile=False, plan=plan, sa=Sa, sw=scales, narrow=narrow, eps=1e-6)
+                io = SimpleNamespace(k=K, v=V, queries=V, cos=V)
+                for p in list(range(4)):
+                    T.copy(Sw[p, :], scales[p])
+                for batch in T.serial(2):
+                    for chunk in T.serial(8):
+                        for p in list(range(4)):
+                            T.copy(Dots[batch, chunk, p, :, :], narrow[p])
+                        pp.head_chunk(bf, chunk * 64, 256, io, 0, batch * 512, 512)
+                    # At base 512 all four earlier KV blocks must still be
+                    # visible, followed by four blocks of the new batch.
+                    for kb in T.serial((batch + 1) * 4):
+                        pp.fetch_kv(io, fa, 0, 0, kb, 1024)
+                        T.dma_wait()
+                        for i, j in T.Parallel(128, 128):
+                            Keys[kb, i, j] = fa.k[kb % 2, i, j]
+                            Values[kb, i, j] = fa.v[kb % 2, i, j]
+
+        return run
+
+    # Place fp16 halfway values at the two observed first divergent
+    # residual rows. Use different signs in each batch to catch stale KV.
+    dots = torch.full((1024, 4, 64), 1024, dtype=torch.int16)
+    dots[20:512, ::2] += 1
+    dots[793:, ::2] += 1
+    dots[512:] *= -1
+    dots[:, :, 1::2] *= -1
+    chunks = dots.view(2, 8, 64, 4, 64).transpose(2, 3)
+    keys = torch.arange(1024).half()[:, None].expand(1024, 128).contiguous()
+    blank = torch.full_like(keys, float("nan"))
+    args = [chunks, torch.ones(4, 64), torch.full((1024,), 1 / 2048), crouton_weight(keys), blank, blank, blank]
+
+    def run(label):
+        path = tmp_path / label
+        path.mkdir()
+        ((v, fetched_k, fetched_v),) = _simulate(path, arch, heads(), [args], 3)
+        values = from_crouton_weight(v, (1024, 128)).T.contiguous()
+        assert torch.equal(fetched_k, keys)
+        assert torch.equal(fetched_v, values)
+        return values.view(torch.int16)
+
+    with monkeypatch.context() as m:
+        m.setattr(pp, "EPILOGUE_OFFSET", 652 * 1024)
+        m.setattr(pp, "RESULT_OFFSET", 716 * 1024)
+        expected = run("previous")
+    actual = run("current")
+    assert (expected[:20, 0] == 0x3C00).all()
+    assert (expected[512:793, 0] == -0x4400).all()
+    assert torch.equal(actual, expected)

@@ -306,3 +306,35 @@ def test_each_broadcast_scalar_gets_its_own_variable():
     binds = []
     tirx.stmt_functor.post_order_visit(result.body, lambda x: binds.append(x) if isinstance(x, tirx.Bind) else None)
     assert len(binds) == 2, result
+
+
+@pytest.mark.parametrize("offset,enabled,batched", [(65536, False, False), (65536, True, True), (65408, True, False), (0, True, False)])
+def test_packed_panel_loads_require_disjoint_views(offset, enabled, batched):
+    from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
+
+    @T.prim_func
+    def panel(Q: T.Tensor((64, 2048), "int4"), Scale: T.Tensor((32, 64), "int16"), Y: T.Tensor((64, 2048), "int8")):
+        with T.Kernel(1):
+            work = T.alloc_shared((3 * 65536,), "uint8", align=2048)
+            raw = view(work, (64, 2048), "int4", 0)
+            out = view(work, (64, 2048), "int8", offset)
+            factor = T.alloc_shared((32, 64), "int16")
+            T.annotate_layout(
+                {
+                    Q: make_hvx_panel_layout(Q),
+                    raw: make_hvx_panel_layout(raw),
+                    out: make_hvx_panel_layout(out, paired=True),
+                    Y: make_hvx_panel_layout(Y, paired=True),
+                }
+            )
+            T.copy(Q, raw)
+            T.copy(Scale, factor)
+            for j, k in T.Parallel(64, 2048):
+                out[j, k] = T.Cast("int8", (T.Cast("int16", raw[j, k]) * factor[k // 64, j] + T.int16(128)) >> 8)
+            T.copy(out, Y)
+
+    if enabled:
+        panel = panel.with_attr("hexagon.batch_panel_loads", 1)
+    ((_, source, _, _),) = lower_kernels([(panel, [])], target={"kind": "hexagon", "mcpu": "hexagonv79"})
+    assert "tl_hvx_load_widened_nibbles(" in source
+    assert ("panel_group[" in source) == batched

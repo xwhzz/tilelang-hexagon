@@ -121,6 +121,13 @@ projection visits six slices in pairs and carries the fp32 sum through DDR.
 Only the final pass adds the residual. Each group of four query heads
 shares a 128-position K/V tile.
 
+Both staged and tensor-parallel Qwen3 prefill enable
+`hexagon.batch_panel_loads`. When the packed Q4 input and factors are
+disjoint from the int8 output, each conversion helper computes eight
+128-byte vectors before storing them. This lets HVX reuse each packed
+load across both nibble halves and share the conversion factors across
+the group. The VTCM layout and the row reductions stay the same.
+
 For Qwen3, `--profile-prefill` prints the last run's device time and a
 summary before the raw phase and worker rows. Each stage and phase total
 sums the layers and batches and averages the parallel workers, including

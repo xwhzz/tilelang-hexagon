@@ -58,6 +58,7 @@ HD = 128
 # HMX requantization fusion. The other 864 KiB overlay the phases.
 PRIVATE_BYTES = (896 - 32) * 1024
 EPILOGUE_OFFSET = 652 * 1024
+RESULT_OFFSET = EPILOGUE_OFFSET + 8 * R * HD
 V_BYTES = 2 * KEYS * HD * 2  # two fp16 slots
 
 
@@ -373,7 +374,7 @@ def head_chunk(bf, row, col, io, layer, base, valid):
     offset = EPILOGUE_OFFSET
     values = workspace_view(bf.work, (R, HD), "float32", offset)
     squares = workspace_view(bf.work, (R, HD), "float32", offset + 4 * R * HD)
-    result = workspace_view(bf.work, (R, HD), "float16", offset + 8 * R * HD)
+    result = workspace_view(bf.work, (R, HD), "float16", RESULT_OFFSET)
     for half in list(range(2)):
         for i, j in T.Parallel(R, B):
             values[i, half * B + j] = pair_sum(bf, row, half, i, j)
@@ -669,6 +670,9 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
                 down_projection(bf, w2_w, w2_s, layer, valid)
                 boundary(bf, times, batch, layer, 8, page)
 
+    # Reuse the packed loads only inside the integer panel conversion.
+    # Changing the arena layout also changes floating-point worker schedules.
+    prefill = prefill.with_attr("hexagon.batch_panel_loads", 1)
     # Session compiles the stages in one translation unit. Give their
     # outlined helpers distinct names even when the stage lengths match.
     if tp:
