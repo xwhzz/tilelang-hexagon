@@ -36,7 +36,9 @@ import contextlib
 import json
 import math
 import mmap
+import os
 import struct
+import tempfile
 
 import torch
 
@@ -49,6 +51,21 @@ _BITS = {"float32": 32, "float16": 16, "uint8": 8, "int8": 8, "int32": 32, "int4
 
 def _pad(n: int) -> int:
     return (n + ALIGN - 1) // ALIGN * ALIGN
+
+
+@contextlib.contextmanager
+def _atomic_writer(path):
+    # A late lazy tensor, flush or close can fail. Publish only a complete
+    # bundle, with the temporary file on the destination filesystem.
+    tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False)
+    try:
+        with tmp:
+            yield tmp
+        os.replace(tmp.name, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp.name)
+        raise
 
 
 def write(path: str, config: dict, tensors: dict, quant: dict) -> dict:
@@ -65,7 +82,7 @@ def write(path: str, config: dict, tensors: dict, quant: dict) -> dict:
         offset = _pad(offset + nbytes)
     head = json.dumps(header).encode()
     start = _pad(len(MAGIC) + 8 + len(head))
-    with open(path, "wb") as f:
+    with _atomic_writer(path) as f:
         for name, (data, *_) in tensors.items():
             t = header["tensors"][name]
             f.seek(start + t["offset"])

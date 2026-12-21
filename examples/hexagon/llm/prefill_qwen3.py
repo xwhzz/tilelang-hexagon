@@ -73,7 +73,10 @@ def split_v_dma(rows, target):
 def schedule(c, shapes, tb, workers):
     """Check the slice pairs and VTCM budget before tracing a stage."""
     if tb not in (128, 256, 512, 1024) or workers not in (4, 6) or (workers == 6 and tb > 512):
-        raise ValueError("Qwen3 prefill needs 4 or 6 workers and 128/256/512/1024 rows (at most 512 on 6 workers)")
+        raise ValueError(
+            f"Qwen3 prefill requires --workers 4 or 6 and --prefill-rows 128/256/512/1024 "
+            f"(at most 512 on 6 workers), got --workers {workers} --prefill-rows {tb}"
+        )
     if c.heads > 4 * c.kv_heads:
         raise ValueError("Qwen3 prefill supports up to four query heads per KV head")
     d, f = min(c.dim, 2048), min(c.ff, 2048)

@@ -17,8 +17,14 @@ def projection_kinds(value):
     return kinds
 
 
-def validate_q4(header):
-    kinds = KINDS if header.get("config", {}).get("tied", True) else KINDS - {"conv.in_proj"}
+def validate_q4(header, config=None):
+    if config is None:
+        from model import Config
+
+        config = Config.from_dict(header["config"])
+    if config.model_type == "qwen3" and config.tied:
+        raise ValueError("tied Qwen3 supports host decode evaluation only. W8A8 requires untied Qwen3")
+    kinds = KINDS - {"conv.in_proj"} if config.model_type == "qwen3" else KINDS
     for name in sorted(kinds):
         quant = header["quant"].get(name, {})
         if (quant.get("bits"), quant.get("group")) != (4, 64):

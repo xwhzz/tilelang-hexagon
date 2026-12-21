@@ -59,14 +59,16 @@ def stage_shapes(c: Config, shapes: dict, layers: range, *, tensor_parallel=Fals
     Absent endpoints use small, unread arguments. No layer has a conv stack.
     """
     D, F, V, HD = c.dim, c.ff, c.vocab, c.head_dim
+    c.require_device_model(fp16=False)
+    if c.rope.get(FULL, (None, None))[1] != 1.0:
+        raise ValueError("Qwen3 requires default whole-head RoPE")
     if layers.step != 1 or not 0 <= layers.start < layers.stop <= c.layers:
         raise ValueError(f"invalid Qwen3 stage {layers}")
     if (
-        c.tied
+        c.model_type != "qwen3"
         or set(c.layer_types) != {FULL}
         or c.sandwich_norm
         or c.head_gate
-        or c.rope[FULL][1] != 1.0
         or HD != 128
         or c.heads * HD != D
         or c.kv_heads <= 0
@@ -346,6 +348,10 @@ def next_block(ph, rings, layer, count, b: int, slot, head, offset: int):
         if head is not None:
             if offset < len(head.items):
                 head._submit(0, offset)
+            elif offset == len(head.items) and offset < DEPTH - 1:
+                # A short head leaves a hole before the final W2 consume.
+                # Its cyclic wait would still count two groups for that hole.
+                T.dma_wait()
         elif offset == 0:
             # No replacements. Finish the outstanding blocks before the
             # remaining waits assume a full pipeline.

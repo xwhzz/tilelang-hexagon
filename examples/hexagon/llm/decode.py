@@ -23,6 +23,7 @@ calls, with the weights.
 is written to ``tokens[t + 1]`` and feeds the next.
 """
 
+import argparse
 import math
 import os
 import sys
@@ -34,6 +35,7 @@ from tilelang.hexagon import language as T
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bundle  # noqa: E402
 import stages  # noqa: E402
+from placement import normalize_placement, select_w8a8  # noqa: E402, F401
 from model import Config, is_lfm2  # noqa: E402
 from prefill import make_prefill  # noqa: E402
 from stream import Phase, Projection, Stream, gemv_block, quantize  # noqa: E402
@@ -211,7 +213,8 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
     Cooperative checkpoints preserve VTCM across resource yields, including
     inside long attention scans and between completed LM-head block batches.
     """
-    if not c.tied:
+    c.require_device_model(fp16=False)
+    if c.model_type == "qwen3":
         from decode_qwen3 import make_decode as qwen3_decode
 
         return qwen3_decode(c, shapes, max_pos, max_tokens, layers, cooperative=cooperative)
@@ -504,39 +507,6 @@ def rope_tables(c: Config, max_pos: int) -> tuple:
     return angles.cos().float().contiguous(), angles.sin().float().contiguous()
 
 
-def select_w8a8(header: dict, prefill_rows, w8a8: bool | None) -> bool:
-    """Whether a Decoder of this bundle runs the token-batch W8A8 prefill
-    (prefill_int8.py). By default (`w8a8` None) it does whenever it can: on a
-    4-bit bundle whose projections are signed Q4 in groups of 64
-    (w8a8.validate_q4), with a prefill (`prefill_rows` not None). Otherwise
-    the 4-bit or the fp16 bundle's own prefill runs. `w8a8` True requires the
-    W8A8 prefill, False opts out of it."""
-    from w8a8 import validate_q4
-
-    if w8a8 is False:
-        return False
-    if not header["quant"]:
-        reason = "the fp16 bundle has no Q4 projections"
-    elif prefill_rows is None:
-        reason = "prefill_rows=None runs prompts through the decode"
-    else:
-        try:
-            validate_q4(header)
-            reason = None
-        except ValueError as error:
-            reason = str(error)
-    if reason is not None:
-        if w8a8:
-            raise ValueError(f"the W8A8 prefill is unavailable: {reason}")
-        return False
-    if prefill_rows != "auto" and (prefill_rows <= 0 or prefill_rows % 128):
-        raise ValueError(
-            f"the W8A8 prefill takes chunks of a positive multiple of 128 rows, not prefill_rows={prefill_rows}; "
-            "pass w8a8=False for the 4-bit prefill"
-        )
-    return True
-
-
 def prefill_worker_count(requested: int | None, capacity: int) -> int:
     """The W8A8 prefill's workers: `requested`, or the DSP's `capacity`
     (Session.worker_capacity) when None. The kernel takes any count from 1,
@@ -546,8 +516,26 @@ def prefill_worker_count(requested: int | None, capacity: int) -> int:
     if requested is None:
         return capacity
     if not 1 <= requested <= capacity:
-        raise ValueError(f"the W8A8 prefill runs 1 to {capacity} workers on this DSP (its worker capacity), not {requested}")
+        raise ValueError(f"the W8A8 prefill runs 1 to {capacity} workers on this DSP, got --workers {requested}")
     return requested
+
+
+def _auto_or_count(value, *, allow_none=False):
+    if allow_none and value == "none":
+        return None
+    if value == "auto":
+        return value
+    if not value.isdecimal() or int(value) < 1:
+        choices = "auto, none" if allow_none else "auto"
+        raise argparse.ArgumentTypeError(f"expected {choices} or a positive integer, got {value!r}")
+    return int(value)
+
+
+def _domains(value):
+    try:
+        return [int(d) for d in value.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected comma-separated cDSP IDs, e.g. 3,4, got {value!r}") from None
 
 
 def add_prefill_arguments(parser) -> None:
@@ -568,19 +556,29 @@ def add_prefill_arguments(parser) -> None:
     parser.add_argument(
         "--workers", type=int, default=None, help="W8A8 prefill workers (Qwen3 supports four or six, with four for 1024 rows)"
     )
+    parser.add_argument(
+        "--prefill-rows",
+        default="auto",
+        type=lambda value: _auto_or_count(value, allow_none=True),
+        help="prefill chunk size, auto or none for forced decode (Qwen3 supports 128/256/512/1024)",
+    )
 
 
 def prefill_options(args) -> dict:
-    return {"w8a8": args.w8a8, "prefill_workers": args.workers}
+    return {"w8a8": args.w8a8, "prefill_workers": args.workers, "prefill_rows": args.prefill_rows}
 
 
-def add_placement_arguments(parser) -> None:
+def add_placement_arguments(parser, *, scoring=False) -> None:
     """Options shared by generation, benchmarking and perplexity scoring."""
-    parser.add_argument("--max-pos", type=int, help="context capacity (default 4096)")
-    parser.add_argument("--processes", default="auto", help="DSP processes for staged bundles (default: fewest that fit)")
-    parser.add_argument("--domains", type=lambda s: [int(d) for d in s.split(",")], help="Qwen3 FastRPC domains in process order, e.g. 3,4")
+    parser.add_argument("--max-pos", type=int, help="set both context and token capacity (default 4096)")
+    parser.add_argument("--processes", type=_auto_or_count, default="auto", help="DSP processes (auto chooses the fewest that fit)")
+    parser.add_argument("--domains", type=_domains, help="Qwen3 FastRPC domains in process order, e.g. 3,4")
     parser.add_argument("--streamed", action="store_true", help="Qwen3: stream layer weights on a single process")
-    parser.add_argument("--overlap", action="store_true", help="Qwen3: overlap W8A8 prompt batches on domains 3,4 (strict decode)")
+    parser.add_argument(
+        "--overlap",
+        action="store_true",
+        help=argparse.SUPPRESS if scoring else "Qwen3: overlap W8A8 prompt batches on domains 3,4 (strict decode)",
+    )
     parser.add_argument("--tensor-parallel", action="store_true", help="Qwen3: split every layer across cDSP domains 3 and 4")
 
 
@@ -589,7 +587,7 @@ def placement_options(args) -> dict:
     if args.max_pos is not None:
         opts.update(max_pos=args.max_pos, max_tokens=args.max_pos)
     if args.processes != "auto":
-        opts["processes"] = int(args.processes)
+        opts["processes"] = args.processes
     if args.domains is not None:
         opts["domains"] = args.domains
     if args.streamed:
@@ -660,55 +658,30 @@ class Decoder:
         header = bundle.read_header(bundle_path)
         c = Config.from_dict(header["config"])
         self.c, self.header, self.max_pos, self.max_tokens = c, header, max_pos, max_tokens
-        # The fp16 bundle has no quantized tensors.
+        placement = normalize_placement(
+            c,
+            header,
+            max_pos,
+            max_tokens,
+            processes,
+            domains=domains,
+            streamed=streamed,
+            overlap=overlap,
+            tensor_parallel=tensor_parallel,
+            prefill_rows=prefill_rows,
+            prefill_workers=prefill_workers,
+            w8a8=w8a8,
+            profile_prefill=profile_prefill,
+            profile_decode=profile_decode,
+        )
         self.fp16 = fp16 = not header["quant"]
-        self.qwen3 = not fp16 and not c.tied
-        self.tensor_parallel = tensor_parallel
-        if profile_decode and not tensor_parallel:
-            raise ValueError("decode profiling requires tensor parallelism")
-        self.profile_decode = profile_decode
+        self.qwen3 = c.model_type == "qwen3"
+        self.tensor_parallel, self.profile_decode = tensor_parallel, profile_decode
+        self.w8a8 = w8a8 = placement.w8a8
+        self.prefill_workers, self.profile_prefill = placement.workers, profile_prefill
+        self.adaptive_prefill, self.prefill_rows = placement.adaptive, placement.rows
         if self.qwen3:
-            # The opt-out is forced decode. There is no legacy Qwen3 Q4 prefill.
-            if w8a8 is False:
-                prefill_rows = None
-            elif prefill_rows == "auto":
-                prefill_rows = 512
-        else:
-            if streamed or domains is not None or tensor_parallel or overlap:
-                raise ValueError("streamed weights, domain placement, overlap and tensor parallelism are only available for Qwen3 Q4")
-            assert max_pos % POS_BLOCK == 0
-        self.w8a8 = w8a8 = select_w8a8(header, prefill_rows, w8a8)
-        if prefill_workers is not None and not w8a8:
-            raise ValueError("prefill_workers sets the W8A8 prefill's workers, but this decoder runs another prefill")
-        if profile_prefill and not w8a8:
-            raise ValueError("phase profiling requires W8A8 prefill")
-        self.prefill_workers, self.profile_prefill = prefill_workers, profile_prefill
-        self.adaptive_prefill = w8a8 and prefill_rows == "auto" and min(max_tokens, max_pos) >= 1024
-        self.prefill_rows = (512 if w8a8 else 256 if fp16 else 128) if prefill_rows == "auto" else prefill_rows
-        if self.qwen3:
-            if w8a8 and prefill_workers is None:
-                from tilelang.backend.target import determine_target
-                from tilelang.hexagon.target import hexagon_arch
-
-                arch = hexagon_arch(determine_target("hexagon", return_object=True))
-                self.prefill_workers = 6 if arch == "v79" and self.prefill_rows <= 512 and not tensor_parallel else 4
-            self.session, self.stages, bufs = stages.open_qwen3(
-                c,
-                header,
-                bundle_path,
-                device_path,
-                max_pos,
-                max_tokens,
-                processes,
-                streamed=streamed,
-                domains=domains,
-                overlap=overlap,
-                tensor_parallel=tensor_parallel,
-                profile_decode=profile_decode,
-                rows=self.prefill_rows,
-                workers=self.prefill_workers,
-                profile=profile_prefill,
-            )
+            self.session, self.stages, bufs = stages.open_qwen3(c, header, bundle_path, device_path, max_pos, max_tokens, placement)
             if w8a8:
                 self.prefill_first = len({st.kernel for st in self.stages})
                 # Keep batch_x a view of the last batch for diagnostics.
@@ -721,7 +694,7 @@ class Decoder:
                 self.decode_times = [bufs[st.index, "times"] for st in self.stages]
             self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
         elif fp16:
-            self._open_fp16(bundle_path, device_path, processes)
+            self._open_fp16(bundle_path, device_path, placement.processes)
         else:
             self._open_4bit(bundle_path, device_path)
         self._chat_backup = None
@@ -737,14 +710,16 @@ class Decoder:
 
         c, header, max_pos, max_tokens = self.c, self.header, self.max_pos, self.max_tokens
         shapes = {k: tuple(v["shape"]) for k, v in header["tensors"].items()}
-        kernels = [(make_decode(c, shapes, max_pos, max_tokens), [])]
         if self.w8a8:
-            from tvm.error import InternalError
-            from prefill_int8 import PROFILE_WORDS, make_prefill as make_int8_prefill, profile_batches
             from tilelang.hexagon.runtime.session import device_worker_capacity
 
             # The grid's size is the kernel's: ask the DSP before compiling it.
             self.prefill_workers = prefill_worker_count(self.prefill_workers, device_worker_capacity(target))
+        kernels = [(make_decode(c, shapes, max_pos, max_tokens), [])]
+        if self.w8a8:
+            from tvm.error import InternalError
+            from prefill_int8 import PROFILE_WORDS, make_prefill as make_int8_prefill, profile_batches
+
             adaptive = self.adaptive_prefill and int(target.attrs.get("vtcm-capacity", 0)) > 0
             for tb in (1024, 512) if adaptive else (self.prefill_rows,):
                 self.adaptive_prefill = adaptive and tb == 1024
@@ -929,7 +904,7 @@ class Decoder:
 
     def _write_tokens(self, tokens, n_forced):
         ids = list(tokens[:n_forced])
-        if self.qwen3 and (len(ids) != n_forced or any(not 0 <= token < self.c.vocab for token in ids)):
+        if len(ids) != n_forced or any(not 0 <= token < self.c.vocab for token in ids):
             raise ValueError("missing or invalid forced token ID")
         self._chat_tokens = None
         self.tokens.write(torch.tensor(ids, dtype=torch.int32))

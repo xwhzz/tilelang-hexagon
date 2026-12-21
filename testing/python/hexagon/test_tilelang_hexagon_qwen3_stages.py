@@ -97,6 +97,13 @@ class HostSession(runtime.Session):
 
 @pytest.fixture
 def host_session(monkeypatch):
+    # The fake agent models a Linux board with two cDSPs, even in a phone
+    # SDK environment. The default-selection test overrides the architecture.
+    from tilelang.hexagon import target
+    from tilelang.hexagon.runtime import config
+
+    monkeypatch.setattr(config, "hlos", lambda: "linux")
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: "v73")
     monkeypatch.setattr(runtime, "Session", HostSession)
     monkeypatch.setattr(runtime, "lower_kernels", lambda kernels, target: [("decode", "", extrac_params(f), out) for f, out in kernels])
 
@@ -268,7 +275,7 @@ def test_qwen3_decode_profile(model, host_session, capsys):
     import bench
     import decode_profile as prof
 
-    with pytest.raises(ValueError, match="tensor parallelism"):
+    with pytest.raises(ValueError, match="--profile-decode requires --tensor-parallel"):
         Decoder(model, profile_decode=True)
     d = Decoder(model, max_pos=256, max_tokens=32, tensor_parallel=True, profile_decode=True)
     try:
@@ -450,8 +457,24 @@ def test_qwen3_prefill_defaults(model, host_session, monkeypatch, arch, kwargs, 
         d.close()
 
 
-def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, monkeypatch):
-    monkeypatch.setattr(runtime.Session, "__init__", lambda *a, **kw: pytest.fail("opened a session"))
+@pytest.fixture
+def no_build(monkeypatch):
+    """Fail even if a constructor bypasses Session.__init__ via of_lowered."""
+    import prefill_qwen3
+
+    def fail(*args, **kwargs):
+        pytest.fail("invalid options reached kernel creation, lowering or session setup")
+
+    monkeypatch.setattr(qwen, "make_decode", fail)
+    monkeypatch.setattr(prefill_qwen3, "make_prefill", fail)
+    monkeypatch.setattr(qwen, "lower_stage", fail)
+    monkeypatch.setattr(runtime, "lower_kernels", fail)
+    monkeypatch.setattr(runtime, "device_worker_capacity", fail)
+    for entry in ("__init__", "of_lowered", "_open"):
+        monkeypatch.setattr(runtime.Session, entry, fail)
+
+
+def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, no_build):
     with pytest.raises(ValueError, match="four workers per cDSP"):
         Decoder(model, tensor_parallel=True, prefill_workers=6)
     with pytest.raises(ValueError, match="at most 512"):
@@ -473,6 +496,114 @@ def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, mo
     ):
         with pytest.raises(ValueError, match="overlap requires"):
             Decoder(model, overlap=True, **options)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"domains": [2]}, "--domains"),
+        ({"domains": [True]}, "--domains"),
+        ({"domains": [3, 4], "processes": 1}, "--domains.*--processes"),
+        ({"processes": True}, "--processes"),
+        ({"processes": 0}, "--processes"),
+        ({"streamed": True, "domains": [3, 4]}, "--streamed.*--domains"),
+        ({"streamed": True, "tensor_parallel": True}, "--tensor-parallel.*--streamed"),
+        ({"overlap": True, "tensor_parallel": True}, "--overlap.*--tensor-parallel"),
+        ({"w8a8": False, "prefill_rows": 128}, "--no-w8a8.*--prefill-rows"),
+        ({"prefill_rows": 384}, "128/256/512/1024"),
+        ({"prefill_rows": "none"}, "--prefill-rows"),
+        ({"prefill_workers": True}, "--workers"),
+        ({"profile_decode": True}, "--profile-decode.*--tensor-parallel"),
+        ({"max_tokens": 1}, "max_tokens"),
+    ],
+)
+def test_invalid_placement(model, no_build, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        Decoder(model, **kwargs)
+
+
+def test_unsupported_target_before_lowering(monkeypatch, model, no_build):
+    from tilelang.hexagon import target
+    from tilelang.hexagon.runtime import config
+
+    monkeypatch.setattr(config, "hlos", lambda: "android")
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: "v79")
+    for options in ({"domains": [4]}, {"domains": [3, 4]}, {"tensor_parallel": True}, {"overlap": True}):
+        with pytest.raises(ValueError, match="SA8650 Linux"):
+            Decoder(model, **options)
+    monkeypatch.setattr(config, "hlos", lambda: "linux")
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: "v73")
+    with pytest.raises(ValueError, match="v73.*--workers 6"):
+        Decoder(model, prefill_workers=6)
+    monkeypatch.setattr(config, "domain_id", lambda: 2)
+    with pytest.raises(ValueError, match="TILELANG_HEXAGON_DOMAIN=2.*--domains 3 or 4"):
+        Decoder(model)
+
+
+def test_tied_qwen3_is_host_only(model, no_build, tmp_path):
+    h = bundle.read_header(model)
+    h["config"].pop("tied")
+    for legacy in (False, True):
+        if legacy:
+            h["config"].pop("model_type")
+        path = tmp_path / "tied.bundle"
+        bundle.write(path, h["config"], {}, h["quant"])
+        with pytest.raises(ValueError, match="tied Qwen3 is host-only"):
+            Decoder(path)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ("--processes bad", "--processes"),
+        ("--domains 3,bad", "--domains"),
+        ("--prefill-rows nope", "--prefill-rows"),
+        ("--no-w8a8 --prefill-rows 256", "--no-w8a8"),
+        ("--streamed --overlap", "--streamed"),
+        ("--pp -1", "--pp"),
+        ("--tg 4096", "--tg needs one extra token"),
+        ("--depth 4096 --pp 1", "--depth"),
+        ("--runs 0", "--runs"),
+        ("--profile-prefill --pp 0", "--profile-prefill"),
+        ("--profile-decode --tensor-parallel --tg 0", "--profile-decode"),
+    ],
+)
+def test_invalid_bench_arguments(model, no_build, monkeypatch, capsys, options, message):
+    import bench
+
+    monkeypatch.setattr(sys, "argv", ["bench", model, "device", *options.split()])
+    with pytest.raises(SystemExit) as exc:
+        bench.main()
+    assert exc.value.code == 2 and message in capsys.readouterr().err
+
+
+def test_invalid_generate_arguments(model, no_build, monkeypatch, capsys):
+    import generate
+
+    text = Mock()
+    text.chat.side_effect = [[1], [1, 2], [1]]
+    monkeypatch.setattr(generate, "Text", lambda _: text)
+    argv = ["generate", model, "device", "ckpt", "--max-pos", "256", "--max-new", "256", "--prompt", "hi"]
+    for options, message in [(["--prompt", "longer"], "--max-new"), (["--overlap", "--no-w8a8"], "--overlap")]:
+        monkeypatch.setattr(sys, "argv", [*argv, *options])
+        with pytest.raises(SystemExit) as exc:
+            generate.main()
+        assert exc.value.code == 2 and message in capsys.readouterr().err
+
+
+def test_ppl_rejects_unsupported_options(model, no_build, monkeypatch, tmp_path, capsys):
+    import ppl
+
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("test")
+    text = Mock()
+    text.encode.return_value = list(range(1023))
+    monkeypatch.setattr(ppl, "Text", lambda _: text)
+    for options, message in [(["--overlap"], "forced decode"), (["--max-pos", "512"], "--max-pos"), ([], "--text needs at least 1024")]:
+        monkeypatch.setattr(sys, "argv", ["ppl", model, "device", "ckpt", "--text", str(corpus), *options])
+        with pytest.raises(SystemExit) as exc:
+            ppl.main()
+        assert exc.value.code == 2 and message in capsys.readouterr().err
 
 
 def test_qwen3_cli(monkeypatch, tmp_path, capsys):
@@ -502,9 +633,10 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     assert make.call_args.kwargs["tensor_parallel"] and make.call_args.kwargs["w8a8"] is None
     text.chat.assert_called_once_with([{"role": "user", "content": "hi"}], enable_thinking=False)
     assert "reply IDs [17, 18]" in capsys.readouterr().out
-    monkeypatch.setattr(sys, "argv", [*args, "--overlap"])
+    monkeypatch.setattr(sys, "argv", [*args, "--overlap", "--prefill-rows", "256"])
     generate.main()
     assert make.call_args.kwargs["overlap"] and make.call_args.kwargs["domains"] == [3, 4]
+    assert make.call_args.kwargs["prefill_rows"] == 256
 
     monkeypatch.setattr(bench, "Decoder", make)
     tp_args = ["bench", "host", "device", "--tensor-parallel", "--pp", "512", "--tg", "0", "--runs", "1"]

@@ -17,6 +17,7 @@ import torch
 
 import bundle
 from model import Config
+from placement import Placement, normalize_placement
 
 if TYPE_CHECKING:
     from tilelang.hexagon.runtime.session import DeviceBuffer, Session
@@ -61,7 +62,7 @@ def placements(layers: int, processes, cost: Callable[[range], int]):
 
     most = min(layers, Session.MAX_PROCESSES)
     if processes != "auto" and not 1 <= processes <= most:
-        raise ValueError(f"LFM's {layers} layers run on 1 to {most} DSP processes, not {processes}")
+        raise ValueError(f"LFM's {layers} layers support --processes auto or 1 to {most}, got {processes}")
 
     cost = cache(cost)
 
@@ -573,33 +574,39 @@ def plan_qwen3(
     P3 overlaps batches of two resident stages on separate cDSPs.
     P4 runs one gang with a resident half of every layer on each domain.
     """
-    import decode_fp16 as fp
+    placement = normalize_placement(
+        c,
+        header,
+        max_pos,
+        max_tokens,
+        processes,
+        domains=domains,
+        streamed=streamed,
+        overlap=overlap,
+        tensor_parallel=tensor_parallel,
+        prefill_rows=rows,
+        prefill_workers=workers if rows is not None else None,
+        profile_prefill=profile,
+        profile_decode=profile_decode,
+        offline=True,
+    )
+    return _plan_qwen3(c, header, max_pos, max_tokens, placement)
+
+
+def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
     import decode_qwen3 as q
     from tilelang.hexagon.runtime.session import Session
 
-    if not 0 < max_pos <= 40960 or max_pos % fp.POS_BLOCK or max_tokens < 2:
-        raise ValueError("Qwen3 needs a 256-aligned context in [256, 40960] and at least two token slots")
     _validate_qwen3(c, header)
-    if overlap:
-        if not rows or streamed or tensor_parallel or processes not in ("auto", 2) or (domains is not None and list(domains) != [3, 4]):
-            raise ValueError("overlap requires Qwen3 W8A8 prefill with two resident stages on domains 3,4")
-        domains = [3, 4]
-    if profile_decode and not tensor_parallel:
-        raise ValueError("decode profiling requires tensor parallelism")
-    if rows is not None:
-        from prefill_qwen3 import schedule
-
-        schedule(c, {k: t["shape"] for k, t in header["tensors"].items()}, rows, workers)
-    if tensor_parallel:
-        if rows and workers != 4:
-            raise ValueError("tensor-parallel W8A8 prefill needs four workers per cDSP")
-        if streamed or processes not in ("auto", 2) or (domains is not None and list(domains) != [3, 4]):
-            raise ValueError("tensor-parallel Qwen3 needs two resident processes on domains 3,4")
+    processes, domains = placement.processes, placement.domains
+    streamed, overlap = placement.streamed, placement.overlap
+    rows, workers, profile = placement.rows, placement.workers, placement.profile_prefill
+    if placement.tensor_parallel:
         parts = [Stage(p, range(c.layers), p, first=True, last=True) for p in range(2)]
         plan = _qwen3_buffers(
             c, header, max_pos, max_tokens, parts, False, tensor_parallel=True, rows=rows, workers=workers, profile=profile
         )
-        if profile_decode:
+        if placement.profile_decode:
             import decode_profile as prof
 
             size = max_tokens * q.gang_workers(c) * len(prof.PHASES) * len(prof.FIELDS) * 8
@@ -607,23 +614,12 @@ def plan_qwen3(
                 plan.add((st.index, "times"), size, [st.process])
         plan.check()
         return parts, plan
-    limit = Session.MAX_PROCESSES
-    if domains is not None:
-        if not domains or processes not in ("auto", len(domains)):
-            raise ValueError("domains must list one domain per process")
-        if any(domains.count(d) > limit for d in domains):
-            raise ValueError(f"at most {limit} processes can share a domain")
-        processes = len(domains)
-        limit *= len(set(domains))
+    limit = Session.MAX_PROCESSES * (len(set(domains)) if domains else 1)
     if streamed:
-        if processes not in ("auto", 1):
-            raise ValueError("streamed Qwen3 uses one process")
         # With only two stages a current/next pair maps every weight.
         counts = range(min(3, c.layers), c.layers + 1)
     else:
         most = min(c.layers, limit)
-        if processes != "auto" and not 1 <= processes <= most:
-            raise ValueError(f"Qwen3 needs 1 to {most} processes")
         counts = range(1, most + 1) if processes == "auto" else [processes]
 
     per_layer = sum(bundle.part_nbytes(header, k, 1) for k in q.STACKS) + c.kv_heads * c.head_dim * max_pos * 4
@@ -657,16 +653,7 @@ def open_qwen3(
     device_path: str | None,
     max_pos: int,
     max_tokens: int,
-    processes,
-    *,
-    streamed=False,
-    domains=None,
-    overlap=False,
-    tensor_parallel=False,
-    profile_decode=False,
-    rows=None,
-    workers=4,
-    profile=False,
+    placement: Placement,
 ):
     """Share identical stage kernels, including both ranks of a gang."""
     import decode_qwen3 as q
@@ -675,23 +662,10 @@ def open_qwen3(
     from tilelang.hexagon.target import hexagon_arch
     from tilelang.hexagon.runtime.session import Session, lower_kernels
 
-    stages, plan = plan_qwen3(
-        c,
-        header,
-        max_pos,
-        processes,
-        max_tokens,
-        streamed=streamed,
-        domains=domains,
-        overlap=overlap,
-        tensor_parallel=tensor_parallel,
-        profile_decode=profile_decode,
-        rows=rows,
-        workers=workers,
-        profile=profile,
-    )
-    if tensor_parallel or overlap:
-        domains = [3, 4]
+    stages, plan = _plan_qwen3(c, header, max_pos, max_tokens, placement)
+    streamed, domains, overlap = placement.streamed, placement.domains, placement.overlap
+    tensor_parallel, profile_decode = placement.tensor_parallel, placement.profile_decode
+    rows, workers, profile = placement.rows, placement.workers, placement.profile_prefill
     shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
     target = determine_target("hexagon", return_object=True)
     kernels, indices = [], {}

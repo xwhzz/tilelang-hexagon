@@ -220,6 +220,7 @@ def main():
     p.add_argument("--out", required=True, help="write the bundle here")
     args = p.parse_args()
     c = Config.from_hf(args.model)
+    c.require_device_model(fp16=True)
     w = load_hf_weights(args.model, dtype=None)
     head = w.get("lm_head.weight")
     assert head is None or head is w["model.embed_tokens.weight"], "the LM head is the embedding"

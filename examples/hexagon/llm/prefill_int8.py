@@ -764,7 +764,8 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     """The prefill of `tb`-row token batches on a cooperative grid of
     `workers` programs. LFM2 accepts any worker count from 1 up to the
     DSP capacity. Qwen3 runs a layer range with four or six workers."""
-    if not c.tied:
+    c.require_device_model(fp16=False)
+    if c.model_type == "qwen3":
         from prefill_qwen3 import make_prefill as qwen3_prefill
 
         if adaptive:

@@ -31,7 +31,9 @@ import time
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bundle  # noqa: E402
 from decode import Decoder, add_placement_arguments, add_prefill_arguments, placement_options, prefill_options  # noqa: E402
+from model import Config  # noqa: E402
 
 
 def prefill_name(decoder) -> str:
@@ -63,37 +65,64 @@ def print_decode_profile(decoder, n):
         )
 
 
+def _lengths(value):
+    parts = value.split(",")
+    if not all(part.strip().isdecimal() for part in parts):
+        raise argparse.ArgumentTypeError("expected comma-separated nonnegative lengths (0 disables the test)")
+    return [int(part) for part in parts if int(part)]
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("bundle")
     p.add_argument("device_bundle")
-    p.add_argument("--pp", default="512,1024", help="comma-separated prompt lengths")
-    p.add_argument("--tg", default="128", help="comma-separated generation lengths")
+    p.add_argument("--pp", type=_lengths, default="512,1024", help="comma-separated prompt lengths")
+    p.add_argument("--tg", type=_lengths, default="128", help="comma-separated generation lengths")
     p.add_argument("--temperature", type=float, default=0.0, help="sample the generated tokens (0: greedy)")
     p.add_argument("--runs", type=int, default=5)
-    p.add_argument("--prefill-rows", default="auto", help="the prefill's chunk (Decoder's prefill_rows)")
     p.add_argument("--depth", type=int, default=0, help="positions of context before each test, prefilled untimed")
     add_placement_arguments(p)
     add_prefill_arguments(p)
     p.add_argument("--profile-prefill", action="store_true", help="report cycles per W8A8 phase")
     p.add_argument("--profile-decode", action="store_true", help="report P4 decode pcycles per phase and rank for the last tg run")
     args = p.parse_args()
-    pp = [int(v) for v in args.pp.split(",") if int(v or 0)]
-    tg = [int(v) for v in args.tg.split(",") if int(v or 0)]
-    if args.profile_decode and (not args.tensor_parallel or not tg):
-        p.error("--profile-decode requires --tensor-parallel and a nonzero --tg")
+    pp, tg, depth = args.pp, args.tg, args.depth
+    capacity = args.max_pos if args.max_pos is not None else 4096
+    if args.runs <= 0 or depth < 0:
+        p.error("--runs must be positive and --depth must be nonnegative")
+    if args.profile_decode and not tg:
+        p.error("--profile-decode requires a nonzero --tg")
+    if args.profile_prefill and not pp:
+        p.error("--profile-prefill requires a nonzero --pp")
+    if not pp and not tg:
+        p.error("provide at least one nonzero --pp or --tg")
+    if depth + max(pp + tg) > capacity:
+        p.error(f"--depth plus each --pp or --tg length must fit --max-pos {capacity}")
+    if tg and max(tg) + 1 > capacity:
+        p.error(f"--tg needs one extra token slot, use at most {capacity - 1} with --max-pos {capacity}")
+    # Only Qwen3 can suppress the final prediction at capacity.
+    if args.prefill_rows is None and capacity in pp and Config.from_dict(bundle.read_header(args.bundle)["config"]).model_type != "qwen3":
+        p.error(f"LFM --pp with --prefill-rows none needs one extra token slot, use at most {capacity - 1} with --max-pos {capacity}")
     t0 = time.time()
-    named = {"auto": "auto", "none": None}
-    rows = named[args.prefill_rows] if args.prefill_rows in named else int(args.prefill_rows)
-    decoder = Decoder(
-        args.bundle,
-        args.device_bundle,
-        prefill_rows=rows,
-        profile_prefill=args.profile_prefill,
-        profile_decode=args.profile_decode,
-        **placement_options(args),
-        **prefill_options(args),
-    )
+    try:
+        decoder = Decoder(
+            args.bundle,
+            args.device_bundle,
+            profile_prefill=args.profile_prefill,
+            profile_decode=args.profile_decode,
+            **placement_options(args),
+            **prefill_options(args),
+        )
+    except ValueError as error:
+        p.error(str(error))
+    try:
+        _run(decoder, args, time.time() - t0)
+    finally:
+        decoder.close()
+
+
+def _run(decoder, args, seconds):
+    pp, tg = args.pp, args.tg
     stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
     if decoder.qwen3 and stages:
         if args.tensor_parallel:
@@ -103,10 +132,7 @@ def main():
             stages += ", overlapped prefill (two slots), strict decode"
         if args.streamed:
             stages += f", {decoder.session.streamed_budget} streamed bytes at once"
-    print(
-        f"session ready in {time.time() - t0:.0f} s; prefill: {prefill_name(decoder)}"
-        + (f"; the layers' stages: {stages}" if stages else "")
-    )
+    print(f"session ready in {seconds:.0f} s; prefill: {prefill_name(decoder)}" + (f"; the layers' stages: {stages}" if stages else ""))
     torch.manual_seed(0)
     depth = args.depth
     prompt = torch.randint(1000 if decoder.c.vocab > 1000 else 0, decoder.c.vocab, (depth + max(pp + [1]),)).tolist()
@@ -132,36 +158,33 @@ def main():
     at = f" @ d{depth}" if depth else ""
 
     print("| test | ms | t/s |\n|---|---:|---:|")
-    try:
-        for n in pp:
-            s = median(lambda n=n: prefill(prompt[depth : depth + n], depth))
-            print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
-            if args.profile_prefill:
-                from prefill_int8 import COUNTERS, PHASES
+    for n in pp:
+        s = median(lambda n=n: prefill(prompt[depth : depth + n], depth))
+        print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
+        if args.profile_prefill:
+            from prefill_int8 import COUNTERS, PHASES
 
-                workers, counters = decoder.prefill_profile(n, details=True)
-                cycles = workers.amax(2)
-                print("Last run, maximum worker cycles per batch and layer")
-                print("batch layer " + " | ".join(PHASES))
-                for b, batch in enumerate(cycles.tolist()):
-                    for l, layer in enumerate(batch):
-                        print(b, l, *layer)
-                print("Per-worker pcycles and gate chunk counts (epilogue and quantize include their own I/O waits)")
-                print("batch layer phase worker phase_cycles " + " | ".join(COUNTERS))
-                for b, batch in enumerate(workers.tolist()):
-                    for l, layer in enumerate(batch):
-                        for phase, name in enumerate(PHASES):
-                            if name == "attention" and l not in decoder.c.attention_layers:
-                                continue
-                            for w, phases in enumerate(layer):
-                                print(b, l, name, w, phases[phase], *counters[b, l, w, phase].tolist())
-        for n in tg:
-            s = median(lambda n=n: decoder.run([start], depth, n, 1, args.temperature))
-            print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
-            if args.profile_decode:
-                print_decode_profile(decoder, n)
-    finally:
-        decoder.close()
+            workers, counters = decoder.prefill_profile(n, details=True)
+            cycles = workers.amax(2)
+            print("Last run, maximum worker cycles per batch and layer")
+            print("batch layer " + " | ".join(PHASES))
+            for b, batch in enumerate(cycles.tolist()):
+                for l, layer in enumerate(batch):
+                    print(b, l, *layer)
+            print("Per-worker pcycles and gate chunk counts (epilogue and quantize include their own I/O waits)")
+            print("batch layer phase worker phase_cycles " + " | ".join(COUNTERS))
+            for b, batch in enumerate(workers.tolist()):
+                for l, layer in enumerate(batch):
+                    for phase, name in enumerate(PHASES):
+                        if name == "attention" and l not in decoder.c.attention_layers:
+                            continue
+                        for w, phases in enumerate(layer):
+                            print(b, l, name, w, phases[phase], *counters[b, l, w, phase].tolist())
+    for n in tg:
+        s = median(lambda n=n: decoder.run([start], depth, n, 1, args.temperature))
+        print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
+        if args.profile_decode:
+            print_decode_profile(decoder, n)
 
 
 if __name__ == "__main__":

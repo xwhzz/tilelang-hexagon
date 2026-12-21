@@ -26,9 +26,8 @@ from decode import Decoder, add_placement_arguments, add_prefill_arguments, plac
 from text import Detokenizer, Text  # noqa: E402
 
 
-def reply(decoder: Decoder, text: Text, messages: list, args, *, reuse: bool = False) -> str:
+def reply(decoder: Decoder, text: Text, prompt: list, args, *, reuse: bool = False) -> str:
     """The assistant's next message, printed as it comes, then the speeds."""
-    prompt = text.chat(messages, **({"enable_thinking": False} if args.no_think else {}))
     shown, ids, timings = Detokenizer(text), [], []
     t0 = time.perf_counter()
     for part in decoder.stream(prompt, args.max_new, args.temperature, args.seed, timings=timings, reuse=reuse):
@@ -68,23 +67,44 @@ def main():
     add_placement_arguments(p)
     add_prefill_arguments(p)
     args = p.parse_args()
-    assert args.prompt or args.chat, "--prompt or --chat"
+    if not args.prompt and not args.chat:
+        p.error("provide --prompt or --chat")
+    capacity = args.max_pos if args.max_pos is not None else 4096
+    if args.max_new < 1 or args.max_new > capacity:
+        p.error("--max-new must be positive and fit --max-pos")
+    if not 0 <= args.seed < 1 << 24:
+        p.error("--seed must be in [0, 16777216)")
     text = Text(args.checkpoint)
-    t0 = time.time()
-    decoder = Decoder(args.bundle, args.device_bundle, **placement_options(args), **prefill_options(args))
-    print(f"[session ready in {time.time() - t0:.0f} s]", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []
+
+    def prepare(turns):
+        tokens = text.chat(turns, **({"enable_thinking": False} if args.no_think else {}))
+        if not tokens or len(tokens) - 1 + args.max_new > capacity:
+            p.error(
+                f"--prompt needs at least one token and must fit --max-pos {capacity} with --max-new {args.max_new}, got {len(tokens)} tokens"
+            )
+        return tokens
+
+    # Validate every fixed prompt before opening a session. Interactive turns
+    # are only known after decoding their predecessors.
+    prompts = [(prompt, prepare(messages + [{"role": "user", "content": prompt}])) for prompt in args.prompt or []]
+    t0 = time.time()
     try:
-        for prompt in args.prompt or []:
+        decoder = Decoder(args.bundle, args.device_bundle, **placement_options(args), **prefill_options(args))
+    except ValueError as error:
+        p.error(str(error))
+    try:
+        print(f"[session ready in {time.time() - t0:.0f} s]", file=sys.stderr)
+        for prompt, tokens in prompts:
             print(f"> {prompt}")
-            reply(decoder, text, messages + [{"role": "user", "content": prompt}], args)
+            reply(decoder, text, tokens, args)
         if args.prompt:
             return
         for line in sys.stdin:
             if not line.strip():
                 continue
             messages.append({"role": "user", "content": line.strip()})
-            messages.append({"role": "assistant", "content": reply(decoder, text, messages, args, reuse=args.reuse_prefix)})
+            messages.append({"role": "assistant", "content": reply(decoder, text, prepare(messages), args, reuse=args.reuse_prefix)})
     finally:
         decoder.close()
 

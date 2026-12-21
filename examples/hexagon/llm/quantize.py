@@ -500,7 +500,7 @@ class BundleModel(_DecodeModel):
             prefill_int8 = "all"
         self.prefill_int8 = None if prefill_int8 is None else projection_kinds(prefill_int8)
         if self.prefill_int8 is not None:
-            validate_q4(header)
+            validate_q4(header, c)
         w = {}
 
         def dequant(name):
@@ -611,7 +611,7 @@ class BundleModel(_DecodeModel):
         return self.half_math[op][x.contiguous().view(torch.int16).int() & 65535]
 
     def _layer(self, layer, x, state, slot):
-        if self.c.tied or self.half_math is None:
+        if self.c.model_type != "qwen3" or self.half_math is None:
             return super()._layer(layer, x, state, slot)
         p = f"model.layers.{layer}."
         h = self.normalize(x, self.w[p + "operator_norm.weight"], self.c.eps)
@@ -627,7 +627,7 @@ class BundleModel(_DecodeModel):
         p = f"model.layers.{layer}.feed_forward."
         w1, w3 = self.w[p + "w1.weight"], self.w[p + "w3.weight"]
         panels = None
-        if self.half_math is not None and self.c.tied and len(w1.scales) == 1:
+        if self.half_math is not None and self.c.model_type == "lfm2" and len(w1.scales) == 1:
 
             def safe_weights(w):
                 scale = (w.scales[0] * (1 << w.shifts[0])).view(-1, 64)
@@ -638,7 +638,7 @@ class BundleModel(_DecodeModel):
         up = w3.linear(x, half_panels=panels).half()
         # Token-batch down sums the FP32 slices before adding the residual.
         sigmoid = gate.sigmoid() if self.half_math is None else self._half_lookup(0, gate)
-        if not self.c.tied and self.half_math is not None:
+        if self.c.model_type == "qwen3" and self.half_math is not None:
             sigmoid = sigmoid.masked_fill(gate < SIGMOID_MIN_INPUT, 0)
         return self.w[p + "w2.weight"].linear((gate * sigmoid * up).float(), residual=residual)
 
@@ -657,8 +657,8 @@ class StreamedW8A8Model(BundleModel):
     def __init__(self, path, *, arch="v79"):
         self.decode_model = StreamedBundleModel(path)
         self.header = self.decode_model.header
-        validate_q4(self.header)
-        if self.decode_model.c.tied:
+        validate_q4(self.header, self.decode_model.c)
+        if self.decode_model.c.model_type != "qwen3":
             raise ValueError("use BundleModel for tied LFM2 bundles")
         self.prefill_int8 = projection_kinds("all")
         self.half_math = backend_half_tables(arch)
@@ -725,7 +725,7 @@ def main():
         c = Config.from_hf(args.model)
         q = None
         if not args.rtn:
-            if c.bos is None or c.head_gate:
+            if c.model_type != "lfm2":
                 p.error("GPTQ is for LFM2. Use --rtn for this checkpoint.")
             q = calibrate(args.model, args.calib or _wikitext("train"), args.samples, args.bits, args.group, args.head_bits, args.device)
         tensors, quant = build_tensors(c, LazyWeights(args.model), q)
@@ -734,7 +734,7 @@ def main():
     if args.eval:
         ids = _tokenize(args.model, args.text or _wikitext("test"))
         if args.prefill or args.w8a8:
-            if not bundle.read_header(args.eval)["config"].get("tied", True):
+            if Config.from_dict(bundle.read_header(args.eval)["config"]).model_type == "qwen3":
                 if args.prefill:
                     p.error("Qwen3 supports --w8a8 or streamed decode evaluation")
                 model = StreamedW8A8Model(args.eval, arch=args.arch)

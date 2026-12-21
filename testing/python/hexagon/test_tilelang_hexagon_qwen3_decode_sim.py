@@ -1,7 +1,7 @@
 """Run the Qwen3 decode macros on the SDK instruction simulator.
 
-The driver supplies aligned storage and synchronous copies in place of the
-managed VTCM and DMA queue. The layout, arithmetic and reductions are the
+The driver supplies aligned storage and delays copies to the last group
+wait that guarantees completion. The layout, arithmetic and reductions are the
 generated code. Cross-worker visibility needs the one-process device test.
 """
 
@@ -47,14 +47,30 @@ static unsigned tl_vtcm_shared_high_water;
 """)
     (headers / "dma.h").write_text("""
 #pragma once
-template<unsigned D, unsigned G> struct tl_hexagon_dma_async_context { int status = TL_OK; };
-template<class Queue>
-int tl_hexagon_dma_async_submit(Queue&, void *dst, const void *src, unsigned ds, unsigned ss, unsigned bytes, unsigned rows, int) {
-  for (unsigned r = 0; r < rows; ++r) memcpy((char*)dst + r*ds, (const char*)src + r*ss, bytes);
+template<unsigned D, unsigned G> struct tl_hexagon_dma_async_context {
+  struct Copy { char *dst; const char *src; unsigned ds, ss, bytes, rows, group; };
+  Copy copies[D];
+  unsigned head = 0, tail = 0, committed = 0;
+  int status = TL_OK;
+};
+template<unsigned D, unsigned G>
+int tl_hexagon_dma_async_submit(tl_hexagon_dma_async_context<D,G>& q, void *dst, const void *src,
+                                unsigned ds, unsigned ss, unsigned bytes, unsigned rows, int) {
+  if (q.tail - q.head >= D) return -1;
+  q.copies[q.tail++ % D] = {(char*)dst, (const char*)src, ds, ss, bytes, rows, q.committed};
   return TL_OK;
 }
-template<class Queue> int tl_hexagon_dma_async_commit(Queue&) { return TL_OK; }
-template<class Queue> int tl_hexagon_dma_async_wait(Queue&, unsigned) { return TL_OK; }
+template<class Queue> int tl_hexagon_dma_async_commit(Queue& q) { ++q.committed; return TL_OK; }
+template<unsigned D, unsigned G>
+int tl_hexagon_dma_async_wait(tl_hexagon_dma_async_context<D,G>& q, unsigned pending) {
+  while (q.head != q.tail) {
+    auto &c = q.copies[q.head % D];
+    if (c.group + pending >= q.committed) break;
+    for (unsigned r = 0; r < c.rows; ++r) memcpy(c.dst + r*c.ds, c.src + r*c.ss, c.bytes);
+    ++q.head;
+  }
+  return TL_OK;
+}
 #define tl_hexagon_dma_compact_load_context tl_hexagon_dma_async_context
 #define tl_hexagon_dma_compact_submit tl_hexagon_dma_async_submit
 #define tl_hexagon_dma_compact_commit tl_hexagon_dma_async_commit
@@ -206,6 +222,55 @@ def test_layer_stream(arch, tmp_path):
         expected = w[:, :, 0].flatten().float() * s
         expected[n * 512 :] = 777
         assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("blocks", [1, 2, 3])
+def test_w2_to_short_head(arch, tmp_path, blocks):
+    # Four W2 blocks reuse slot zero. If a missing head submission counts
+    # towards the final cyclic wait, that slot still holds the FIRST block.
+    rows = blocks * 64
+
+    @T.prim_func
+    def tail(
+        W: T.Tensor((1, 1, 512, 1024), "int4"),
+        S: T.Tensor((1, 1, 4, 16, 128), "float16"),
+        H: T.Tensor((1, 1, rows, 1024), "int8"),
+        HS: T.Tensor((1, 1, blocks, 1, 64), "float16"),
+        X: T.Tensor((1, 1024), "int16"),
+        Sa: T.Tensor((1,), "float32"),
+        Sample: T.Tensor((2,), "float32"),
+        Out: T.Tensor((1, 512), "float32"),
+        Logits: T.Tensor((1, rows), "float32"),
+    ):
+        with T.Kernel(1):
+            acc = T.alloc_fragment((1, 128), "float32")
+            cand = T.alloc_shared((4, 4), "float32")
+            down = Phase.rows(Projection(W, S, 64, 128), 0, 0, 4)
+            head = Phase.rows(Projection(H, HS, 1024, 64, bits=8), 0, 0, blocks)
+            st = LayerStream([down], 1, head)
+            T.annotate_layout(st.layouts())
+            st.prologue()
+            for i in T.serial(1):
+                st.begin(i)
+                st.run(0, lambda b, rw, rs, k: residual_block(b, rw, rs, k, X, Sa, acc, 1024, 1, Out, 0))
+            propose(st.head, 0, 0, X, Sa, Logits, cand, 0, Sample, 1024, rows, rows, False)
+
+    w = torch.arange(1, 5, dtype=torch.int8).repeat_interleave(128)
+    h = torch.arange(1, blocks + 1, dtype=torch.int8).repeat_interleave(64)
+    args = [
+        pack_panel(w[:, None].expand(512, 1024), 4),
+        torch.ones(4 * 16 * 128, dtype=torch.float16),
+        pack_panel(h[:, None].expand(rows, 1024), 8),
+        torch.ones(rows, dtype=torch.float16),
+        torch.ones(1024, dtype=torch.int16),
+        torch.tensor([1 / 1024]),
+        torch.zeros(2),
+        torch.zeros(512),
+        torch.zeros(rows),
+    ]
+    ((out, logits),) = _simulate(tmp_path, arch, tail, [args], 2)
+    assert torch.equal(out, w.float())
+    assert torch.equal(logits, h.float())
 
 
 def test_wide_padded_head(arch, tmp_path):

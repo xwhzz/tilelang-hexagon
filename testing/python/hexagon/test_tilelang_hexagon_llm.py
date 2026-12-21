@@ -53,7 +53,7 @@ def test_interactive_chat_prefix_reuse_is_opt_in(monkeypatch, opt_in):
 
     calls = []
     monkeypatch.setattr(generate, "Decoder", lambda *_, **kw: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(generate, "Text", lambda *_: object())
+    monkeypatch.setattr(generate, "Text", lambda *_: SimpleNamespace(chat=lambda messages: [1]))
     monkeypatch.setattr(generate, "reply", lambda *_, reuse=False: calls.append(reuse) or "answer")
     monkeypatch.setattr(sys, "stdin", StringIO("one\ntwo\n"))
     monkeypatch.setattr(sys, "argv", ["generate.py", "host", "device", "checkpoint", "--chat"] + (["--reuse-prefix"] if opt_in else []))
@@ -235,6 +235,25 @@ def test_reference_matches_transformers(checkpoint):
         assert ref.generate(ids, 12) == greedy[0, len(ids) :].tolist()
 
 
+def test_bundle_chunk_failure_is_atomic(tmp_path):
+    path = tmp_path / "model.bundle"
+    values = torch.arange(4, dtype=torch.int8)
+    bundle.write(path, {}, {"w": (values, "int8", (4,), "row_major")}, {})
+    original = path.read_bytes()
+
+    def fail():
+        yield values[:2]
+        assert path.read_bytes() == original
+        raise OSError("late tensor failure")
+
+    with pytest.raises(OSError, match="late tensor failure"):
+        bundle.write(path, {}, {"w": (fail, "int8", (4,), "row_major")}, {})
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+    bundle.write(path, {}, {"w": (values.flip(0), "int8", (4,), "row_major")}, {})
+    assert torch.equal(bundle.read_tensor(path, bundle.read_header(path), "w"), values.flip(0))
+
+
 def test_qwen3_config(tmp_path):
     # The 0.6B has twice as many query channels as hidden channels.
     config = dict(
@@ -254,6 +273,12 @@ def test_qwen3_config(tmp_path):
     )
     (tmp_path / "config.json").write_text(json.dumps(config))
     c = Config.from_hf(tmp_path)
+    assert c.model_type == "qwen3" and c.to_dict()["model_type"] == "qwen3"
+    from model import is_lfm2
+
+    assert not is_lfm2(c)
+    with pytest.raises(ValueError, match="tied Qwen3 is host-only"):
+        c.require_device_model(fp16=False)
     assert c == Config(
         vocab=151936,
         dim=1024,
@@ -272,6 +297,72 @@ def test_qwen3_config(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(config))
     c = Config.from_hf(tmp_path)
     assert not c.tied and Config.from_dict(c.to_dict()) == c
+    legacy = c.to_dict()
+    del legacy["model_type"]
+    assert Config.from_dict(legacy) == c
+    with pytest.raises(ValueError, match="quantize.py --rtn"):
+        c.require_device_model(fp16=True)
+    for changes, message in [
+        ({"rope_scaling": {"type": "yarn", "factor": 2}}, "whole-head RoPE"),
+        ({"partial_rotary_factor": 0.5}, "whole-head RoPE"),
+        ({"rope_parameters": {"rope_type": "linear"}}, "whole-head RoPE"),
+        ({"use_sliding_window": True}, "full attention"),
+        ({"layer_types": [SLIDING]}, "full attention"),
+    ]:
+        (tmp_path / "config.json").write_text(json.dumps({**config, **changes}))
+        with pytest.raises(ValueError, match=message):
+            Config.from_hf(tmp_path)
+
+
+def test_lfm2_legacy_header_and_placement(tiny_bundle, monkeypatch):
+    import decode
+    from tilelang.hexagon.runtime import session
+
+    c, _, _, path = tiny_bundle
+    header = bundle.read_header(path)["config"]
+    assert "model_type" not in header and "tied" not in header
+    assert Config.from_dict(header) == c and c.model_type == "lfm2"
+
+    def fail(*args, **kwargs):
+        pytest.fail("invalid placement reached kernel construction or device access")
+
+    monkeypatch.setattr(decode, "make_decode", fail)
+    monkeypatch.setattr(session, "device_worker_capacity", fail)
+    monkeypatch.setattr(session.Session, "_open", fail)
+    for kwargs, message in [
+        ({"processes": 2}, "--processes auto or 1"),
+        ({"domains": [3]}, "--domains"),
+        ({"tensor_parallel": True}, "--tensor-parallel"),
+        ({"prefill_rows": 0}, "--prefill-rows"),
+        ({"prefill_rows": 63, "w8a8": False}, "--prefill-rows"),
+        ({"max_pos": 64}, "--max-pos"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            Decoder(path, **kwargs)
+
+
+@pytest.mark.parametrize("fp16", [False, True])
+def test_lfm_forced_token_validation_before_writes(fp16):
+    d = Decoder.__new__(Decoder)
+    d.c, d.fp16, d.max_tokens, d.max_pos = Config(vocab=32), fp16, 16, 256
+    d.tokens, d.sampling = Mock(), Mock()
+    for ids in ([1], [1, -1], [32, 1], [0, 32]):
+        with pytest.raises(ValueError, match="forced token"):
+            d.run(ids, 0, 1, 2)
+    d.tokens.write.assert_not_called()
+    d.sampling.write.assert_not_called()
+    d._write_tokens([0, 31, 32], 2)
+    assert d.tokens.write.call_args.args[0].tolist() == [0, 31]
+
+
+def test_bench_lfm_forced_prompt_needs_output_slot(tiny_bundle, monkeypatch, capsys):
+    import bench
+
+    monkeypatch.setattr(bench, "Decoder", lambda *a, **kw: pytest.fail("opened decoder"))
+    monkeypatch.setattr(sys, "argv", ["bench", tiny_bundle[-1], "device", "--pp", "4096", "--prefill-rows", "none"])
+    with pytest.raises(SystemExit) as exc:
+        bench.main()
+    assert exc.value.code == 2 and "--pp with --prefill-rows none needs one extra token" in capsys.readouterr().err
 
 
 def test_lazy_checkpoint(tmp_path):
@@ -1946,7 +2037,7 @@ def _header_of(kind, tiny_bundle):
         ("q4", None, None, False),
         ("fp16", "auto", None, False),
         ("group-128", "auto", None, False),
-        ("q4", 64, None, "multiple of 128 rows, not prefill_rows=64; pass w8a8=False"),
+        ("q4", 64, None, "multiple of 128 rows, got 64"),
         # Opting out always runs the bundle's own prefill.
         ("q4", "auto", False, False),
         ("q4", 64, False, False),
@@ -2002,6 +2093,7 @@ def test_decoder_builds_the_w8a8_prefill_for_the_device_workers(tiny_bundle, mon
     monkeypatch.setattr(sessions, "device_worker_capacity", lambda target: asked.append(target) or capacity)
     monkeypatch.setattr(sessions, "Session", session)
     if requested is not None and requested > capacity:
+        monkeypatch.setattr(decode, "make_decode", lambda *args: pytest.fail("built decode before checking capacity"))
         with pytest.raises(ValueError, match=f"1 to {capacity} workers"):
             Decoder(tiny_bundle[-1], max_pos=256, max_tokens=256, prefill_workers=requested)
         assert built == []
@@ -2014,9 +2106,9 @@ def test_decoder_builds_the_w8a8_prefill_for_the_device_workers(tiny_bundle, mon
 @pytest.mark.parametrize(
     "kwargs,message",
     [
-        ({"w8a8": False, "prefill_workers": 4}, "prefill_workers sets the W8A8 prefill's workers"),
-        ({"prefill_rows": None, "prefill_workers": 4}, "prefill_workers sets the W8A8 prefill's workers"),
-        ({"w8a8": False, "profile_prefill": True}, "phase profiling requires W8A8 prefill"),
+        ({"w8a8": False, "prefill_workers": 4}, "--workers requires W8A8 prefill"),
+        ({"prefill_rows": None, "prefill_workers": 4}, "--workers requires W8A8 prefill"),
+        ({"w8a8": False, "profile_prefill": True}, "--profile-prefill requires W8A8 prefill"),
     ],
 )
 def test_decoder_rejects_w8a8_options_without_the_w8a8_prefill(tiny_bundle, monkeypatch, kwargs, message):
@@ -2047,7 +2139,12 @@ def _decoder_kwargs(monkeypatch, module, argv):
         monkeypatch.setattr(
             module,
             "Text",
-            lambda *_: SimpleNamespace(encode=lambda text: [], tokenizer=SimpleNamespace(token_to_id=lambda token: 1), bos_token="<s>"),
+            lambda *_: SimpleNamespace(
+                chat=lambda messages: [1],
+                encode=lambda text: [1] * 1024,
+                tokenizer=SimpleNamespace(token_to_id=lambda token: 1),
+                bos_token="<s>",
+            ),
         )
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(_StopAtDecoder):
