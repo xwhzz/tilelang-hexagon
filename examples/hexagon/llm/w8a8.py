@@ -2,6 +2,9 @@
 
 import numpy as np
 
+# First binary16 input with sigmoid(x) >= 2**-14, just above -log(16383).
+SIGMOID_MIN_INPUT = -9.703125
+
 KINDS = frozenset(("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2"))
 
 

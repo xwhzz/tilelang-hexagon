@@ -560,12 +560,14 @@ def add_prefill_arguments(parser) -> None:
         action="store_const",
         const=False,
         default=None,
-        help="opt out of the token-batch W8A8 prefill, the default on a group-64 Q4 bundle, for the 4-bit prefill",
+        help="use the legacy 4-bit prefill on LFM2 or forced decode on Qwen3",
     )
     group.add_argument(
         "--w8a8", dest="w8a8", action="store_const", const=True, help="require the W8A8 prefill (an error if the bundle cannot)"
     )
-    parser.add_argument("--workers", type=int, default=None, help="W8A8 prefill workers (default: the DSP's worker capacity)")
+    parser.add_argument(
+        "--workers", type=int, default=None, help="W8A8 prefill workers (Qwen3 supports four or six, with four for 1024 rows)"
+    )
 
 
 def prefill_options(args) -> dict:
@@ -600,7 +602,7 @@ class Decoder:
     """A model on the device, in one session: its decode and prefill kernels,
     with the bundle, the KV cache and the conv state resident across calls.
     A tied 4-bit bundle runs LFM2. An untied Qwen3 Q4 bundle runs one
-    token per pipeline step, including prompts. The fp16 kernels run
+    prompt batch or one decode token per pipeline step. The fp16 kernels run
     LFM2 and LFM3.
 
     The bundle is read from `device_path` on the phone when given (push it there
@@ -623,7 +625,10 @@ class Decoder:
     An LFM2 bundle of group-64 Q4 projections prefills with the token-batch
     W8A8 kernel (prefill_int8.py) unless `w8a8` is False (select_w8a8); True
     requires it. Its `prefill_workers` default to the DSP's worker capacity
-    (prefill_worker_count); `profile_prefill` records its phases' cycles."""
+    (prefill_worker_count). Qwen3 defaults to 512 rows and six v79 or
+    four v73 workers. Its 1024-row schedule uses four workers on either.
+    Tensor-parallel Qwen3 runs prompts through decode.
+    Set profile_prefill to record phase cycles."""
 
     w8a8 = False
     qwen3 = False
@@ -656,9 +661,13 @@ class Decoder:
             raise ValueError("decode profiling requires tensor parallelism")
         self.profile_decode = profile_decode
         if self.qwen3:
-            if prefill_rows not in ("auto", None):
-                raise ValueError("Qwen3 runs prompts through decode, use prefill_rows=None")
-            prefill_rows = None
+            # The opt-out is forced decode. There is no legacy Qwen3 Q4 prefill.
+            if tensor_parallel and (w8a8 or prefill_rows not in ("auto", None)):
+                raise ValueError("tensor-parallel Qwen3 runs prompts through decode, use staged domains for W8A8")
+            if tensor_parallel or w8a8 is False:
+                prefill_rows = None
+            elif prefill_rows == "auto":
+                prefill_rows = 512
         else:
             if streamed or domains is not None or tensor_parallel:
                 raise ValueError("streamed weights, domain placement and tensor parallelism are only available for Qwen3 Q4")
@@ -672,6 +681,12 @@ class Decoder:
         self.adaptive_prefill = w8a8 and prefill_rows == "auto" and min(max_tokens, max_pos) >= 1024
         self.prefill_rows = (512 if w8a8 else 256 if fp16 else 128) if prefill_rows == "auto" else prefill_rows
         if self.qwen3:
+            if w8a8 and prefill_workers is None:
+                from tilelang.backend.target import determine_target
+                from tilelang.hexagon.target import hexagon_arch
+
+                arch = hexagon_arch(determine_target("hexagon", return_object=True))
+                self.prefill_workers = 6 if arch == "v79" and self.prefill_rows <= 512 else 4
             self.session, self.stages, bufs = stages.open_qwen3(
                 c,
                 header,
@@ -684,7 +699,14 @@ class Decoder:
                 domains=domains,
                 tensor_parallel=tensor_parallel,
                 profile_decode=profile_decode,
+                rows=self.prefill_rows,
+                workers=self.prefill_workers,
+                profile=profile_prefill,
             )
+            if w8a8:
+                self.prefill_first = len({st.kernel for st in self.stages})
+                self.batch_x = bufs["batch_x"]
+                self.phase_times = [bufs[st.index, "times"] for st in self.stages]
             if profile_decode:
                 self.decode_times = [bufs[st.index, "times"] for st in self.stages]
             self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
@@ -951,8 +973,11 @@ class Decoder:
             if pos0 < 0 or pos0 + n > self.max_pos or not 1 <= n <= self.max_tokens:
                 raise ValueError("prompt exceeds the context or token capacity")
             self._write_tokens(tokens, n)
-            self.sampling.write(bytes(8))
-            self._staged_decode_steps(pos0, n, n)
+            if R:
+                self._pipeline(self.prefill_first, [[*st.prefill, pos0, n] for st in self.stages], -(-n // R))
+            else:
+                self.sampling.write(bytes(8))
+                self._staged_decode_steps(pos0, n, n)
             return
         assert R and pos0 >= 0 and 1 <= n <= self.max_tokens and pos0 + n <= self.max_pos
         chunks = -(-n // R)
@@ -996,18 +1021,31 @@ class Decoder:
 
     def prefill_profile(self, n, *, details=False):
         """Phase intervals and optionally their subcounters, by batch, layer and worker."""
-        from prefill_int8 import COUNTERS, PHASES
+        from prefill_int8 import COUNTERS, PHASES, PROFILE_WORDS
 
         if not self.profile_prefill:
             raise ValueError("phase profiling was disabled")
         rows = 512 if self.adaptive_prefill and n < 1024 else self.prefill_rows
         count = -(-n // rows)
-        shape = (count, *self.profile_shape[1:])
-        ticks = torch.frombuffer(bytearray(self.phase_times.read(8 * math.prod(shape))), dtype=torch.int64)
-        words = ticks.view(shape)
+
+        def read(buf, tail):
+            shape = (count, *tail)
+            ticks = torch.frombuffer(bytearray(buf.read(8 * math.prod(shape))), dtype=torch.int64)
+            return ticks.view(shape)
+
+        if self.qwen3:
+            words = torch.cat(
+                [
+                    read(buf, (len(st.layers), self.prefill_workers, PROFILE_WORDS))
+                    for buf, st in zip(self.phase_times, self.stages, strict=True)
+                ],
+                dim=1,
+            )
+        else:
+            words = read(self.phase_times, self.profile_shape[1:])
         phases = words[..., : len(PHASES) + 1].diff(dim=-1)
         if details:
-            totals = words[..., len(PHASES) + 1 :].reshape(*shape[:-1], len(PHASES), len(COUNTERS))
+            totals = words[..., len(PHASES) + 1 :].reshape(*words.shape[:-1], len(PHASES), len(COUNTERS))
             return phases, totals
         return phases
 

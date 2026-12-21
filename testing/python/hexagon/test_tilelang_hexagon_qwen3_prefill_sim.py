@@ -45,14 +45,16 @@ def test_slice_quantization(arch, tmp_path):
     torch.manual_seed(110)
     # Powers of two separate the slice maxima and keep codes away from ties.
     x = torch.randint(0, 2, (128, 4096)).float() * 2 - 1
+    x[:, 2048:] *= 2
     norm = torch.ones(4096)
-    norm[2048:] *= 8
+    norm[2048:] *= 4
+    normalized = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * norm
     y = torch.randn(128, 4096).half()
     y[:8, 2048:] *= 0.0001
     y[8:16, :2048] = 0
     codes, scale = torch.empty(256, 2048, dtype=torch.uint8), torch.empty(256)
     ((a, sa, b, sb),) = _simulate(tmp_path, arch, pack, [[x, norm, y, codes, scale, codes, scale]], 4)
-    for rows, q, s, half in ((x * norm, a, sa, False), (y.float(), b, sb, True)):
+    for rows, q, s, half in ((normalized, a, sa, False), (y.float(), b, sb, True)):
         want, peak = quantize_rows(torch.cat(rows.chunk(2, -1)).numpy(), token_batch=True, hidden=half)
         assert torch.equal(q, torch.from_numpy(want))
         torch.testing.assert_close(s, torch.from_numpy(peak).flatten(), rtol=1e-5, atol=1e-8)
@@ -127,6 +129,7 @@ def test_gate_and_six_slice_down(arch, tmp_path):
                 sa=Sa,
                 sw=scales,
                 narrow=narrow,
+                gate_out=T.alloc_shared((64, 64), "float16"),
                 acc=T.alloc_shared((64, 64), "float32"),
                 residual=T.alloc_shared((64, 64), "float32"),
                 x=X,
@@ -154,9 +157,154 @@ def test_gate_and_six_slice_down(arch, tmp_path):
     # All six contributions together change the residual, separately they vanish.
     x[0, 1] = 2**24
     dots[4:, 0, 1] = 16384
+    # Large negative gates and large up values occur together in layer 2.
+    # A minimum-normal sigmoid here would leave a spurious value near -0.56.
+    sw[0, 3] = sw[2, 3] = 0.5
+    dots[0, 0, 3], dots[1, 0, 3] = -24576, 0
+    dots[2, 0, 3], dots[3, 0, 3] = 24576, 0
     ((hid, got),) = _simulate(tmp_path, arch, consume, [[dots, sw, sa, torch.zeros_like(x), x.half(), x]], 2)
     parts = [d.float() * sa.reshape(2, 64, 1)[p % 2] * sw[p if p < 4 else p % 2] for p, d in enumerate(dots)]
     gate, up = (parts[0] + parts[1]).half(), (parts[2] + parts[3]).half()
     sigmoid = backend_half_tables(arch)[0][gate.view(torch.int16).int() & 65535]
+    assert hid[0, 3] == 0
+    sigmoid[gate.float().sigmoid() < 2**-14] = 0
     torch.testing.assert_close(hid, gate * sigmoid * up, rtol=0, atol=0)
     torch.testing.assert_close(got, x + sum(parts[4:]), rtol=0, atol=0)
+
+
+def test_valid_tiled_append(arch, tmp_path):
+    from convert import crouton_weight
+
+    @T.prim_func
+    def append(
+        Data: T.Tensor((64, 128), "float16"),
+        Pos: T.Tensor((2,), "int32"),
+        K: T.Tensor((1, 1536, 128), "float16"),
+        V: T.Tensor((1, 1536, 128), "float16"),
+    ):
+        with T.Kernel(1):
+            T.annotate_layout(pp.kv_layouts(K, V))
+            pp.store_valid(K, 0, Pos[0], 0, Pos[1], Data)
+            pp.store_valid(V, 0, Pos[0], 0, Pos[1], Data)
+
+    torch.manual_seed(37)
+    data = torch.randn(64, 128).half()
+    before = torch.randn(1536, 128).half()
+    positions = [(0, 1), (7, 64), (127, 1), (128, 63), (255, 3), (511, 64), (1023, 5), (1479, 57), (1535, 1)]
+    cases = [[data, torch.tensor(p, dtype=torch.int32), crouton_weight(before), crouton_weight(before.T)] for p in positions]
+    for (start, count), (k, v) in zip(positions, _simulate(tmp_path, arch, append, cases, 2), strict=True):
+        want = before.clone()
+        want[start : start + count] = data[:count]
+        assert torch.equal(k, crouton_weight(want))
+        assert torch.equal(v, crouton_weight(want.T))
+
+
+def test_mask_and_online_softmax(arch, tmp_path):
+    from convert import crouton_weight
+
+    @T.prim_func
+    def softmax(
+        Scores: T.Tensor((2, 128, 128), "float16"),
+        Pos: T.Tensor((2,), "int32"),
+        K: T.Tensor((2, 128, 128), "float16"),
+        V: T.Tensor((2, 128, 128), "float16"),
+        Prob: T.Tensor((128, 128), "float16"),
+        Den: T.Tensor((128,), "float32"),
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            work = T.alloc_shared((pp.PRIVATE_BYTES,), "uint8", align=2048)
+            fa = pp.flash_workspace(work, 1)
+            T.annotate_layout({**pp.kv_layouts(K, V), fa.s: pp.make_hmx_activation_layout(fa.s), fa.p: pp.make_hmx_activation_layout(fa.p)})
+            tiles = SimpleNamespace(k=K, v=V)
+            pp.clear_tail(tiles, 1, Pos[1])
+            for kb in T.serial(2):
+                T.copy(Scores[kb, :, :], fa.s)
+                pp.flash_softmax(fa, 0, kb, Pos[0], 128, 128, first_block_init=True)
+            T.copy(fa.p, Prob)
+            T.copy(fa.ls[0, :], Den)
+
+    torch.manual_seed(45)
+    scores = torch.randn(2, 128, 128).half()
+    # A common maximum isolates the backend's alpha(0) polynomial.
+    scores.clamp_max_(4)
+    scores[0, :, 0] = 5
+    cases, expected = [], []
+    for base, end in ((1, 1), (123, 124), (127, 127), (128, 128)):
+        tile = torch.randn_like(scores)
+        tile[1, end:] = float("nan")
+        cases.append(
+            [
+                scores,
+                torch.tensor([base, end], dtype=torch.int32),
+                crouton_weight(tile),
+                crouton_weight(tile.mT),
+                scores[0],
+                torch.empty(128),
+            ]
+        )
+        tile[1, end:] = 0
+        expected.append((base, crouton_weight(tile), crouton_weight(tile.mT)))
+    exp2 = backend_half_tables(arch)[1]
+    for (base, k, v), (got_k, got_v, p, den) in zip(expected, _simulate(tmp_path, arch, softmax, cases, 4), strict=True):
+        assert torch.equal(got_k, k) and torch.equal(got_v, v)
+        qpos = base + torch.arange(128)[:, None]
+        cols = torch.arange(256).reshape(2, 1, 128)
+        delta = scores.masked_fill(cols > qpos, -65504) - 5
+        prob = exp2[delta.view(torch.int16).int() & 65535]
+        assert torch.equal(p, prob[1])
+        sums = prob.float().sum(-1)
+        torch.testing.assert_close(den, sums[0] * 0.9999280741 + sums[1], rtol=1e-5, atol=1e-5)
+
+
+def test_sliced_norm_rope_and_qkv_order(arch, tmp_path):
+    from convert import crouton_weight
+
+    @T.prim_func
+    def heads(
+        Dots: T.Tensor((4, 64, 64), "int16"),
+        Sw: T.Tensor((4, 64), "float32"),
+        Sa: T.Tensor((128,), "float32"),
+        Norm: T.Tensor((1, 128), "float32"),
+        Cos: T.Tensor((256, 64), "float32"),
+        Sin: T.Tensor((256, 64), "float32"),
+        Q: T.Tensor((1, 64, 128), "float16"),
+        K: T.Tensor((1, 256, 128), "float16"),
+        V: T.Tensor((1, 256, 128), "float16"),
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            T.annotate_layout(pp.kv_layouts(K, V))
+            work = T.alloc_shared((pp.PRIVATE_BYTES,), "uint8", align=2048)
+            plan = SimpleNamespace(tb=64, parts=2)
+            narrow = [T.alloc_shared((64, 64), "int16") for _ in range(4)]
+            scales = [T.alloc_shared((64,), "float32") for _ in range(4)]
+            bf = SimpleNamespace(work=work, profile=False, plan=plan, sa=Sa, sw=scales, narrow=narrow, eps=1e-6)
+            io = SimpleNamespace(k=K, v=V, queries=Q, cos=Cos, sin=Sin, span=0, q_norm=Norm, k_norm=Norm)
+            for p in list(range(4)):
+                T.copy(Dots[p, :, :], narrow[p])
+                T.copy(Sw[p, :], scales[p])
+            for head in T.serial(3):
+                pp.head_chunk(bf, 0, head * 128, io, 0, 219, 37)
+
+    torch.manual_seed(235)
+    dots = torch.randint(-30000, 30000, (4, 64, 64), dtype=torch.int16)
+    sw = torch.rand(4, 64) / 512
+    sa = torch.rand(128) / 32
+    norm = torch.rand(1, 128) + 0.5
+    angles = torch.randn(256, 64)
+    blank = torch.zeros(256, 128, dtype=torch.float16)
+    args = [dots, sw, sa, norm, angles.cos(), angles.sin(), blank[:64], blank, blank]
+    ((q, k, v),) = _simulate(tmp_path, arch, heads, [args], 3)
+    z = dots.float() * sa.reshape(2, 64, 1).repeat(2, 1, 1) * sw[:, None, :]
+    head = torch.cat([z[0] + z[1], z[2] + z[3]], -1)
+    h = head * torch.rsqrt(head.square().mean(-1, keepdim=True) + 1e-6) * norm
+    lo, hi = h[:37].chunk(2, dim=-1)
+    co, si = angles[219:].cos(), angles[219:].sin()
+    rot = torch.cat([lo * co - hi * si, hi * co + lo * si], -1)
+    keys, values = blank.clone(), blank.clone()
+    keys[219:] = rot
+    values[219:] = head[:37]
+    torch.testing.assert_close(q[:37], (rot * (pp.LOG2E / 128**0.5)).half(), rtol=0.002, atol=1e-5)
+    torch.testing.assert_close(k.flatten(), crouton_weight(keys).flatten(), rtol=0.002, atol=1e-4)
+    torch.testing.assert_close(v.flatten(), crouton_weight(values.T).flatten(), rtol=0.002, atol=1e-4)

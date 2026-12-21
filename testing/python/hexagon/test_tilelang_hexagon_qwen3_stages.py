@@ -107,6 +107,7 @@ def test_qwen3_bindings_and_feedback(model, options, host_session, tmp_path):
     # Exercise both host writes and device file loads into nonzero offsets.
     header = tmp_path / "tiny.header"
     header.write_bytes(Path(model).read_bytes()[: h["data_offset"]])
+    options = {**options, "prefill_rows": None}
     d = Decoder(str(header), model, 512, 300, **options) if "domains" in options else Decoder(model, max_pos=512, max_tokens=300, **options)
     try:
         assert d.prefill_rows is None and not d.w8a8
@@ -157,6 +158,7 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
     h = bundle.read_header(model)
     d = Decoder(model, model if device_file else None, max_pos=512, max_tokens=300, tensor_parallel=True)
     try:
+        assert d.prefill_rows is None and not d.w8a8
         assert d.session.domains == (3, 4) and len(d.session.kernels) == 1
         assert d.logits.nbytes == d.c.vocab * 4
         control = d.stages[0].control
@@ -261,10 +263,15 @@ def test_qwen3_unequal_middle_stages_share_kernel(tmp_path, host_session):
     c, w, q = tiny_qwen3(vocab=1409, layers=5)
     path = tmp_path / "uneven.bundle"
     bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
-    d = Decoder(str(path), max_pos=256, max_tokens=32, processes=4)
+    d = Decoder(str(path), max_pos=256, max_tokens=32, processes=4, prefill_workers=4)
     try:
         assert [st.kernel for st in d.stages] == [0, 1, 1, 2]
         assert [st.decode[-1] for st in d.stages] == [1, 2, 1, 1]
+        assert [st.prefill_kernel for st in d.stages] == [0, 1, 2, 3]
+        assert d.prefill_first == 3
+        for st in d.stages:
+            params = d.session.kernels[d.prefill_first + st.prefill_kernel].plans
+            assert [b.nbytes for b in st.prefill] == [p.nbytes for p in params[:-3]]
         assert d.generate([7], 2) == [12, 18]
     finally:
         d.close()
@@ -282,7 +289,7 @@ def test_qwen3_rejects_short_layer_span(model, host_session, monkeypatch, key):
 
     monkeypatch.setattr(stages.BufferPlan, "allocate", shorten)
     with pytest.raises(ValueError, match=f"invalid {key} buffer for 3 layers"):
-        Decoder(model, max_pos=256, max_tokens=32, processes=1)
+        Decoder(model, max_pos=256, max_tokens=32, processes=1, prefill_rows=None)
 
 
 def test_qwen3_short_load_closes_before_dispatch(model, tmp_path, monkeypatch, host_session):
@@ -298,7 +305,7 @@ def test_qwen3_short_load_closes_before_dispatch(model, tmp_path, monkeypatch, h
     empty = tmp_path / "empty"
     empty.touch()
     with pytest.raises(ValueError, match="ends inside"):
-        Decoder(model, str(empty), max_pos=256, max_tokens=32, streamed=True)
+        Decoder(model, str(empty), max_pos=256, max_tokens=32, streamed=True, prefill_rows=None)
     assert closed == [[]]
 
 
@@ -317,12 +324,38 @@ def test_streamed_window_wrap_and_handle_limit():
         plan.check()
 
 
-def test_qwen3_rejects_prefill_and_bad_capacity_before_session(model, monkeypatch):
+@pytest.mark.parametrize(
+    ("arch", "kwargs", "rows", "workers"),
+    [
+        ("v79", {}, 512, 6),
+        ("v73", {}, 512, 4),
+        ("v79", {"prefill_rows": 1024}, 1024, 4),
+        ("v79", {"w8a8": False}, None, None),
+    ],
+)
+def test_qwen3_prefill_defaults(model, host_session, monkeypatch, arch, kwargs, rows, workers):
+    from tilelang.hexagon import target
+
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: arch)
+    monkeypatch.setattr(HostSession, "worker_capacities", (6 if arch == "v79" else 4,))
+    d = Decoder(model, max_pos=1536, max_tokens=1536, **kwargs)
+    try:
+        assert (d.prefill_rows, d.prefill_workers) == (rows, workers)
+        assert d.w8a8 == (rows is not None)
+        assert not d.adaptive_prefill
+        assert len(d.session.kernels) == (2 if rows else 1)
+    finally:
+        d.close()
+
+
+def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, monkeypatch):
     monkeypatch.setattr(runtime.Session, "__init__", lambda *a, **kw: pytest.fail("opened a session"))
-    with pytest.raises(ValueError, match="prefill_rows=None"):
-        Decoder(model, prefill_rows=128)
+    with pytest.raises(ValueError, match="tensor-parallel Qwen3 runs prompts through decode"):
+        Decoder(model, tensor_parallel=True, w8a8=True)
+    with pytest.raises(ValueError, match="at most 512"):
+        Decoder(model, prefill_rows=1024, prefill_workers=6)
     with pytest.raises(ValueError, match="W8A8 prefill is unavailable"):
-        Decoder(model, w8a8=True)
+        Decoder(model, prefill_rows=None, w8a8=True)
     with pytest.raises(ValueError, match="256-aligned"):
         Decoder(model, max_pos=384)
     for options in ({"domains": [3, 3]}, {"domains": [3]}, {"processes": 1}, {"streamed": True}):
@@ -377,7 +410,7 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
 
 
 def _device_result(path, **options):
-    d = Decoder(path, max_pos=256, max_tokens=32, **options)
+    d = Decoder(path, max_pos=256, max_tokens=32, prefill_rows=None, **options)
     try:
         prompt = [7, 1408, 11, 1053, 8]
         ids, logits = d.run(prompt, 0, 12, len(prompt))
@@ -454,5 +487,60 @@ def test_qwen3_tensor_parallel_profile_device(model):
         assert (data[:, :, 0, :, prof.BARRIER].sum(dim=-1) > 0).all()
         assert not data[:, :, 1:, :, prof.BARRIER].any()
         assert (data[..., prof.GEMV].sum(dim=-1) > 0).all()
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize(
+    ("rows", "options"), [(512, {"processes": 1}), (512, {"domains": [3, 4]}), (1024, {"processes": 3}), (1024, {"streamed": True})]
+)
+def test_qwen3_batch_pipeline(model, host_session, monkeypatch, rows, options):
+    from prefill_int8 import PHASES, PROFILE_WORDS
+
+    class BatchSession(HostSession):
+        def pipeline(self, calls, steps):
+            _, groups, _ = self._pipeline_plan(calls)
+            for process, local in groups.items():
+                runtime._stage_schedule(process, local, steps, self.streamed_budget)
+            self.calls.append((calls[0][2][-1].first, steps))
+            for s in range(steps):
+                for i, (kernel, _, args) in enumerate(calls):
+                    x, _, _, _, times, tokens, pos0, n, step = args[-9:]
+                    assert [b.nbytes for b in args[:-3]] == [p.nbytes for p in kernel.plans[:-3]]
+                    start = (step.first + s) * rows
+                    count = min(rows, n - start)
+                    length = int(kernel.params[0].shape[0])
+                    assert x.id == calls[0][2][-9].id
+                    if i == 0:
+                        values = torch.frombuffer(bytearray(tokens.read(count * 4, start * 4)), dtype=torch.int32)
+                        values += torch.arange(pos0 + start, pos0 + start + count)
+                    else:
+                        values = torch.frombuffer(bytearray(x.read(count * 4)), dtype=torch.int32)
+                    x.write(values + length)
+                    ticks = torch.arange(length * 4 * PROFILE_WORDS, dtype=torch.int64)
+                    times.write(ticks, (step.first + s) * ticks.nbytes)
+
+    monkeypatch.setattr(runtime, "Session", BatchSession)
+    d = Decoder(model, max_pos=1536, max_tokens=1536, prefill_rows=rows, prefill_workers=4, profile_prefill=True, **options)
+    try:
+        assert d.w8a8 and d.prefill_rows == rows
+        assert all(st.prefill[16:18] == st.kv for st in d.stages)
+        d.CALL_STEPS = 1
+        for n in (1, 127, 128, 129, 511, 512, 513, 1023, 1024, 1025):
+            ids = (torch.arange(n) * 11 + 1) % d.c.vocab
+            pos = 1536 - n
+            d.session.calls.clear()
+            d.prefill(ids.tolist(), pos)
+            count = -(-n // rows)
+            assert d.session.calls == [(i, 1) for i in range(count)]
+            assert d.last_run_seconds() == count * 0.25
+            phases = d.prefill_profile(n)
+            assert phases.shape == (count, 3, 4, len(PHASES)) and torch.all(phases == 1)
+            last = (count - 1) * rows
+            got = torch.frombuffer(bytearray(d.batch_x.read(4 * (n - last))), dtype=torch.int32)
+            assert torch.equal(got, ids[last:] + torch.arange(pos + last, 1536) + 3)
+        for ids, pos in (([], 0), ([0], -1), ([0], 1536), ([d.c.vocab], 0)):
+            with pytest.raises(ValueError):
+                d.prefill(ids, pos)
     finally:
         d.close()

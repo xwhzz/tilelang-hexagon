@@ -39,7 +39,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bundle  # noqa: E402
-from w8a8 import backend_half_tables, projection_kinds, quantize_rows, requantize_block, validate_q4  # noqa: E402
+from w8a8 import SIGMOID_MIN_INPUT, backend_half_tables, projection_kinds, quantize_rows, requantize_block, validate_q4  # noqa: E402
 from model import FULL, Config, LazyWeights, Model, rms_norm, rope  # noqa: E402
 from tiny import rtn  # noqa: E402
 
@@ -638,6 +638,8 @@ class BundleModel(_DecodeModel):
         up = w3.linear(x, half_panels=panels).half()
         # Token-batch down sums the FP32 slices before adding the residual.
         sigmoid = gate.sigmoid() if self.half_math is None else self._half_lookup(0, gate)
+        if not self.c.tied and self.half_math is not None:
+            sigmoid = sigmoid.masked_fill(gate < SIGMOID_MIN_INPUT, 0)
         return self.w[p + "w2.weight"].linear((gate * sigmoid * up).float(), residual=residual)
 
     def linear(self, name: str, x: torch.Tensor) -> torch.Tensor:

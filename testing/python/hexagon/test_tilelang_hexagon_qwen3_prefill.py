@@ -1,13 +1,14 @@
 """Sliced Qwen3 W8A8 projections and streamed arithmetic."""
 
+import os
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
 
-from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.session import lower_kernels
 from test_tilelang_hexagon_qwen3_decode import _shapes, _wide
 
@@ -55,40 +56,187 @@ def test_sliced_preparations():
         pp.schedule(c, sh, 1024, 6)
 
 
-def _ffn(c, sh, tb, workers):
-    plan = pp.schedule(c, sh, tb, workers)
+@pytest.mark.parametrize(
+    ("arch", "workers", "tb", "start", "stop", "profile"),
+    [
+        ("v79", 6, 512, 0, 18, False),
+        ("v73", 4, 512, 18, 36, True),
+        ("v73", 4, 1024, 11, 25, True),
+        ("v79", 4, 1024, 0, 1, False),
+    ],
+)
+def test_sliced_arena(arch, workers, tb, start, stop, profile):
+    from prefill_int8 import make_prefill
 
-    @T.prim_func
-    def ffn(
-        W: T.Tensor(sh["ffn.w13"], "int4"),
-        S: T.Tensor(sh["ffn.w13.scale"], "float16"),
-        Down: T.Tensor(sh["ffn.w2"], "int4"),
-        Sc: T.Tensor(sh["ffn.w2.scale"], "float16"),
-        Norm: T.Tensor((1, c.dim), "float32"),
-        X: T.Tensor((tb, c.dim), "float32"),
-        Hid: T.Tensor((tb, c.ff), "float16"),
-        Partial: T.Tensor((tb, c.dim), "float32"),
-        valid: T.int32,
+    c = _wide(1 if stop == 1 else 36)
+    capacity = 32768 if start == 11 else 4096
+    fn = make_prefill(c, _shapes(c), tb, capacity, 4096, range(start, stop), workers=workers, profile=profile)
+    target = {"kind": "hexagon", "mcpu": "hexagon" + arch, "vtcm-capacity": 8 << 20}
+    ((_, src, _, _),) = lower_kernels([(fn, [])], target=target)
+    assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 2048,") == 12
+    assert "tl_hexagon_hmx_gemm_int<" not in src
+    assert src.count("tl_hexagon_hmx_gemm<") == 2
+    assert ("HAP_perf_get_pcycles" in src) == profile
+    assert "TL_HEXAGON_USES_COOPERATIVE" in src
+    assert ("embed_s_w[" in src) == (start == 0)
+    assert "tl_hexagon_cache_writeback((&(kv_k_w[" in src and "tl_hexagon_cache_writeback((&(kv_v_w[" in src
+    worker, grid = map(int, re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", src).groups())
+    assert grid == 2 * tb * (2048 + 4)
+    assert -(-worker // 2048) * 2048 * workers + grid <= 8 << 20
+
+
+device = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
+
+
+@pytest.mark.parametrize("dim", [1024, 2048])
+def test_single_slice_tiny_lowers(dim):
+    from prefill_int8 import make_prefill
+
+    c = replace(_wide(3), dim=dim, heads=dim // 128, kv_heads=4, ff=2048, vocab=1409)
+    fn = make_prefill(c, _shapes(c), 512, 1536, 1536, workers=6)
+    ((_, src, _, _),) = lower_kernels([(fn, [])], target={"kind": "hexagon", "mcpu": "hexagonv79", "vtcm-capacity": 8 << 20})
+    assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 1024,") == (5 if dim == 1024 else 0)
+    assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 2048,") == (1 if dim == 1024 else 6)
+    assert src.count("tl_hexagon_hmx_gemm<") == 2
+
+
+def test_prefill_8b_placements():
+    from test_tilelang_hexagon_qwen3_decode import _header
+    import stages
+
+    c = _wide(36)
+    h = _header(c)
+    for capacity, options, split in (
+        (4096, {}, [18, 18]),
+        (4096, {"domains": [3, 4]}, [18, 18]),
+        (4096, {"streamed": True}, [9] * 4),
+        (32768, {}, [11, 14, 11]),
     ):
-        T.annotate_pass_configs({"tl.enable_fast_math": True})
-        with T.Kernel(workers, num_workers=workers, cooperative=True) as w:
-            T.annotate_dma_only(X, Hid, Partial)
-            bf = pp.buffers(plan, w, X, Hid, Partial, c.eps, False)
-            T.annotate_layout(pp.layouts(bf, (W, Down)))
-            pp.pack_rows(bf, X, 0, Norm, 0, valid, plan.parts, plan.d, True)
-            T.sync_grid()
-            pp.gate_up(bf, W, S, 0, valid)
-            T.sync_grid()
-            pp.down_projection(bf, Down, Sc, 0, valid)
-
-    return ffn
+        parts, plan = stages.plan_qwen3(c, h, capacity, "auto", 4096, rows=1024, workers=4, profile=True, **options)
+        assert [len(st.layers) for st in parts] == split
+        assert plan.buffers["batch_x"].nbytes == 1024 * 4096 * 4
+        for st in parts:
+            assert plan.views[st.process, "hid"][2] == 1024 * 12288 * 2
+            assert plan.views[st.process, "partial"][2] == 1024 * 4096 * 4
+        assert max(plan.check()) <= plan.budget
 
 
-@pytest.mark.parametrize(("arch", "workers", "tb"), [("v79", 6, 512), ("v73", 4, 512), ("v73", 4, 1024), ("v79", 4, 1024)])
-def test_sliced_arena(arch, workers, tb):
-    c = _wide(1)
-    fn = _ffn(c, _shapes(c), tb, workers)
-    ((_, src, _, _),) = lower_kernels([(fn, [])], target={"kind": "hexagon", "mcpu": "hexagon" + arch})
-    assert src.count("tl_hexagon_hmx_gemm_int_requant<") == 6
-    worker = int(re.search(r"tl_vtcm_worker_arenas\((\d+)u,", src)[1])
-    assert worker * workers + 2 * tb * (2048 + 4) <= 8 << 20
+def _peak(got, expected, tolerance):
+    error = float((got - expected).abs().max() / expected.abs().max().clamp_min(1e-8))
+    assert error <= tolerance, error
+
+
+def _append(d, prefix, prompt):
+    # Poison the physical tail and check every untouched key and value.
+    d.reset()
+    for st in d.stages:
+        for buf in st.kv:
+            buf.write(torch.full((buf.nbytes // 2,), float("nan"), dtype=torch.float16))
+    d.run(prefix, 0, len(prefix), len(prefix))
+    before = d.kv_positions(d.max_pos)
+    d.prefill(prompt, len(prefix))
+    end = len(prefix) + len(prompt)
+    after = d.kv_positions(d.max_pos)
+    cache = []
+    for old, new in zip(before, after, strict=True):
+        for a, b in zip(old[:2], new[:2], strict=True):
+            assert torch.equal(a[:, : len(prefix)], b[:, : len(prefix)])
+            assert torch.isnan(b[:, end:]).all()
+            assert torch.isfinite(b[:, :end]).all()
+            cache.append(b[:, :end])
+    rows = (len(prompt) - 1) % d.prefill_rows + 1
+    x = torch.frombuffer(bytearray(d.batch_x.read(rows * d.c.dim * 4)), dtype=torch.float32).reshape(rows, d.c.dim)
+    return x, cache
+
+
+@device
+def test_staged_prefill_device(tmp_path):
+    from decode import Decoder
+    from tilelang.backend.target import determine_target
+    from tilelang.hexagon.target import hexagon_arch
+
+    c, w, q = tiny_qwen3(vocab=1409, layers=3)
+    path = str(tmp_path / "tiny.bundle")
+    bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+    prefix = [11, 23, 19]
+    prompt = [7, 1408, 11, 1053]
+    arch = hexagon_arch(determine_target("hexagon", return_object=True))
+    ref = quantize.StreamedW8A8Model(path, arch=arch)
+    state = ref.new_state()
+    for token in prefix:
+        ref.decode(token, state)
+    expected = ref.run(torch.tensor(prompt), state)
+    # Four distinct greedy IDs with a clear top-two margin on both targets.
+    last = 40
+    reference = [last]
+    for _ in range(4):
+        reference.append(int(ref.decode(reference[-1], state).argmax()))
+    options = [{"processes": 1}, {"processes": 2}, {"processes": 3}]
+    if arch == "v79":
+        options.append({"streamed": True})
+    if os.environ.get("TL_HEXAGON_DOMAINS") == "3,4":
+        options.append({"domains": [3, 4]})
+    baseline = None
+    for placement in options:
+        d = Decoder(path, max_pos=1536, max_tokens=1536, prefill_rows=512, **placement)
+        try:
+            end = len(prefix + prompt)
+            forced = prefix + prompt + [last]
+            ids, _ = d.run(forced, 0, end + 4, len(forced))
+            x, cache = _append(d, prefix, prompt)
+            continuation, logits = d.run([last], end, 4, 1)
+            assert continuation == ids[end:] == reference
+            _peak(x, expected, 0.06)
+            for got, want in zip(cache, [v for pair in zip(state.k, state.v) for v in pair], strict=True):
+                _peak(got, want[:, :end], 0.035)
+            tensors = [x, logits, *cache]
+            if baseline is None:
+                baseline = tensors
+            else:
+                for a, b in zip(tensors, baseline, strict=True):
+                    assert torch.equal(a, b), placement
+            if placement == options[0]:
+                for n in (1, 127, 128, 129, 511, 512, 513, 1023, 1024, 1025, 1533):
+                    tokens = [i % c.vocab for i in range(n)]
+                    tail, whole = _append(d, prefix, tokens)
+                    if n == 513:
+                        _append(d, prefix, tokens[:512])
+                        d.prefill(tokens[512:], len(prefix) + 512)
+                        split = [buf for k, v, _ in d.kv_positions(len(prefix) + n) for buf in (k, v)]
+                        assert all(torch.equal(a, b) for a, b in zip(whole, split, strict=True))
+                        assert d.batch_x.read(c.dim * 4) == tail.numpy().tobytes()
+        finally:
+            d.close()
+
+
+@device
+def test_exact_width_prefill_device(tmp_path):
+    from test_tilelang_hexagon_qwen3_decode import _write_model
+    from decode import Decoder
+    from prefill_int8 import PHASES, COUNTERS
+    from tilelang.backend.target import determine_target
+    from tilelang.hexagon.target import hexagon_arch
+
+    path = str(tmp_path / "exact.bundle")
+    c, _ = _write_model(path, True)
+    arch = hexagon_arch(determine_target("hexagon", return_object=True))
+    ref = quantize.StreamedW8A8Model(path, arch=arch)
+    for rows, workers in [(512, 4), (1024, 4)] + ([(512, 6)] if arch == "v79" else []):
+        d = Decoder(path, max_pos=1536, max_tokens=1536, prefill_rows=rows, prefill_workers=workers, profile_prefill=True)
+        try:
+            prompt = torch.arange(rows + 1) % c.vocab
+            d.prefill(prompt.tolist())
+            phases, counts = d.prefill_profile(len(prompt), details=True)
+            assert (phases > 0).all()
+            for batch, valid in enumerate((rows, 1)):
+                gate = counts[batch, 0, :, PHASES.index("gate/up")].sum(0)
+                assert gate[COUNTERS.index("FP32 chunks")] == -(-valid // 128) * 2 * (c.ff // 64)
+                assert gate[COUNTERS.index("FP16 chunks")] == 0
+                for i, name in enumerate(PHASES):
+                    counters = {k: int(v) for k, v in zip(COUNTERS, counts[batch, 0, :, i].sum(0), strict=True) if v}
+                    print(rows, workers, batch, name, int(phases[batch, 0, :, i].max()), counters)
+            x = torch.frombuffer(bytearray(d.batch_x.read(c.dim * 4)), dtype=torch.float32)
+            expected = ref.run(prompt, ref.new_state())
+            _peak(x, expected[-1], 0.06)
+        finally:
+            d.close()

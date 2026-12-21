@@ -5,7 +5,7 @@ v79 cDSP, every operation a TileLang kernel, at batch 1. LFM3-1.7B
 (`LiquidAI/LFM3-1.7B`) runs unquantized
 ([#179](https://github.com/xwhzz/tilelang-hexagon/issues/179)): its reference,
 its fp16 bundle, its decode and its prefill are here (see [LFM3](#lfm3)). The
-[Qwen3 decode](#qwen3-decode) section covers its Q4 stage kernel. The other
+[Qwen3](#qwen3) section covers its Q4 stages. The other
 sections are LFM2's.
 
 The kernels yield the DSP's compute resources at cooperative checkpoints by
@@ -17,13 +17,14 @@ measured with.
 | File | |
 |---|---|
 | `model.py` | The PyTorch reference for LFM2, LFM3 and Qwen3 with explicit decode state. |
-| `quantize.py` | GPTQ for LFM2, RTN bundle packing and the streamed Qwen3 decode reference. |
+| `quantize.py` | GPTQ for LFM2, RTN bundle packing and streamed Qwen3 decode and prefill references. |
 | `convert.py` | The fp16 bundle of an LFM2 or LFM3 checkpoint: its projections in HMX's Crouton tiles. |
 | `bundle.py` | The bundle file: one header and every tensor the kernels read, in their layouts. |
 | `stream.py` | The weight streams of the kernels (4-bit panels or fp16 Crouton tiles), and the decode's w4a16 GEMV blocks. |
 | `decode.py` | LFM2's Q4 decode kernel and the `Decoder` interface for all three models. |
 | `decode_fp16.py` | The fp16 decode kernel for LFM2 and LFM3, one token per call and one kernel per stage. |
 | `stages.py` | Layer placement, buffer planning and execution for fp16 and Qwen3 Q4. |
+| `prefill_qwen3.py` | Sliced Q4 panels, W8A8 HMX and grouped flash attention for Qwen3. |
 | `decode_qwen3.py` | Qwen3 Q4 decode with fp16 tiled KV, one token per stage call. |
 | `prefill_fp16.py` | The fp16 bundle's prefill kernel: a chunk of 256 rows of a prompt a call, on HMX, a kernel for each stage of the layers. |
 | `prefill_int8.py` | The default prefill of a group-64 Q4 bundle: token batches of a prompt through W8A8 GEMMs on HMX, layer by layer, in one call. |
@@ -37,19 +38,27 @@ measured with.
 | `tiny.py` | Small random LFM2, LFM3 and Qwen3 models for tests. |
 | `OPTIMIZATION.md` | How the decode and the prefill got fast: each step's measured gain, what did not help, where the time goes, and what is left. |
 
-## Qwen3 decode
+## Qwen3
 
-`Decoder` runs an untied Qwen3 Q4 bundle through the decode kernel one token
-at a time, including the prompt. Leave `prefill_rows` automatic or set it to
-`None`. The host can use a header copy when the device has the full bundle.
+`Decoder` prefills an untied Qwen3 Q4 bundle in batches of 512 tokens by
+default. Generation leaves the last prompt token for decode. Both kernels
+use the same fp16 tiled KV, including after an unaligned prefix. The host
+can use a header copy when the device has the full bundle.
 
     python generate.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B \
         --prompt "Why is the sky blue?" --no-think --show-ids --max-new 32
-    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 0 --tg 128 --streamed
+    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024 --tg 0 --processes 2
+    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024 --tg 0 --prefill-rows 1024 --profile-prefill
+    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 0 --tg 128 --streamed --prefill-rows none
     python ppl.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B --text wikitext2_test.txt --windows 1
 
-All three commands take the same placement options. Each token passes
-through the stages in strict order before the next token starts.
+Qwen3 W8A8 uses six workers on v79 and four on v73. Use `--workers 4`
+for a smaller grid on v79. A 1024-row batch uses four workers on either
+target. To run prompts through decode, pass `--no-w8a8` or set
+`prefill_rows=None` in Python. `ppl.py` always scores with forced decode.
+
+Each pipeline step passes one batch or one decode token through the
+stages in order. The placement options apply to both kernels.
 
 - By default the planner uses the fewest processes that fit the context,
   with one resident stage each. For Qwen3-8B this gives 18/18 layers at
@@ -64,7 +73,8 @@ through the stages in strict order before the next token starts.
 - `--tensor-parallel` runs a single gang stage on SA8650 domains 3 and 4.
   Each cDSP holds half the output rows of every projection, half the KV
   heads with their query groups, and half the padded vocabulary for both
-  embedding and classification. The two processes run each token together.
+  embedding and classification. The two processes run each token together,
+  including the prompt. For W8A8 prefill on both cDSPs, use `--domains 3,4`.
   Use a 4096-position context for Qwen3-8B. Both halves stay resident, so
   a 32K cache exceeds the per-process budget.
 
@@ -73,11 +83,30 @@ In Python, pass `processes=2`, `domains=[3, 4]`, `streamed=True` or `tensor_para
 Qwen3 has no initial BOS. The generation benchmark starts from token 0.
 Perplexity scores tokens 1 through 1023 in each 1024-token text window.
 
+The first prefill stage embeds. All stages read and update a shared DMA-only
+fp32 residual `[tb, dim]`. The last stage stops there. Each worker keeps
+converted 64-channel panels across the batch. For the 8B model, each
+activation row gets two independent scales after RMSNorm. The down
+projection visits six slices in pairs and carries the fp32 sum through DDR.
+Only the final pass adds the residual. Each group of four query heads
+shares a 128-position K/V tile. `--profile-prefill` reports phase cycles
+for every batch and layer across stages.
+
+The host reference `StreamedW8A8Model` converts one layer at a time and
+uses the SDK simulator for binary16 math tables. The Qwen3 kernel and
+reference both zero the subnormal tail of sigmoid so that a very negative
+gate cannot amplify the fast sigmoid's minimum output.
+
+    python quantize.py --model Qwen3-8B --eval qwen3.bundle \
+        --text wikitext2_test.txt --windows 1 --w8a8 --arch v79
+
 `decode.make_decode(c, shapes, max_pos, max_tokens, layers)` selects the
 Qwen3 kernel for untied Q4 bundles with full attention and 128-wide heads.
 Pass the whole bundle's tensor shapes and a contiguous layer range. Omitting
 the range builds a single stage for all layers. `stages.open_qwen3`
-binds one kernel per role (first, middle, last or single) for `Session.pipeline`.
+binds one decode kernel per role (first, middle, last or single) for
+`Session.pipeline`. Prefill stages with the same role and layer count
+share a kernel. Decode can also share a role across different lengths.
 All FULL layers in a stage run in one loop. Each worker prefetches the next
 layer's QKV blocks while finishing the current layer, switching to the head
 on the last layer of the last stage.
