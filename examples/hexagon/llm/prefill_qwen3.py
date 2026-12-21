@@ -252,15 +252,14 @@ def gate_chunk(bf, row, col):
     if bf.profile:
         bf.cycles[FALLBACK_CHUNKS] += T.int64(1)
     start(bf, 2)
-    for i in T.serial(R, annotations={"hexagon.unroll_count": 2, OUTLINE: 1}):
-        for j in T.Parallel(B):
-            g = T.Cast("float16", pair_sum(bf, row, 0, i, j))
-            u = T.Cast("float16", pair_sum(bf, row, 1, i, j))
-            # The fast half sigmoid floors large negative inputs at
-            # 2**-14. Qwen3 has gates near -100 paired with large up
-            # values. Flush the subnormal sigmoid tail before multiplying.
-            sig = T.if_then_else(g < T.float16(SIGMOID_MIN_INPUT), T.float16(0), T.sigmoid(g))
-            out[i, j] = (g * sig) * u
+    for i, j in T.Parallel(R, B, annotations={OUTLINE: 1}):
+        g = T.Cast("float16", pair_sum(bf, row, 0, i, j))
+        u = T.Cast("float16", pair_sum(bf, row, 1, i, j))
+        # The fast half sigmoid floors large negative inputs at
+        # 2**-14. Qwen3 has gates near -100 paired with large up
+        # values. Flush the subnormal sigmoid tail before multiplying.
+        sig = T.if_then_else(g < T.float16(SIGMOID_MIN_INPUT), T.float16(0), T.sigmoid(g))
+        out[i, j] = (g * sig) * u
     finish(bf, 2, GATE_MAP)
     store_hidden(bf, out, row, bf.f_col + col, R)
 
