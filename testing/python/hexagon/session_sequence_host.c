@@ -12,12 +12,18 @@ static int test_pthread_join(pthread_t, void **);
 #undef pthread_join
 #include <assert.h>
 
+#define TRACE(...)                                                             \
+  do {                                                                         \
+    if (getenv("TL_TEST_TRACE"))                                               \
+      fprintf(stderr, __VA_ARGS__);                                            \
+  } while (0)
+
 struct allocation {
   uint8_t *host, *dsp[MAX_PROCESSES], *valid[MAX_PROCESSES],
       *dirty[MAX_PROCESSES];
   size_t size, lines;
   int fd;
-  int delayed[MAX_PROCESSES];
+  int mapped[MAX_PROCESSES], delayed[MAX_PROCESSES];
 };
 static struct allocation memory[1024];
 static int next_fd = 100, runs, acquires, releases, lease, sync_failure;
@@ -79,6 +85,7 @@ void rpcmem_free(void *p) {
     if (memory[i].host == p) {
       free(memory[i].host);
       for (int p = 0; p < MAX_PROCESSES; ++p) {
+        assert(!memory[i].mapped[p]);
         free(memory[i].dsp[p]);
         free(memory[i].valid[p]);
         free(memory[i].dirty[p]);
@@ -88,27 +95,42 @@ void rpcmem_free(void *p) {
     }
   assert(!p);
 }
+static int process_for(int domain_id) {
+  for (int i = 0; i < g_processes; ++i)
+    if (g_domains[i] == domain_id)
+      return i;
+  abort();
+}
 int fastrpc_mmap(int d, int fd, void *p, int offset, uint64_t n, int flags) {
-  if (flags == FASTRPC_MAP_FD_DELAYED) {
-    struct allocation *m = by_fd(fd);
-    assert(m && m->host == p && m->size == n && !offset);
-    m->delayed[d >> 16] = 1;
-  }
+  int i = process_for(d);
+  struct allocation *m = by_fd(fd);
+  assert(m && m->host == p && m->size == n && !offset && !m->mapped[i]);
+  if (fd == g_turn_fd && i == 1 && getenv("TL_TEST_FAIL_TURN_MAP"))
+    return -1;
+  TRACE("map %d %d %d\n", fd, d, flags);
+  m->mapped[i] = 1;
+  m->delayed[i] = flags == FASTRPC_MAP_FD_DELAYED;
   return 0;
 }
 int fastrpc_munmap(int d, int fd, void *p, uint64_t n) {
   assert(by_fd(fd)->host == p && by_fd(fd)->size == n);
-  assert(by_fd(fd)->delayed[d >> 16] != 2);
+  int i = process_for(d);
+  assert(by_fd(fd)->mapped[i] && by_fd(fd)->delayed[i] != 2);
+  TRACE("unmap %d %d\n", fd, d);
+  by_fd(fd)->mapped[i] = 0;
   return 0;
 }
 int seq_test_open(const char *uri, remote_handle64 *h) {
-  (void)uri;
   static int opened;
+  if (getenv("TL_TEST_FAIL_OPEN") &&
+      opened == atoi(getenv("TL_TEST_FAIL_OPEN")))
+    return AEE_EBADPARM;
+  TRACE("open %s\n", uri);
   *h = (remote_handle64)opened++;
   return 0;
 }
 int seq_test_close(remote_handle64 h) {
-  (void)h;
+  TRACE("close %d\n", (int)h);
   assert(!lease && acquires == releases);
   assert(threads_created == threads_joined);
   for (int i = 0; i < 1024; ++i)
@@ -117,7 +139,8 @@ int seq_test_close(remote_handle64 h) {
 }
 int seq_test_release(remote_handle64 h, int32_t fd) {
   struct allocation *m = by_fd(fd);
-  if (m && m->delayed[h]) {
+  assert(m && m->mapped[h]);
+  if (m->delayed[h]) {
     assert(m->delayed[h] == 2);
     m->delayed[h] = 0;
   }
@@ -137,9 +160,12 @@ int seq_test_stream(remote_handle64 h, int32_t fd, uint32_t bytes,
 // turn loop, helper synchronization and temporary address lifetime.
 int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
                     int32_t steps, int32_t total, int32_t turn, uint32_t budget,
-                    int32_t prefetch) {
-  assert(steps >= 0 && budget > 0 && (prefetch == 0 || prefetch == 1));
+                    int32_t flags) {
+  assert(steps >= 0 && budget > 0);
+  assert((flags & ~1) == (g_multiple_domains && turn >= 0 ? 2 : 0));
   assert(turn == -1 || turn == g_turn_fd);
+  if (getenv("TL_TEST_TURN_TIMEOUT"))
+    return h == 0 ? 0x10ff : 0x10fd; // peer gave up, waiter timed out
   __atomic_add_fetch(&pipeline_calls, 1, __ATOMIC_SEQ_CST);
   int last = -1;
   for (int i = 0; i < words;) {
@@ -147,7 +173,7 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
     assert(s[0] > last && s[0] < total && s[2] == 2);
     last = s[0];
     struct allocation *m = by_fd(s[4]);
-    assert(m && m->delayed[h] == (s[3] == 6 ? 2 : 0));
+    assert(m && m->mapped[h] && m->delayed[h] == (s[3] == 6 ? 2 : 0));
     assert(s[6] == 3 || s[6] == 4);
     if (s[1] == 1)
       return AEE_EBADPARM;
@@ -171,7 +197,9 @@ int seq_test_sync(remote_handle64 h, int32_t fd, uint32_t off, uint32_t size,
   if (sync_failure && --sync_failure == 0)
     return (int)0x80000073u;
   struct allocation *m = by_fd(fd);
-  if (m && m->delayed[h]) {
+  assert(m && m->mapped[h]);
+  TRACE("sync %d %d %d\n", fd, p, writeback);
+  if (m->delayed[h]) {
     assert(m->delayed[h] == 2 && !writeback);
     assert(off <= m->size && size <= m->size - off);
     return AEE_SUCCESS;
@@ -205,7 +233,7 @@ int seq_test_run(remote_handle64 h, int32_t kernel, const int32_t *args, int n,
   lease = 1;
   ++acquires;
   struct allocation *m = by_fd(args[1]);
-  assert(m && args[0] == 0);
+  assert(m && m->mapped[h] && args[0] == 0);
   size_t offset = (uint32_t)args[2];
   load_line(m, p, offset / 128);
   int32_t *values = (int32_t *)(m->dsp[p] + offset);
@@ -265,7 +293,6 @@ int seq_test_pipeline(remote_handle64 h, int32_t kernel, const int32_t *args,
   return steps == 0 ? AEE_SUCCESS : AEE_EBADPARM;
 }
 int seq_test_worker_capacity(remote_handle64 h, int32_t *workers) {
-  (void)h;
-  *workers = 1;
+  *workers = 1 + (int)h;
   return AEE_SUCCESS;
 }

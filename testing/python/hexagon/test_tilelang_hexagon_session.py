@@ -848,8 +848,8 @@ def test_the_skel_and_agent_report_the_dsp_worker_capacity():
     body = dsp[dsp.index("AEEResult tl_session_x_worker_capacity(") :]
     assert "*workers = tl_num_workers();" in body[: body.index("}")]
     agent = session.gen_agent("tl_session_x")
-    handler = agent[agent.index(f"if (op == {session._OP_WORKER_CAPACITY})") :]
-    assert "tl_session_x_worker_capacity(g_handles[0], &workers)" in handler[: handler.index("write_full")]
+    handler = agent[agent.index(f"if (op == {session._OP_WORKER_CAPACITY} || op == {session._OP_PROCESS_CAPACITY})") :]
+    assert "tl_session_x_worker_capacity(g_handles[p], &workers)" in handler[: handler.index("write_full")]
     assert session._OP_WORKER_CAPACITY not in {session._OP_PIPELINE, session.sequence.OP_SEQUENCE}
 
 
@@ -857,7 +857,8 @@ def test_the_skel_and_agent_report_the_dsp_worker_capacity():
 def test_a_session_asks_its_worker_capacity_once(reported):
     sent = []
     instance = session.Session.__new__(session.Session)
-    instance._closed, instance._holds_device, instance._worker_capacity = False, False, None
+    instance._closed, instance._holds_device = False, False
+    instance.processes, instance._capacities = 1, {}
     instance._sock = SimpleNamespace(sendall=sent.append, recv=lambda n: struct.pack("<i", reported)[:n])
     if reported < 1:
         instance.close = lambda: None
@@ -975,8 +976,8 @@ def test_session_agent_maps_a_buffer_into_the_processes_it_names():
     # domain.
     assert "remote_session_control(FASTRPC_RESERVE_NEW_SESSION" in agent
     linux = agent[agent.index("#ifndef __ANDROID__") : agent.index("#else", agent.index("#ifndef __ANDROID__"))]
-    assert '"%s%s&_session=%d", tl_session_x_URI, d->uri, p' in linux
-    assert "mapped = domain_id | p << 16;" in linux
+    assert '"%s%s&_session=%d", tl_session_x_URI, d->uri, session' in linux
+    assert "mapped = domain_id | session << 16;" in linux
     assert "g_domains[p] = mapped;" in agent
     assert "fastrpc_mmap(g_domains[q], fd, p, 0, size, FASTRPC_MAP_FD)" in agent
     # A host access syncs the lines every process caches.
@@ -1088,8 +1089,10 @@ def _start(monkeypatch, agent, domain=3):
     monkeypatch.setattr(session, "socket", SimpleNamespace(create_connection=lambda *args, **kwargs: sock, IPPROTO_TCP=0, TCP_NODELAY=0))
     s = session.Session.__new__(session.Session)
     s._conn, s._closed, s._holds_device = _LocalAgent(agent), False, False
-    s._device_dir, s._domain = "/tmp/session", domain
-    s.processes = 1
+    s._device_dir = "/tmp/session"
+    s._domains = (domain,) if isinstance(domain, int) else domain
+    s.processes = len(s.domains)
+    s._multiple_domains = len(set(s.domains)) > 1
     s._artifacts = SimpleNamespace(dsp_skel="skel.so", agent_exe="agent")
     try:
         s._start(5.0)
@@ -1104,11 +1107,11 @@ def test_a_session_reports_what_its_agent_printed_when_it_exits(monkeypatch):
         _start(monkeypatch, "echo 'cannot load the skel'; exit 3")
 
 
-@pytest.mark.parametrize("domain", [3, 4])
-def test_a_session_starts_its_agent_on_its_domain(monkeypatch, domain):
-    s = _start(monkeypatch, "echo 'AGENT_READY port=1'; sleep 30", domain)
-    assert s.domain == domain
-    assert s._conn.args[2] == str(domain)
+@pytest.mark.parametrize(("placement", "argument"), [((3,), "3"), ((4,), "4"), ((4, 4), "4"), ((4, 3, 4), "4,3,4")])
+def test_a_session_starts_its_agent_on_its_domain(monkeypatch, placement, argument):
+    s = _start(monkeypatch, "echo 'AGENT_READY port=1'; exec sleep 30", placement)
+    assert s.domain == placement[0]
+    assert s._conn.args == ["0", str(len(placement)), argument, "5000"]
     s._proc.kill()
     s._broken = True
     s.close()
@@ -1398,6 +1401,29 @@ def test_an_invalid_session_domain_fails_before_build(monkeypatch, domain):
         session.Session.of_lowered([], domain=domain)
 
 
+@pytest.mark.parametrize("constructor", [session.Session, session.Session.of_lowered])
+def test_domain_placement_before_build(monkeypatch, constructor):
+    monkeypatch.setenv("TILELANG_HEXAGON_HLOS", "linux")
+    monkeypatch.setenv("TILELANG_HEXAGON_DOMAIN", "4")
+    monkeypatch.setattr(session.Session, "_open", lambda self, *args: setattr(self, "_domains", args[6]))
+    assert constructor([], processes=2).domains == (4, 4)
+    assert constructor([], processes=2, domain=3).domains == (3, 3)
+    domains = [3, 4] * 4
+    s = constructor([], processes=8, domains=domains)
+    domains[0] = 4
+    assert s.domain == 3 and s.domains == (3, 4) * 4
+    with pytest.raises(ValueError, match="either domain or domains"):
+        constructor([], processes=2, domain=3, domains=[3, 4])
+    with pytest.raises(ValueError, match="per domain"):
+        constructor([], processes=6, domains=[3] * 5 + [4])
+    for bad in ([], [3], [3, 4, 4], "34", [3, False], [3, -1], [4, 1 << 31], [0, 4]):
+        with pytest.raises(ValueError):
+            constructor([], processes=2, domains=bad)
+    monkeypatch.setenv("TILELANG_HEXAGON_HLOS", "android")
+    with pytest.raises(NotImplementedError, match="default cDSP"):
+        constructor([], processes=2, domains=[3, 4])
+
+
 # The FastRPC domains of the device's cDSPs, "3,4" on an SA8650.
 DOMAINS = [int(d) for d in os.environ.get("TL_HEXAGON_DOMAINS", str(domain_id())).split(",")]
 
@@ -1489,6 +1515,32 @@ def _wire_session(sock):
     instance._buffer_generations = {0: 1}
     instance.kernels = [session.SessionKernel(instance, 0, "empty", [], [])]
     return instance, session.DeviceBuffer(instance, 0, 128, _allocation=allocation)
+
+
+def test_mixed_domain_requests_use_logical_process_ids():
+    sock = _WireSocket(reply=struct.pack("<4i", 6, 0, 4, 1) + bytes(1))
+    s, _ = _wire_session(sock)
+    s._domains, s._multiple_domains, s.processes = (4, 3), True, 2
+    s._capacities = {}
+    for invalid in (-1, 2, True, 1.0):
+        with pytest.raises(ValueError):
+            s.worker_capacity_for(invalid)
+    assert s.worker_capacity == 6
+    with pytest.raises(RuntimeError, match="process 1"):
+        s.worker_capacity_for(1)
+    assert s.worker_capacities == (6, 4)
+    assert s.worker_capacity_for(1) == 4
+    s.buffer(128, processes=[1])
+    k = s.kernels[0]
+    s.pipeline([(k, 1, []), (k, 0, [])], 3)
+    assert sock.sent == [
+        bytes([11]),
+        struct.pack("<Bi", 14, 1),
+        struct.pack("<Bi", 14, 1),
+        struct.pack("<BQI", 3, 128, 2),
+        struct.pack("<BiiiIi10i", 13, 2, 3, 2, s.streamed_budget, 1, 1, 3, 0, 0, 0, 0, 3, 1, 0, 0),
+    ]
+    s.close()
 
 
 def test_resident_allocation_run_and_pipeline_keep_original_frames():

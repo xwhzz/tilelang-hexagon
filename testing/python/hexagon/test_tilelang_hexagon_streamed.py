@@ -69,6 +69,10 @@ int load_layer(uint8_t* src) {
 
 def test_streamed_project_builds_offline(tmp_path):
     """Run once per configured SDK/HLOS pair, with no device transport."""
+    _build_offline(tmp_path, _kernels())
+
+
+def _build_offline(tmp_path, lowered):
     from tilelang.hexagon.runtime.build import build_cmake_fastrpc
     from tilelang.hexagon.runtime.env import HexagonSDK, HexagonEnvError
     from tilelang.hexagon.runtime.linux_build import validate_dsp_artifact
@@ -79,7 +83,7 @@ def test_streamed_project_builds_offline(tmp_path):
         sdk = HexagonSDK().validate()
     except HexagonEnvError as exc:
         pytest.skip(str(exc))
-    kernels = [(name, src, fastrpc._plan(params, [])) for name, src, params, _ in _kernels()]
+    kernels = [(name, src, fastrpc._plan(params, [])) for name, src, params, _ in lowered]
     project, iface = session.write_project(str(tmp_path), kernels)
     # The SDK can launch Ninja directly, bypassing CMAKE_BUILD_PARALLEL_LEVEL.
     cmake = tmp_path / "CMakeLists.txt"
@@ -183,7 +187,9 @@ def test_stage_mapper_on_host(tmp_path, arch):
     dispatch = skel[skel.index(fastrpc.RUN_KERNEL) : skel.index("// The DSP address")]
     scheduling = skel[skel.index("#define TL_STAGE_PARAMS") : skel.index("#ifdef __cplusplus", skel.index("#define TL_STAGE_PARAMS"))]
     source = tmp_path / "stream.cc"
-    source.write_text(harness.read_text().replace("// GENERATED_STREAM", dispatch + scheduling))
+    wait = skel[skel.index("#define TL_TURN_SPINS") : skel.index("#define TL_STAGE_PARAMS")]
+    wait = wait.replace("tl_turn_wait(", "test_wait(").replace('asm volatile("pause(#255)")', "(void)0")
+    source.write_text(harness.read_text().replace("// GENERATED_WAIT", wait).replace("// GENERATED_STREAM", dispatch + scheduling))
     exe = tmp_path / "stream"
     subprocess.run(
         [
@@ -204,7 +210,21 @@ def test_stage_mapper_on_host(tmp_path, arch):
         timeout=30,
     )
     for mode in ("inline", "ahead"):
-        for fault in ("none", "single", "first", "next", "kernel", "budget", "take", "cache", "invalidate", "unmap", "peer", "create"):
+        for fault in (
+            "none",
+            "single",
+            "first",
+            "next",
+            "kernel",
+            "budget",
+            "take",
+            "cache",
+            "invalidate",
+            "unmap",
+            "peer",
+            "timeout",
+            "create",
+        ):
             if mode == "inline" and fault == "create":
                 continue
             subprocess.run([str(exe), mode, fault], check=True, timeout=5)

@@ -1,7 +1,7 @@
-"""Device sessions: several kernels and their resident buffers in one FastRPC session.
+"""Device sessions share kernels and buffers across FastRPC processes.
 
-A :class:`Session` holds one agent process on the HLOS and one FastRPC
-session on the cDSP (one PD, one VTCM grant, one worker pool), with every
+A :class:`Session` holds one agent process on the HLOS and one or more
+DSP processes (one PD, VTCM grant and worker pool per process), with every
 kernel it was given built into one skel. Its :class:`DeviceBuffer` objects live
 in the session. By default the agent maps rpcmem into the DSP once (``fastrpc_mmap`` with
 ``FASTRPC_MAP_FD``), which kernels then reach by file descriptor, without the
@@ -17,11 +17,11 @@ int32, uint32 or float32 scalar. Its ``out_idx`` parameters come back as tensors
 
 The host writes a buffer's bytes with :meth:`DeviceBuffer.write`, or has the
 agent read them from a byte range of a file on the device
-(:meth:`DeviceBuffer.load`); the DSP first writes back and drops its copies of
-the lines written, so neither a stale copy nor a dirty line a kernel left
-survives the write.
-:meth:`DeviceBuffer.read` writes the DSP's lines back first. The buffers are
-uncached on the CPU, so the host needs no cache maintenance of its own.
+(:meth:`DeviceBuffer.load`). Each process first writes back and drops its
+resident copies of the lines written. Read-only streamed buffers invalidate
+changed lines at the next map. Writable streamed buffers flush and invalidate
+on retirement. :meth:`DeviceBuffer.read` writes resident DSP lines back first.
+Buffers are uncached on the CPU.
 
     session = Session([(prefill, [3]), (decode, [4])])
     weights = session.buffer(nbytes)
@@ -91,8 +91,12 @@ _OP_CLOSE, _OP_RUN, _OP_SHUTDOWN, _OP_ALLOC, _OP_FREE, _OP_WRITE, _OP_READ, _OP_
 # 10 is sequence.OP_SEQUENCE.
 _OP_WORKER_CAPACITY = 11
 _OP_STREAM, _OP_STAGES = 12, 13
+_OP_PROCESS_CAPACITY = 14
+_PROCESSES_PER_DOMAIN = 4
+_BOUND_TURN_WAIT = 2  # grouped RPC flags, bit zero enables prefetch
 _STREAMED = 6  # (fd, byte offset) resolved again on each use
 _MAX_SCHEDULE_WORDS = 1 << 18
+_TURN_TIMEOUT = 253  # mixed-domain stage timed out waiting for its turn
 _STREAM_ERROR = 254  # mapping state unsafe, retire the session
 _DEFAULT_STREAMED_BUDGET = 512 << 20
 
@@ -125,7 +129,7 @@ def gen_idl(iface: str) -> str:
         "   AEEResult release(in int32 fd);\n"
         "   AEEResult worker_capacity(rout int32 workers);\n"
         "   AEEResult stream(in int32 fd, in uint32 bytes, in int32 writable);\n"
-        "   AEEResult stages(in sequence<int32> schedule, in int32 steps, in int32 total, in int32 turn, in uint32 budget, in int32 prefetch);\n"
+        "   AEEResult stages(in sequence<int32> schedule, in int32 steps, in int32 total, in int32 turn, in uint32 budget, in int32 flags);\n"
         "};\n"
     )
 
@@ -252,7 +256,7 @@ def _kernel_args(plans) -> str:
 
 def _skel_headers(iface: str) -> str:
     return (
-        "#include <AEEStdErr.h>\n#include <HAP_mem.h>\n#include <qurt.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <type_traits>\n"
+        "#include <AEEStdErr.h>\n#include <HAP_mem.h>\n#include <HAP_perf.h>\n#include <qurt.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <type_traits>\n"
         f'#include "{iface}.h"\n\n' + fastrpc.SKEL_INCLUDES + "#include <tl_templates/hexagon/worker_capacity.h>\n"
     )
 
@@ -335,20 +339,28 @@ static void tl_turn_write(volatile uint32_t* t, uint32_t v) {{
 // the one that runs. 0, or nonzero when a stage failed.
 #define TL_TURN_SPINS 512
 #define TL_TURN_SLEEP_US 20
-static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* abort = nullptr) {{
-  for (int spins = 0;; ++spins) {{
+#define TL_TURN_TIMEOUT -2
+static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* abort = nullptr, bool bounded = false) {{
+  // A broken cross-cDSP handoff must not leave a PD polling indefinitely.
+  // The 19.2 MHz qtimer bounds only this wait, never a running kernel or RPC.
+  const uint64_t start = bounded ? HAP_perf_get_qtimer_count() : 0;
+  for (unsigned spins = 0;; ++spins) {{
     if (abort && tl_turn_read(abort)) return -1;
     uint32_t now = tl_turn_read(t);
     if (now == mine) return 0;
     if (now == TL_TURN_FAILED) return -1;
     if (spins < TL_TURN_SPINS)
       asm volatile("pause(#255)");
-    else
+    else {{
+      if (bounded && HAP_perf_get_qtimer_count() - start >= 30 * 19200000ULL) return TL_TURN_TIMEOUT;
       qurt_sleep(TL_TURN_SLEEP_US);
+    }}
   }}
 }}
 
 #define TL_STAGE_PARAMS {max_params}
+#define TL_BOUND_TURN_WAIT {_BOUND_TURN_WAIT}
+#define TL_STAGE_TIMEOUT {fastrpc.KERNEL_STATUS_BASE + _TURN_TIMEOUT:#x}
 #define TL_STAGE_GAVE_UP {_TURN_GAVE_UP:#x}
 #define TL_RESIDENT {_RESIDENT}
 #define TL_STREAMED {_STREAMED}
@@ -366,9 +378,9 @@ AEEResult {iface}_stream(remote_handle64 h, int32 fd, uint32 bytes, int32 writab
 }}
 
 AEEResult {iface}_stages(remote_handle64 h, const int32* schedule, int words, int32 steps, int32 total,
-                          int32 turn, uint32 budget, int32 prefetch) {{
+                          int32 turn, uint32 budget, int32 flags) {{
   (void)h;
-  return tl_session_stages(schedule, words, steps, total, turn, budget, prefetch);
+  return tl_session_stages(schedule, words, steps, total, turn, budget, flags);
 }}
 
 AEEResult {iface}_open(const char* uri, remote_handle64* h) {{
@@ -526,19 +538,52 @@ def gen_agent(iface: str, kernels=()) -> str:
 #include "dsp_capabilities_utils.h"
 #include "{iface}.h"
 
-// The session's DSP processes (user PDs), each with its own 4 GB of
-// addresses: process 0 is the default session of the domain, the others
-// further sessions of it. Android reserves them (FASTRPC_RESERVE_NEW_SESSION,
-// FASTRPC_GET_URI). The SA8650 Linux BSP's libcdsprpc has neither request; it
-// opens session s of a domain from the URI's "&_session=s" instead, and maps
-// buffers into it as the extended domain domain | s << 16
-// (get_extended_domains_id). Its PD controls take the domain itself and apply
-// to all of the domain's sessions.
-#define MAX_PROCESSES 4
+// Process indices in the protocol are independent of FastRPC's session
+// numbers, which restart at zero on each domain. Only the connection and
+// mapping layer needs to know where a process lives.
+#define PROCESSES_PER_DOMAIN {_PROCESSES_PER_DOMAIN}
+#define MAX_PROCESSES (2 * PROCESSES_PER_DOMAIN)
 static remote_handle64 g_handles[MAX_PROCESSES];
-static int g_domains[MAX_PROCESSES];
-static int g_processes;
-static int g_domain = CDSP_DOMAIN_ID;
+static int g_domains[MAX_PROCESSES];  // effective ids for mmap/munmap
+static struct {{ int domain, session; }} g_placement[MAX_PROCESSES];
+static int g_processes, g_multiple_domains;
+
+// Accept the original scalar domain argument or a comma-separated domain
+// per process. Reject a bad placement before opening the first PD.
+static int configure_processes(int count, const char* spec) {{
+  if (count < 1 || count > MAX_PROCESSES) return -1;
+  int list = spec && strchr(spec, ',');
+  for (int p = 0; p < count; ++p) {{
+    int domain_id = CDSP_DOMAIN_ID;
+    if (spec) {{
+      if (*spec < '0' || *spec > '9') return -1;
+      char* end;
+      long value = strtol(spec, &end, 10);
+      if (value < 0 || value > INT32_MAX) return -1;
+      domain_id = (int)value;
+      if (list && p + 1 < count) {{
+        if (*end != ',') return -1;
+        spec = end + 1;
+      }} else if (*end) return -1;
+    }}
+    int session = 0;
+    for (int i = 0; i < p; ++i) session += g_placement[i].domain == domain_id;
+    if (session >= PROCESSES_PER_DOMAIN) return -1;
+    g_placement[p].domain = domain_id;
+    g_placement[p].session = session;
+    if (domain_id != g_placement[0].domain) g_multiple_domains = 1;
+  }}
+  for (int p = 0; p < count; ++p) {{
+    int d = g_placement[p].domain;
+    if (!get_domain(d)) return -1;
+    if (g_multiple_domains && d != CDSP_DOMAIN_ID && d != CDSP1_DOMAIN_ID) return -1;
+#ifdef __ANDROID__
+    if (count > 1 && d != CDSP_DOMAIN_ID) return -1;
+#endif
+  }}
+  g_processes = count;
+  return 0;
+}}
 
 static int read_full(int fd, void* buf, size_t n) {{
   size_t got = 0;
@@ -568,7 +613,7 @@ static struct {{ uint8_t* ptr; int fd; uint64_t size, generation; uint32_t procs
 
 // A pipeline's turn word, which every process maps (the skel's tl_turn_wait).
 #define TURN_BYTES 4096
-static uint8_t* g_turn; static int g_turn_fd = -1;
+static uint8_t* g_turn; static int g_turn_fd = -1, g_turn_mapped;
 
 // The duration of the last run's FastRPC call.
 static int64_t g_last_run_ns;
@@ -586,13 +631,15 @@ static uint8_t* grow(uint8_t* buf, uint32_t* size, uint32_t need) {{
   return buf;
 }}
 
-// Process `p`: the default session for 0, a reserved one otherwise, with the
-// session's skel loaded.
+// Each domain's first process uses its default session. Android reserves
+// additional sessions. Linux takes the local session number in the URI and
+// extended mapping id, but PD controls still take the base domain.
 static int open_process(int p) {{
-  int domain_id = g_domain;
+  int domain_id = g_placement[p].domain;
+  int session = g_placement[p].session;
   int mapped = domain_id;  // the domain buffers map into
   char uri[512];
-  if (p == 0) {{
+  if (session == 0) {{
     domain* d = get_domain(domain_id);
     if (!d) {{ fprintf(stderr, "get_domain failed\\n"); return -1; }}
     snprintf(uri, sizeof(uri), "%s%s", {iface}_URI, d->uri);
@@ -600,10 +647,10 @@ static int open_process(int p) {{
 #ifndef __ANDROID__
     domain* d = get_domain(domain_id);
     if (!d) {{ fprintf(stderr, "get_domain failed\\n"); return -1; }}
-    snprintf(uri, sizeof(uri), "%s%s&_session=%d", {iface}_URI, d->uri, p);
-    mapped = domain_id | p << 16;
+    snprintf(uri, sizeof(uri), "%s%s&_session=%d", {iface}_URI, d->uri, session);
+    mapped = domain_id | session << 16;
 #else
-    char name[16]; snprintf(name, sizeof(name), "tl_process%d", p);
+    char name[16]; snprintf(name, sizeof(name), "tl_process%d", session);
     remote_rpc_reserve_new_session_t r; memset(&r, 0, sizeof(r));
     r.domain_name = (char*)CDSP_DOMAIN_NAME; r.domain_name_len = strlen(CDSP_DOMAIN_NAME);
     r.session_name = name; r.session_name_len = strlen(name);
@@ -629,8 +676,10 @@ static int open_turn(void) {{
   g_turn = (uint8_t*)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, TURN_BYTES);
   g_turn_fd = g_turn ? rpcmem_to_fd(g_turn) : -1;
   if (g_turn_fd < 0) return -1;
-  for (int p = 0; p < g_processes; ++p)
+  for (int p = 0; p < g_processes; ++p) {{
     if (fastrpc_mmap(g_domains[p], g_turn_fd, g_turn, 0, TURN_BYTES, FASTRPC_MAP_FD) != 0) return -1;
+    ++g_turn_mapped;
+  }}
   return 0;
 }}
 
@@ -644,7 +693,7 @@ struct stage {{
   AEEResult result;
   struct launch_gate* gate;
   // For a grouped call, args holds all this process's stages in turn order.
-  int words, prefetch, turn;
+  int words, flags, turn;
   uint32_t budget;
 }};
 static void* run_stage(void* arg) {{
@@ -655,7 +704,7 @@ static void* run_stage(void* arg) {{
   if (!run) return 0;
   if (s->words) {{
     s->result = {iface}_stages(g_handles[s->process], s->args, s->words, s->steps, s->stages,
-                                s->turn, s->budget, s->prefetch);
+                                s->turn, s->budget, s->flags);
     // A transport failure can prevent a PD from publishing its failed turn.
     // Keep a separate abort line so a completing peer cannot overwrite it.
     if (s->result && s->turn >= 0) __atomic_store_n((uint32_t*)(g_turn + 128), 1, __ATOMIC_RELEASE);
@@ -718,6 +767,10 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   if (grouped && gate.run) {{
     for (int i = 0; i < started; ++i) {{
       AEEResult e = st[i].result;
+      if ((st[i].flags & {_BOUND_TURN_WAIT}) && e == {fastrpc.KERNEL_STATUS_BASE + _TURN_TIMEOUT:#x}) {{
+        status = {_TURN_TIMEOUT};
+        break;
+      }}
       if (e && e != {_TURN_GAVE_UP:#x} &&
           !(e > {fastrpc.KERNEL_STATUS_BASE:#x} && e < {fastrpc.KERNEL_STATUS_BASE + _STREAM_ERROR:#x}))
         status = {_STREAM_ERROR};
@@ -725,7 +778,7 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   }}
   for (int i = 0; i < count; ++i) free(st[i].args);
   int rc = reply(cli, status, 0, 0);
-  return rc || (grouped && status == {_STREAM_ERROR});
+  return rc || (grouped && (status == {_STREAM_ERROR} || (status == {_TURN_TIMEOUT} && (st[0].flags & {_BOUND_TURN_WAIT}))));
 }}
 
 // Each process caches its own lines of a buffer: a host access syncs them all.
@@ -780,7 +833,7 @@ static int serve_stages(int cli) {{
     if (p < 0 || p >= g_processes || (used & (1 << p)) || n < 3 || n > {_MAX_SCHEDULE_WORDS}) goto invalid;
     used |= 1 << p;
     st[i].process = p; st[i].words = n; st[i].steps = h[1]; st[i].stages = h[2];
-    st[i].budget = h[3]; st[i].prefetch = h[4]; st[i].turn = h[0] == 1 ? -1 : g_turn_fd;
+    st[i].budget = h[3]; st[i].flags = h[4];
     st[i].args = (int32_t*)malloc(4u * n);
     if (!st[i].args || read_full(cli, st[i].args, 4u * n)) goto invalid;
   }}
@@ -810,6 +863,15 @@ static int serve_stages(int cli) {{
   }}
   for (unsigned i = 0; i < h[0]; ++i)
     if (at[i] != st[i].words) goto invalid;
+  // No shared control fd for open/close, ordinary runs or a lone participant.
+  if (h[0] > 1 && !g_turn && open_turn()) {{
+    reply(cli, {_STREAM_ERROR}, 0, 0);
+    goto invalid;
+  }}
+  for (unsigned i = 0; i < h[0]; ++i) {{
+    st[i].turn = h[0] == 1 ? -1 : g_turn_fd;
+    if (g_multiple_domains && h[0] > 1) st[i].flags |= {_BOUND_TURN_WAIT};
+  }}
   return launch_pipeline(cli, st, h[0], 1);
 invalid:
   for (unsigned i = 0; i < h[0]; ++i) free(st[i].args);
@@ -850,12 +912,14 @@ static int serve(int cli, unsigned char op, int* running) {{
     return reply(cli, status, g_outputs, status == 0 ? out_bytes : 0);
   }}
   if (op == {_OP_TIMING}) return write_full(cli, &g_last_run_ns, 8);
-  if (op == {_OP_WORKER_CAPACITY}) {{
-    // Every process of the session runs on the same DSP. 0 on failure.
-    int32_t workers = 0;
-    if ({iface}_worker_capacity(g_handles[0], &workers) != AEE_SUCCESS || workers < 1) workers = 0;
+  if (op == {_OP_WORKER_CAPACITY} || op == {_OP_PROCESS_CAPACITY}) {{
+    int32_t p = 0, workers = 0;
+    if (op == {_OP_PROCESS_CAPACITY} && read_full(cli, &p, 4)) return 1;
+    if (p < 0 || p >= g_processes || {iface}_worker_capacity(g_handles[p], &workers) != AEE_SUCCESS || workers < 1)
+      workers = 0;
     return write_full(cli, &workers, 4);
   }}
+  if (op == {_OP_PIPELINE} && g_multiple_domains) return 1; // mixed sessions use grouped schedules
   if (op == {_OP_PIPELINE}) {{
     int32_t head[2];  // stages, steps
     if (read_full(cli, head, sizeof(head)) || head[0] < 1 || head[0] > g_processes) return 1;
@@ -970,22 +1034,12 @@ static int serve(int cli, unsigned char op, int* running) {{
   return 1;
 }}
 
-int main(int argc, char** argv) {{
-  // The port to listen on, 0 for one the kernel picks, which it reports.
-  int port = (argc > 1) ? atoi(argv[1]) : 0;
-  if (argc > 3) g_domain = atoi(argv[3]);
-  int connect_timeout_ms = argc > 4 ? atoi(argv[4]) : 30000;
-  if (connect_timeout_ms <= 0) return 1;
-  g_processes = (argc > 2) ? atoi(argv[2]) : 1;
-  if (g_processes < 1 || g_processes > MAX_PROCESSES) return 1;
-  for (int p = 0; p < g_processes; ++p)
-    if (open_process(p) != 0) return 1;
-  if (open_turn() != 0) {{ fprintf(stderr, "the turn word failed\\n"); return 1; }}
+static int serve_session(int port, int connect_timeout_ms) {{
   int srv = socket(AF_INET, SOCK_STREAM, 0);
   int opt = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
   struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons((unsigned short)port);
-  if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {{ perror("bind"); return 2; }}
+  if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {{ perror("bind"); close(srv); return 2; }}
   socklen_t len = sizeof(addr);
   getsockname(srv, (struct sockaddr*)&addr, &len);
   listen(srv, 1);
@@ -1005,25 +1059,38 @@ int main(int argc, char** argv) {{
     }}
     close(cli);
   }}
+  return 0;
+}}
+
+int main(int argc, char** argv) {{
+  // The port to listen on, 0 for one the kernel picks, which it reports.
+  int port = argc > 1 ? atoi(argv[1]) : 0;
+  int connect_timeout_ms = argc > 4 ? atoi(argv[4]) : 30000;
+  if (connect_timeout_ms <= 0 || configure_processes(argc > 2 ? atoi(argv[2]) : 1, argc > 3 ? argv[3] : 0))
+    return 1;
+  int opened = 0, result = 1;
+  while (opened < g_processes && !open_process(opened)) ++opened;
+  if (opened == g_processes && (g_multiple_domains || open_turn() == 0))
+    result = serve_session(port, connect_timeout_ms);
   for (int i = 0; i < MAX_BUFFERS; ++i) free_buffer(i);
   if (g_inputs) rpcmem_free(g_inputs);
   if (g_outputs) rpcmem_free(g_outputs);
   if (g_turn) {{
-    for (int p = 0; p < g_processes; ++p) {{
+    for (int p = 0; p < g_turn_mapped; ++p) {{
       {iface}_release(g_handles[p], g_turn_fd);
       fastrpc_munmap(g_domains[p], g_turn_fd, g_turn, TURN_BYTES);
     }}
     rpcmem_free(g_turn);
   }}
   int close_status = 0;
-  for (int p = 0; p < g_processes; ++p) {{
+  for (int p = 0; p < opened; ++p) {{
     int status = {iface}_close(g_handles[p]);
     if (status) {{
       fprintf(stderr, "process %d close failed: 0x%x\\n", p, status);
       if (!close_status) close_status = status;
     }}
   }}
-  return close_status ? 1 : 0;
+  return close_status ? 1 : result;
 }}
 """
 
@@ -1303,6 +1370,12 @@ def lower_kernels(kernels, target="hexagon") -> list[tuple[str, str, list, list]
 
 @dataclass
 class _PipelineStage:
+    """One process's work at a global stage index.
+
+    Strict turns have one member per index. Group by process independently
+    of the global index so a later gang can supply several members there.
+    """
+
     index: int
     kernel: int
     process: int
@@ -1325,7 +1398,7 @@ def _stage_schedule(process: int, local: list[_PipelineStage], steps: int, budge
 
 
 class Session:
-    """Kernels sharing one FastRPC session and its resident buffers.
+    """Kernels sharing one agent and its resident buffers.
 
     A session runs on ``processes`` DSP processes (user PDs), each with its own
     4 GB of addresses, so that a model larger than one process's addresses can
@@ -1341,17 +1414,42 @@ class Session:
     their turns on the DSP. Calls on one Session must be serialized, including
     buffer operations, pipeline and run_sequence.
 
-    A session runs on one DSP, the FastRPC ``domain`` it opens. On a SoC with
-    two cDSPs (the SA8650's domains 3 and 4), a session on each runs kernels at
-    the same time: separate sessions may be called from separate threads. The
-    cDSPs share no VTCM, addresses or caches, so data passes between their
-    sessions through the host (``DeviceBuffer.read`` and ``write``)."""
+    All processes use ``domain`` by default. On the SA8650 Linux BSP,
+    ``domains=[3, 4]`` places two processes on separate cDSPs in one agent.
+    Pipeline stages still take strict turns. To run independent kernels
+    concurrently, use separate Sessions from separate threads."""
 
     streamed_budget = _DEFAULT_STREAMED_BUDGET
     prefetch = True
+    _multiple_domains = False
 
-    # The processes one agent can open: a v79 opens 4.
-    MAX_PROCESSES = 4
+    # This limit applies independently to each FastRPC domain.
+    MAX_PROCESSES = _PROCESSES_PER_DOMAIN
+
+    @classmethod
+    def _placement(cls, processes, domain, domains) -> tuple[int, ...]:
+        """Resolve and validate placement before lowering or building."""
+        from .config import check_domain, domain_id, hlos
+
+        if isinstance(processes, bool) or not isinstance(processes, int) or not 1 <= processes <= 2 * cls.MAX_PROCESSES:
+            raise ValueError(f"a session runs on 1 to {cls.MAX_PROCESSES} DSP processes per domain, got {processes}")
+        if domains is None:
+            placement = (domain_id() if domain is None else check_domain(domain),) * processes
+        else:
+            if domain is not None:
+                raise ValueError("specify either domain or domains")
+            if not isinstance(domains, (list, tuple)) or len(domains) != processes:
+                raise ValueError(f"domains must list one domain per process, expected {processes}")
+            placement = tuple(check_domain(d, f"domains[{p}]") for p, d in enumerate(domains))
+        unique = set(placement)
+        for d in unique:
+            if placement.count(d) > cls.MAX_PROCESSES:
+                raise ValueError(f"a session runs on 1 to {cls.MAX_PROCESSES} DSP processes per domain, got {placement.count(d)} on {d}")
+        if len(unique) > 1 and unique != {3, 4}:
+            raise ValueError("multi-domain sessions require cDSP domains 3 and 4")
+        if processes > 1 and hlos() == "android" and unique != {3}:
+            raise NotImplementedError("multiple DSP processes on Android require the default cDSP domain")
+        return placement
 
     # In a pipeline stage's arguments, the step's index.
     STEP = _Step()
@@ -1366,6 +1464,7 @@ class Session:
         ready_timeout: float = 30.0,
         processes: int = 1,
         domain: int | None = None,
+        domains: Sequence[int] | None = None,
         isolate_imports: bool = False,
         streamed_budget: int = _DEFAULT_STREAMED_BUDGET,
         prefetch: bool = True,
@@ -1374,12 +1473,15 @@ class Session:
         the DSP the target names, which ``processes`` DSP processes load.
         ``domain`` is the FastRPC domain of the DSP the session runs on (3 for
         cDSP0, 4 for cDSP1), ``TILELANG_HEXAGON_DOMAIN`` when None.
+        Alternatively, ``domains`` lists one domain per process. Each domain
+        has its own session numbering, starting at zero.
         ``streamed_budget`` caps simultaneously mapped streamed bytes per
         process (default 512 MiB), excluding resident buffers. ``prefetch``
         lets a QuRT helper map one local stage ahead."""
         from tilelang.backend.target import determine_target
         from tilelang.hexagon.target import hexagon_arch
 
+        placement = self._placement(processes, domain, domains)
         target = determine_target(target, return_object=True)
         self._open(
             lower_kernels(kernels, target),
@@ -1388,8 +1490,7 @@ class Session:
             serial,
             verbose,
             ready_timeout,
-            processes,
-            domain,
+            placement,
             isolate_imports,
             streamed_budget,
             prefetch,
@@ -1407,6 +1508,7 @@ class Session:
         ready_timeout: float = 30.0,
         processes: int = 1,
         domain: int | None = None,
+        domains: Sequence[int] | None = None,
         isolate_imports: bool = False,
         streamed_budget: int = _DEFAULT_STREAMED_BUDGET,
         prefetch: bool = True,
@@ -1415,7 +1517,8 @@ class Session:
         out_idx) each as :func:`lower_kernels` gives them: a compiled kernel
         (tilelang.compile) is a session of one."""
         session = cls.__new__(cls)
-        session._open(lowered, sdk, dsp_arch, serial, verbose, ready_timeout, processes, domain, isolate_imports, streamed_budget, prefetch)
+        placement = cls._placement(processes, domain, domains)
+        session._open(lowered, sdk, dsp_arch, serial, verbose, ready_timeout, placement, isolate_imports, streamed_budget, prefetch)
         return session
 
     def _open(
@@ -1426,38 +1529,32 @@ class Session:
         serial: str | None,
         verbose: bool,
         ready_timeout: float,
-        processes: int,
-        domain: int | None = None,
+        placement: tuple[int, ...],
         isolate_imports: bool = False,
         streamed_budget: int = _DEFAULT_STREAMED_BUDGET,
         prefetch: bool = True,
     ) -> None:
         from .build import build_cmake_fastrpc
-        from .config import check_domain, device_serial, domain_id, hlos, remote_dir
+        from .config import device_serial, hlos, remote_dir
         from .device import AdbConnection
         from .env import HexagonSDK
 
         self._closed = True
         self._allocations = {}
-        self._worker_capacity = None
+        self._capacities = {}
         self._buffer_generations = {}
         ready_timeout = _timeout_seconds(ready_timeout, "ready_timeout")
         if ready_timeout > ((1 << 31) - 1) / 1000:
             raise ValueError("ready_timeout exceeds the agent's millisecond limit")
-        if not 1 <= processes <= Session.MAX_PROCESSES:
-            raise ValueError(f"a session runs on 1 to {Session.MAX_PROCESSES} DSP processes, not {processes}")
         if isinstance(streamed_budget, bool) or not isinstance(streamed_budget, int) or not 0 < streamed_budget < 1 << 32:
             raise ValueError("streamed_budget must be an integer from 1 to 2**32 - 1 bytes per process")
         if not isinstance(prefetch, bool):
             raise ValueError("prefetch must be a bool")
         self.streamed_budget = streamed_budget
         self.prefetch = prefetch
-        self.processes = processes
-        self._domain = domain_id() if domain is None else check_domain(domain)
-        # Android reserves its sessions on the default cDSP; the Linux BSP
-        # opens them by URI on either cDSP (the agent's open_process).
-        if processes > 1 and hlos() == "android" and self._domain != 3:
-            raise NotImplementedError("multiple DSP processes on Android require the default cDSP domain")
+        self.processes = len(placement)
+        self._domains = placement
+        self._multiple_domains = len(set(placement)) > 1
         self.verbose = verbose
         # The session's FastRPC project and build tree, removed with it.
         self._workdir = tempfile.mkdtemp(prefix="tl_hexagon_session_")
@@ -1491,31 +1588,53 @@ class Session:
         atexit.register(self.close)
 
     @property
+    def domains(self) -> tuple[int, ...]:
+        """The FastRPC domain of each process, in process order."""
+        return self._domains
+
+    @property
     def domain(self) -> int:
-        """The FastRPC domain of the DSP the session runs on."""
-        return self._domain
+        """The FastRPC domain of process 0."""
+        return self.domains[0]
 
     @property
     def worker_capacity(self) -> int:
-        """How many workers a kernel's grid can run at once on the session's
-        DSP: its HW threads, at most its 128-byte HVX contexts (``tl_num_workers``
-        in worker.h). A cooperative grid of more programs fails with
-        ``TL_ERR_GRID``. Asked of the device once, then cached."""
-        if getattr(self, "_worker_capacity", None) is None:
+        """The maximum concurrent grid workers on process 0.
+
+        Limited by HW threads and 128-byte HVX contexts. A cooperative
+        grid of more programs fails with ``TL_ERR_GRID``.
+        """
+        return self.worker_capacity_for(0)
+
+    @property
+    def worker_capacities(self) -> tuple[int, ...]:
+        """Worker capacities in process order, queried once per process."""
+        return tuple(self.worker_capacity_for(p) for p in range(self.processes))
+
+    def worker_capacity_for(self, process: int) -> int:
+        """Query and cache the grid capacity of one DSP process."""
+        if isinstance(process, bool) or not isinstance(process, int) or not 0 <= process < self.processes:
+            raise ValueError(f"expected a process from 0 to {self.processes - 1}, got {process}")
+        if process not in self._capacities:
+            # Preserve the original process-0 request byte.
+            request = struct.pack("<Bi", _OP_PROCESS_CAPACITY, process) if process else bytes([_OP_WORKER_CAPACITY])
             with self._exchange():
-                self._sock.sendall(bytes([_OP_WORKER_CAPACITY]))
+                self._sock.sendall(request)
                 (workers,) = struct.unpack("<i", self._recv(4))
             if workers < 1:
-                raise RuntimeError("Hexagon session: the DSP did not report its worker capacity")
-            self._worker_capacity = workers
-        return self._worker_capacity
+                raise RuntimeError(f"Hexagon session: process {process} did not report its worker capacity")
+            self._capacities[process] = workers
+        return self._capacities[process]
 
     # ---- lifecycle --------------------------------------------------------
     def _start(self, ready_timeout: float) -> None:
         for local in (self._artifacts.dsp_skel, self._artifacts.agent_exe):
             self._conn.push(local)
         exe = os.path.join(self._device_dir, os.path.basename(self._artifacts.agent_exe))
-        self._proc = self._conn.start_host_binary(exe, ["0", str(self.processes), str(self._domain), str(math.ceil(ready_timeout * 1000))])
+        # Only the launcher needs physical placement. All buffer masks and
+        # execution requests continue to use logical process numbers.
+        placement = ",".join(map(str, self.domains)) if self._multiple_domains else str(self.domain)
+        self._proc = self._conn.start_host_binary(exe, ["0", str(self.processes), placement, str(math.ceil(ready_timeout * 1000))])
         # select() keeps a silent agent from blocking past the deadline, and
         # the reads take what the pipe holds, unbuffered: a buffered readline
         # could leave AGENT_READY where select() does not see it. What the
@@ -1694,6 +1813,32 @@ class Session:
             raise ValueError(f"argument {i} of {kernel.name} runs on process {process}, its buffer is mapped into {list(buf.processes)}")
         return allocation
 
+    def _pipeline_member(self, index: int, kernel: SessionKernel, process: int, args) -> _PipelineStage:
+        """Encode one member independently of group placement and turn order."""
+        if kernel.session is not self or not 0 <= process < self.processes:
+            raise ValueError(f"{kernel.name} runs on one of processes 0 to {self.processes - 1} of its session, not {process}")
+        if len(args) != len(kernel.plans):
+            raise TypeError(f"{kernel.name} takes all its {len(kernel.plans)} arguments in a pipeline, got {len(args)}")
+        needed = {}
+        words = []
+        for i, (plan, value) in enumerate(zip(kernel.plans, args)):
+            if isinstance(value, _Step):
+                if not plan.is_scalar:
+                    raise ValueError(f"argument {i} of {kernel.name} is a buffer; Session.STEP stands for a scalar")
+                if plan.ctype == "float":
+                    raise ValueError("Session.STEP requires an integer scalar parameter")
+                words += [_STEP, plan.scalar_word(value.first), 0]
+            elif plan.is_scalar:
+                words += [_SCALAR, plan.scalar_word(value), 0]
+            elif isinstance(value, DeviceBuffer):
+                allocation = self._check_resident(kernel, i, value, process, pipeline=True)
+                if allocation.streamed:
+                    needed[value.id] = allocation.nbytes
+                words += [_STREAMED if allocation.streamed else _RESIDENT, value.id, value.offset]
+            else:
+                raise TypeError(f"argument {i} of {kernel.name}: a pipeline takes device buffers and scalars")
+        return _PipelineStage(index, kernel.index, process, needed, words)
+
     def pipeline(self, stages, steps: int, *, prefetch: bool | None = None) -> None:
         """Run ordered ``(kernel, process, args)`` stages for each of ``steps`` steps.
 
@@ -1703,7 +1848,9 @@ class Session:
         consecutive stages on a process must fit its streamed budget together,
         including the last and first across steps. Views count their entire
         allocation once. ``prefetch=False`` maps inline for this invocation.
-        A mapping failure retires the Session.
+        A mapping failure retires the Session. In a multi-domain Session,
+        a DSP wait for a peer's turn is limited to 30 seconds. Expiration
+        aborts the pipeline and retires the Session.
         """
         stages = list(stages)
         if not stages:
@@ -1717,37 +1864,13 @@ class Session:
             raise ValueError("pipeline steps or turn numbers overflow the wire format")
         if steps < 0:
             raise ValueError(f"a pipeline runs 0 steps or more, not {steps}")
+        records = [self._pipeline_member(index, *stage) for index, stage in enumerate(stages)]
         groups = {}
-        records = []
-        streamed = False
-        for index, (kernel, process, args) in enumerate(stages):
-            if kernel.session is not self or not 0 <= process < self.processes:
-                raise ValueError(f"{kernel.name} runs on one of processes 0 to {self.processes - 1} of its session, not {process}")
-            if len(args) != len(kernel.plans):
-                raise TypeError(f"{kernel.name} takes all its {len(kernel.plans)} arguments in a pipeline, got {len(args)}")
-            needed = {}
-            words = []
-            for i, (plan, value) in enumerate(zip(kernel.plans, args)):
-                if isinstance(value, _Step):
-                    if not plan.is_scalar:
-                        raise ValueError(f"argument {i} of {kernel.name} is a buffer; Session.STEP stands for a scalar")
-                    if plan.ctype == "float":
-                        raise ValueError("Session.STEP requires an integer scalar parameter")
-                    words += [_STEP, plan.scalar_word(value.first), 0]
-                elif plan.is_scalar:
-                    words += [_SCALAR, plan.scalar_word(value), 0]
-                elif isinstance(value, DeviceBuffer):
-                    allocation = self._check_resident(kernel, i, value, process, pipeline=True)
-                    if allocation.streamed:
-                        streamed = True
-                        needed[value.id] = allocation.nbytes
-                    words += [_STREAMED if allocation.streamed else _RESIDENT, value.id, value.offset]
-                else:
-                    raise TypeError(f"argument {i} of {kernel.name}: a pipeline takes device buffers and scalars")
-            record = _PipelineStage(index, kernel.index, process, needed, words)
-            records.append(record)
-            groups.setdefault(process, []).append(record)
-        grouped = streamed or len(groups) != len(stages)
+        for record in records:
+            groups.setdefault(record.process, []).append(record)
+        # The grouped protocol has a separate abort line for peers that
+        # lose a FastRPC call before the DSP can publish its failed turn.
+        grouped = self._multiple_domains or len(groups) != len(stages) or any(record.streamed for record in records)
         if not grouped:
             # Preserve the original resident pipeline frame, including stage order.
             wire = [struct.pack("<Bii", _OP_PIPELINE, len(stages), steps)]
@@ -1765,6 +1888,8 @@ class Session:
 
     def _status(self, what: str, *, grouped: bool = False) -> None:
         status = self._recv(1)[0]
+        if grouped and self._multiple_domains and status == _TURN_TIMEOUT:
+            raise RuntimeError("Hexagon session: a DSP pipeline turn timed out, closing the session")
         if grouped and status == _STREAM_ERROR:
             # A failed HAP map can wedge a subsequent kernel in the same PD.
             # Raise through _exchange so even future operations cannot run.

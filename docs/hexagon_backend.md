@@ -94,14 +94,14 @@ These are the decisions that keep the adaptation small and the code navigable.
 - **Layer 5** — `tilelang/hexagon/runtime/`: `session.py` builds kernels into one
   skel and runs them through an Android or Linux agent that holds their FastRPC session
   and device-resident buffers, over a socket forwarded by ADB or SSH. A session can span up
-  to 4 DSP processes (`Session(..., processes=P)`), each with its own 4 GB of
-  addresses: a buffer is mapped into the processes it names, and a kernel runs on
+  to four DSP processes per domain (`Session(..., processes=P)`), each with its
+  own 4 GB of addresses. A buffer maps into the processes it names. A kernel runs on
   the one it is called on. Each process caches its own lines of a buffer, so data
   that crosses processes moves by DMA (`T.annotate_dma_only`). `Session.pipeline`
   runs ordered stages with one FastRPC call per participating process. The
-  processes pass a turn word on the DSP, which costs 0.2 µs a turn; a FastRPC call
-  costs about 300 µs. The VTCM changes hands with each turn, and the resource
-  manager zeroes it when it does: about 72 µs for the 8 MiB on a v79, and this
+  processes pass a turn word on the DSP. Within one cDSP this costs 0.2 µs a turn
+  and a FastRPC call costs about 300 µs. When VTCM changes hands, the resource
+  manager zeroes it in about 72 µs for the 8 MiB on a v79, and this
   firmware does not let a client turn the zeroing off. `build.py`/`env.py`
   drive the Hexagon SDK build, and `fastrpc.py` holds the pieces of a project the
   skels share. `adapter.py` is `tilelang.compile`'s: on both Android and Linux, a
@@ -109,7 +109,7 @@ These are the decisions that keep the adaptation small and the code navigable.
   BSPs (`linux_runtime.py`) use SSH when `TILELANG_HEXAGON_SSH_HOST` is set, or ADB
   otherwise. `OneShotKernel` provides a Linux compatibility path for one-shot
   execution. Callers must serialize all operations on a `Session`, including
-  buffer operations. A Session runs on one DSP, its FastRPC domain (Section 8,
+  buffer operations. On SA8650 Linux, a Session can use both cDSPs (Section 8,
   Sessions). Each SSH file upload, download and deployment directory
   creation has a 600-second timeout. Increase `TILELANG_HEXAGON_SSH_TRANSFER_TIMEOUT`
   for large models or slow links, or pass `transfer_timeout` to `LinuxConnection`.
@@ -380,9 +380,11 @@ barrier and does not release resources or drain DMA. See the
   option (`TILELANG_HEXAGON_LEGACY_COMPUTE_RES`) remains independent.
   Multi-process sessions run on Android's default cDSP domain, whose further
   sessions the agent reserves (`FASTRPC_RESERVE_NEW_SESSION`), and on the SA8650
-  Linux BSP, whose `libcdsprpc` has no reservation request: the agent opens
-  session p from the URI's `&_session=p` and maps buffers into it as the extended
-  domain `domain | p << 16`. Other Android domains fail before building.
+  Linux BSP, whose `libcdsprpc` has no reservation request. For process p on
+  Linux, k counts earlier processes on the same domain. The first process
+  uses that domain's default URI. For k > 0 the agent adds `&_session=k` to
+  the URI and maps buffers into the extended domain `domain | k << 16`.
+  Android multi-process Sessions on other domains fail before building.
 
 - **The worker pool follows the reported HW/HVX capacity.** Its workers run
   pack/unpack/softmax/copies in parallel within the cached limit described above;
@@ -571,12 +573,25 @@ barrier and does not release resources or drain DMA. See the
   - **Cost.** A call costs ~2.4 ms with resident arguments, of which the FastRPC call
     is 0.25–0.4 ms. `Session.last_run_seconds()` reports the agent's timing of the
     last call.
-  - **Domains.** A Session runs on one DSP: `Session(..., domain=d)` picks its
-    FastRPC domain, `TILELANG_HEXAGON_DOMAIN` by default. The SA8650 has two cDSPs,
-    domains 3 and 4; Sessions on both, called from two threads, run at the same
-    time (two 2048³ HMX GEMMs: 43.9 ms, against 81.5 ms one after the other). The
-    cDSPs share no VTCM, addresses or caches, so data passes between their
-    Sessions through the host.
+  - **Domains.** By default every process runs on `TILELANG_HEXAGON_DOMAIN`
+    (default 3). Set `domain=d` for the whole Session or supply one entry per
+    process with `domains`. For example, on SA8650 Linux,
+    `Session(kernels, processes=3, domains=[3, 4, 3])` opens two PDs on cDSP0
+    and one on cDSP1 in a single agent. Both constructors accept this placement.
+    `s.domains` is the tuple in process order. `s.domain` and `s.worker_capacity`
+    refer to process 0. `s.worker_capacity_for(p)` caches the answer for p, and
+    `s.worker_capacities` queries all processes, even those on the same domain.
+    `s.buffer(nbytes, processes=[0, 1])` shares one fd across both cDSPs in
+    this example. Use process indices in buffer lists, kernel calls and
+    pipeline stages. The agent synchronizes host accesses in each affected PD.
+  - **Cross-domain pipelines.** The two cDSPs have independent VTCM, addresses
+    and caches. Use `T.annotate_dma_only` for buffers exchanged by kernels.
+    Stages execute one at a time, in global order, including across domains.
+    Only a pipeline with multiple participants needs a shared turn page in
+    a mixed-domain Session. A DSP waiting 30 seconds for its turn signals
+    abort. The Session closes on the resulting fatal reply. A stuck kernel or
+    FastRPC operation may still prevent a reply. To run independent kernels
+    concurrently, use two Sessions, one per domain, from two threads.
 
 ---
 

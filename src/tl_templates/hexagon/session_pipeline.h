@@ -256,9 +256,40 @@ static AEEResult tl_stage_run(tl_stage stage, tl_stage next, uint32_t step,
   return mapper.ok ? rc : AEE_EFAILED;
 }
 
+// Strict dependencies live here, separate from buffer mapping and dispatch.
+// A future schedule can wait on and publish per-stage counters instead.
+struct tl_stage_turns {
+  volatile uint32_t *word;
+  uint32_t total;
+  bool bounded;
+
+  AEEResult wait(uint32_t step, tl_stage stage) const {
+    if (!word)
+      return AEE_SUCCESS;
+    int rc =
+        tl_turn_wait(word, step * total + stage.index(), word + 32, bounded);
+    if (rc == TL_TURN_TIMEOUT) {
+      tl_turn_write(word + 32, 1);
+      return TL_STAGE_TIMEOUT;
+    }
+    return rc ? TL_STAGE_GAVE_UP : AEE_SUCCESS;
+  }
+
+  bool handoff(tl_stage stage, tl_stage next) const {
+    return word && next.words &&
+           (uint32_t)next.index() != (stage.index() + 1) % total;
+  }
+
+  void finish(uint32_t step, tl_stage stage, AEEResult rc) const {
+    if (word)
+      tl_turn_write(word,
+                    rc ? TL_TURN_FAILED : step * total + stage.index() + 1);
+  }
+};
+
 static AEEResult tl_session_stages(const int32_t *schedule, int words,
                                    int steps, int total, int turn,
-                                   uint32_t budget, int prefetch) {
+                                   uint32_t budget, int flags) {
   volatile uint32_t *word =
       turn < 0 ? nullptr : (volatile uint32_t *)tl_session_address(turn);
   if ((turn >= 0 && !word) || words < 3 || steps < 0 || total <= 0 ||
@@ -273,28 +304,26 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       return AEE_EBADPARM;
     last = s.index();
   }
+  tl_stage_turns turns{word, (uint32_t)total,
+                       (flags & TL_BOUND_TURN_WAIT) != 0};
   tl_stage_maps maps{budget, 0};
   tl_stage_mapper mapper{maps};
   AEEResult rc = AEE_SUCCESS;
   for (int step = 0; !rc && step < steps; ++step) {
     for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
-      uint32_t mine = (uint32_t)step * total + s.index();
-      if (word && tl_turn_wait(word, mine, word + 32)) {
-        rc = TL_STAGE_GAVE_UP;
+      rc = turns.wait(step, s);
+      if (rc)
         break;
-      }
       tl_stage next{s.arg(s.count())};
       if (next.words == end)
         next.words = step + 1 < steps ? schedule : nullptr;
-      rc = tl_stage_run(s, next, step, mapper, prefetch != 0);
+      rc = tl_stage_run(s, next, step, mapper, (flags & 1) != 0);
       // Dispatch has joined workers and drained their DMA contexts. The
       // mapper is idle, including on kernel and speculative map failures.
-      bool handoff =
-          word && next.words && next.index() != (s.index() + 1) % total;
+      bool handoff = turns.handoff(s, next);
       if (!maps.retire(rc ? tl_stage{} : next, handoff ? s : tl_stage{}))
         rc = AEE_EFAILED;
-      if (word)
-        tl_turn_write(word, rc ? TL_TURN_FAILED : mine + 1);
+      turns.finish(step, s, rc);
       if (rc)
         break;
     }

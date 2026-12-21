@@ -99,13 +99,23 @@ static uint8_t *tl_session_address(int fd) {
   assert(fd == 9);
   return (uint8_t *)turn;
 }
+#define TL_TURN_FAILED UINT32_MAX
+static uint32_t tl_turn_read(volatile uint32_t *word) { return *word; }
+static uint64_t ticks;
+static uint64_t HAP_perf_get_qtimer_count() { return ticks; }
+static void qurt_sleep(int) { ticks += 19200000; }
+// GENERATED_WAIT
 static int tl_turn_wait(volatile uint32_t *word, uint32_t mine,
-                        volatile uint32_t *cancel) {
+                        volatile uint32_t *cancel, bool bounded) {
   assert(word == turn && cancel == turn + 32);
   seen.push_back(mine);
-  return failure == "peer" && mine == 2;
+  if (failure == "peer" && mine == 2)
+    *cancel = 1;
+  // Model the other PD publishing its turn, or a stuck shared word.
+  if (failure != "timeout" || mine != 2)
+    *word = mine;
+  return test_wait(word, mine, cancel, bounded);
 }
-#define TL_TURN_FAILED UINT32_MAX
 static void tl_turn_write(volatile uint32_t *word, uint32_t value) {
   *word = value;
 }
@@ -144,9 +154,9 @@ int main(int argc, char **argv) {
     index += index == 0 ? 2 : 1; // another process owns turn 1
   }
   bool single = failure == "single";
-  int rc =
-      tl_session_stages(schedule.data(), schedule.size(), 2, 5, single ? -1 : 9,
-                        failure == "budget" ? 255 : 512, ahead);
+  int rc = tl_session_stages(schedule.data(), schedule.size(), 2, 5,
+                             single ? -1 : 9, failure == "budget" ? 255 : 512,
+                             ahead | (failure == "timeout" ? 2 : 0));
   assert(!live && peak <= 2 && !resources_live);
   if (failure == "none" || single) {
     assert(!rc && calls == 8 && flushes == 2);
@@ -171,6 +181,9 @@ int main(int argc, char **argv) {
     assert(calls == 8 && !live && !resources_live);
     assert(invalidations[1] == 1 && invalidations[2] == 1 &&
            invalidations[3] == 2);
+  } else if (failure == "timeout") {
+    assert(rc == TL_STAGE_TIMEOUT && calls == 1 && turn[32] == 1);
+    assert(ticks >= 30 * 19200000ULL);
   } else if (failure == "peer") {
     assert(rc == TL_STAGE_GAVE_UP && calls == 1);
   } else {

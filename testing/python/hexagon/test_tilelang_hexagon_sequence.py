@@ -56,9 +56,13 @@ int fastrpc_munmap(int, int, void*, uint64_t);
 """,
         "dsp_capabilities_utils.h": """#define CDSP_DOMAIN_ID 3
 #define CDSP_DOMAIN_NAME "cdsp"
+#define CDSP1_DOMAIN_ID 4
 #define MAX_DOMAIN_URI_SIZE 32
 typedef struct { const char* uri; } domain;
-static domain* get_domain(int id) { static domain d = {"domain"}; (void)id; return &d; }
+static domain* get_domain(int id) {
+  static domain ds[] = {{"&_dom=cdsp"}, {"&_dom=cdsp1"}};
+  return id == 3 || id == 4 ? &ds[id - 3] : 0;
+}
 """,
         "seq_test.h": """#include <stdint.h>
 #include "remote.h"
@@ -105,13 +109,20 @@ int seq_test_run(remote_handle64, int32_t, const int32_t*, int, const uint8_t*, 
 @pytest.fixture
 def agent(native_agent, request):
     value = getattr(request, "param", 1)
-    processes, fail_after = value if isinstance(value, tuple) else (value, None)
+    processes, fault = value if isinstance(value, tuple) else (value, None)
+    domains = tuple(processes) if isinstance(processes, list) else (3,) * processes
+    processes = len(domains)
     env = os.environ.copy()
-    if fail_after is not None:
-        env["TL_TEST_FAIL_CREATE_AFTER"] = str(fail_after)
-    proc = subprocess.Popen(
-        [str(native_agent), "0", str(processes)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
-    )
+    if len(set(domains)) > 1:
+        env["TL_TEST_TRACE"] = "1"
+    if isinstance(fault, str):
+        env[f"TL_TEST_{fault}"] = "1"
+    elif fault is not None:
+        env["TL_TEST_FAIL_CREATE_AFTER"] = str(fault)
+    args = [str(native_agent), "0", str(processes)]
+    if len(set(domains)) > 1:
+        args.append(",".join(map(str, domains)))
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     # The generated main flushes this line only after its real TCP listener is ready.
     if not select.select([proc.stdout], [], [], 5)[0]:
         proc.kill()
@@ -126,6 +137,7 @@ def agent(native_agent, request):
     connection.settimeout(5)
     instance = session.Session.__new__(session.Session)
     instance.processes = processes
+    instance._domains, instance._multiple_domains, instance._capacities = domains, len(set(domains)) > 1, {}
     instance._sock, instance._proc = connection, proc
     instance._closed, instance._holds_device = False, False
     instance._allocations, instance._buffer_generations = {}, {}
@@ -139,6 +151,86 @@ def agent(native_agent, request):
         proc.stderr.close()
         assert proc.returncode == 0, error
         assert "ERROR:" not in error and "runtime error:" not in error, error
+
+
+@pytest.mark.parametrize(("count", "spec"), [(2, "3,"), (3, "3,4"), (2, "3,4,3"), (2, "3,x"), (5, "4"), (2, "3,0"), (9, "3")])
+def test_agent_rejects_invalid_domain_list_before_open(native_agent, count, spec):
+    result = subprocess.run(
+        [native_agent, "0", str(count), spec, "100"], capture_output=True, timeout=5, env=dict(os.environ, TL_TEST_TRACE="1")
+    )
+    assert result.returncode == 1 and not result.stdout and not result.stderr
+
+
+def test_agent_closes_first_domain_if_second_open_fails(native_agent):
+    result = subprocess.run(
+        [native_agent, "0", "2", "3,4", "100"],
+        capture_output=True,
+        timeout=5,
+        env=dict(os.environ, TL_TEST_TRACE="1", TL_TEST_FAIL_OPEN="1"),
+    )
+    assert result.returncode == 1 and not result.stdout
+    assert result.stderr.splitlines() == [b"open sequence&_dom=cdsp", b"opening process 1 failed: 0xe", b"close 0"]
+
+
+@pytest.mark.parametrize("agent", [[3, 4]], indirect=True)
+def test_open_close_across_domains_needs_no_shared_fd(agent):
+    agent.close()
+    assert agent._proc.stderr.read().splitlines() == [b"open sequence&_dom=cdsp", b"open sequence&_dom=cdsp1", b"close 0", b"close 1"]
+
+
+@pytest.mark.parametrize(
+    ("agent", "message"),
+    [(([3, 4], "FAIL_TURN_MAP"), "mapping or RPC failed"), (([3, 4], "TURN_TIMEOUT"), "turn timed out")],
+    indirect=["agent"],
+)
+def test_cross_domain_turn_failure_retires_both_processes(agent, message):
+    buf = agent.buffer(128)
+    k = agent.kernels[0]
+    # No shared turn page or polling for a single participant.
+    if "mapping" in message:
+        agent.pipeline([(k, 1, [buf, 0])], 1)
+    with pytest.raises(RuntimeError, match=message):
+        agent.pipeline([(k, 0, [buf, 0]), (k, 1, [buf, 1])], 1)
+    assert agent._closed
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace[-2:] == ["close 0", "close 1"]
+    if "mapping" in message:
+        assert [line for line in trace if line.startswith("unmap ")] == ["unmap 100 3", "unmap 100 4", "unmap 101 3"]
+
+
+@pytest.mark.parametrize("agent", [[4, 3, 3, 4, 4, 3, 3, 4]], indirect=True)
+def test_extended_domains_and_shared_buffers(agent, tmp_path):
+    assert agent.worker_capacities == tuple(range(1, 9))
+    assert agent.worker_capacity == 1
+    resident = agent.buffer(128, [0, 2, 7])
+    weight = agent.buffer(128, [1, 4, 6], streamed=True)
+    path = tmp_path / "input"
+    path.write_bytes(b"abcd")
+    for buf in (resident, weight):
+        buf.write(b"0123")
+        assert buf.load(str(path)) == 4 and buf.read(4) == b"abcd"
+    k = agent.kernels[0]
+    k(resident, 1, process=7)
+    assert _ints(resident)[1] == int.from_bytes(b"abcd", "little") + 1
+    agent.pipeline([(k, 6, [weight, 1]), (k, 0, [resident, 2]), (k, 6, [weight, 3]), (k, 4, [weight, 4])], 2)
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    expected = [(4, 0), (3, 0), (3, 1), (4, 1), (4, 2), (3, 2), (3, 3), (4, 3)]
+    assert trace[:8] == ["open sequence&_dom=cdsp" + ("1" if d == 4 else "") + (f"&_session={k}" if k else "") for d, k in expected]
+    ids = [d | k << 16 for d, k in expected]
+    # A single allocation per buffer, plus the turn page at first pipeline.
+    fds = list(dict.fromkeys(int(line.split()[1]) for line in trace if line.startswith("map ")))
+    assert len(fds) == 3
+    for fd, procs, delayed, modes in [
+        (fds[0], [0, 2, 7], 0, [0, 0, 1, 1]),
+        (fds[1], [1, 4, 6], 1, [0, 0]),
+        (fds[2], range(8), 0, [0]),
+    ]:
+        assert [line for line in trace if line.startswith(f"map {fd} ")] == [f"map {fd} {ids[p]} {delayed}" for p in procs]
+        assert [line for line in trace if line.startswith(f"unmap {fd} ")] == [f"unmap {fd} {ids[p]}" for p in procs]
+        syncs = [line for line in trace if line.startswith(f"sync {fd} ")]
+        assert syncs == [f"sync {fd} {p} {mode}" for mode in modes for p in procs]
+    assert trace[-8:] == [f"close {p}" for p in range(8)]
 
 
 def _ints(buffer):

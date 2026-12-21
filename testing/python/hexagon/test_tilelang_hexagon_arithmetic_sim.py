@@ -1051,9 +1051,9 @@ def test_device_arithmetic_lowering_and_session_arch_agree(arch, case, monkeypat
     class BeforeOpen(Exception):
         pass
 
-    def before_open(self, lowered, sdk, dsp_arch, serial, verbose, ready_timeout, processes, domain=None, isolate_imports=False):
+    def before_open(self, lowered, sdk, dsp_arch, serial, verbose, ready_timeout, placement, *options):
         calls.append(dsp_arch)
-        assert dsp_arch == arch and processes == 1
+        assert dsp_arch == arch and len(placement) == 1
         assert lowered and all("TL_HEXAGON_IEEE_ARITHMETIC" in source for _, source, _, _ in lowered)
         raise BeforeOpen
 
