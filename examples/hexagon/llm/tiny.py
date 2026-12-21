@@ -77,9 +77,8 @@ def tiny(seed: int = 0) -> tuple:
     return _quantized(c, seed)
 
 
-def tiny_qwen3(seed: int = 0, vocab: int = 4096) -> tuple:
-    """An untied Qwen3 with two full attention layers. Pass e.g. vocab=3971
-    to exercise head padding."""
+def tiny_qwen3(seed: int = 0, vocab: int = 4096, layers: int = 2) -> tuple:
+    """An untied Qwen3. Use vocab=3971 for padding, layers=3 for a middle stage."""
     c = Config(
         vocab=vocab,
         dim=1024,
@@ -87,7 +86,7 @@ def tiny_qwen3(seed: int = 0, vocab: int = 4096) -> tuple:
         heads=8,
         kv_heads=4,
         head_dim=128,
-        layer_types=(FULL, FULL),
+        layer_types=(FULL,) * layers,
         eps=1e-6,
         bos=None,
         tied=False,

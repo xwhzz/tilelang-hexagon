@@ -1,4 +1,4 @@
-"""Chat with LFM2 or LFM3 on the device. The tokenizer and the chat template
+"""Chat with LFM2, LFM3 or Qwen3 on the device. The tokenizer and the chat template
 run on the host (``text.py``); the prefill, the decode and the sampling run on
 the device, and the reply shows as it comes, a decode call per 16 tokens.
 
@@ -8,8 +8,9 @@ the device, and the reply shows as it comes, a decode call per 16 tokens.
 Each `--prompt` (it repeats) is answered from a fresh conversation; `--chat`
 holds one conversation from stdin, a turn a line. Add `--reuse-prefix` to
 resume a compatible device context between turns. `--temperature` samples, with
-`--seed` (greedy at 0, the default). A group-64 Q4 bundle prefills with the
-token-batch W8A8 kernel unless `--no-w8a8`. LFM3's chat template has the reply think
+`--seed` (greedy at 0, the default). A group-64 LFM2 Q4 bundle prefills with the
+token-batch W8A8 kernel unless `--no-w8a8`. Qwen3 runs prompts through decode.
+LFM3's and Qwen3's chat templates have the reply think
 first, in a <think> section; `--no-think` asks for the answer alone. The
 checkpoint directory needs only the tokenizer's files.
 """
@@ -20,7 +21,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decode import Decoder, add_prefill_arguments, prefill_options  # noqa: E402
+from decode import Decoder, add_placement_arguments, add_prefill_arguments, placement_options, prefill_options  # noqa: E402
 from text import Detokenizer, Text  # noqa: E402
 
 
@@ -43,6 +44,9 @@ def reply(decoder: Decoder, text: Text, messages: list, args, *, reuse: bool = F
     print(
         f"\n[prompt {len(prompt)} tokens, prefill {pre * 1e3:.0f} ms; {len(ids)} tokens, decode {steps / dec:.1f} t/s; {wall:.2f} s in all]"
     )
+    if args.show_ids:
+        print("prompt IDs", prompt)
+        print("reply IDs", ids)
     return text.decode(ids)
 
 
@@ -58,13 +62,15 @@ def main():
     p.add_argument("--max-new", type=int, default=256)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--no-think", action="store_true", help="LFM3: answer without the <think> section its template asks for")
+    p.add_argument("--no-think", action="store_true", help="ask LFM3 or Qwen3 to omit thinking")
+    p.add_argument("--show-ids", action="store_true", help="print the prompt and reply token IDs")
+    add_placement_arguments(p)
     add_prefill_arguments(p)
     args = p.parse_args()
     assert args.prompt or args.chat, "--prompt or --chat"
     text = Text(args.checkpoint)
     t0 = time.time()
-    decoder = Decoder(args.bundle, args.device_bundle, **prefill_options(args))
+    decoder = Decoder(args.bundle, args.device_bundle, **placement_options(args), **prefill_options(args))
     print(f"[session ready in {time.time() - t0:.0f} s]", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []
     try:

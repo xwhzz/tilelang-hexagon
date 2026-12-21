@@ -1,5 +1,6 @@
 """Single-token, stage-local Qwen3 Q4 decode. Device tests bind one stage directly."""
 
+import math
 import os
 import re
 import sys
@@ -15,20 +16,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/l
 import bundle  # noqa: E402
 import decode_fp16  # noqa: E402
 import decode_qwen3 as qwen  # noqa: E402
+import stages  # noqa: E402
 from decode import make_decode  # noqa: E402
 from model import FULL, Config  # noqa: E402
 from quantize import StreamedBundleModel, build_tensors  # noqa: E402
 from tiny import random_weights, tiny_qwen3  # noqa: E402
 
 
-def _shapes(c):
+def _header(c):
     # build_tensors reads the norms eagerly. Leave the lazy 8B panels unmaterialized.
     norms = {"model.embedding_norm.weight": torch.ones(c.dim)}
     for i in range(c.layers):
         for name in ("operator_norm", "ffn_norm", "self_attn.q_layernorm", "self_attn.k_layernorm"):
             norms[f"model.layers.{i}.{name}.weight"] = torch.ones(c.head_dim if name.startswith("self_attn") else c.dim)
-    tensors, _ = build_tensors(c, norms)
-    return {k: t[2] for k, t in tensors.items()}
+    tensors, quant = build_tensors(c, norms)
+    header = {}
+    for name, (_, dtype, shape, layout) in tensors.items():
+        header[name] = dict(dtype=dtype, shape=shape, layout=layout, nbytes=math.prod(shape) * bundle._BITS[dtype] // 8)
+    return {"tensors": header, "quant": quant}
+
+
+def _shapes(c):
+    return {k: t["shape"] for k, t in _header(c)["tensors"].items()}
 
 
 def _wide(layers):
@@ -57,6 +66,55 @@ def test_qwen3_decode_weight_slices_and_endpoints():
         make_decode(c, shapes, 512, 64, range(1, 4, 2))
     with pytest.raises(ValueError, match="256-aligned"):
         make_decode(c, shapes, 128, 64)
+
+
+@pytest.mark.parametrize(("capacity", "counts"), [(4096, [18, 18]), (32768, [11, 14, 11])])
+def test_qwen3_resident_8b_plan(capacity, counts):
+    c = _wide(36)
+    header = _header(c)
+    parts, plan = stages.plan_qwen3(c, header, capacity, "auto", capacity)
+    assert [len(st.layers) for st in parts] == counts and plan.processes == len(counts)
+    assert [i for st in parts for i in st.layers] == list(range(36))
+    assert max(plan.check()) <= decode_fp16.PROCESS_BUDGET and plan.streamed_budget == 0
+    assert plan.buffers["tokens"].processes == [0, len(counts) - 1]
+    assert plan.buffers["embedding"].processes == [0] and plan.buffers["classifier"].processes == [len(counts) - 1]
+    assert plan.buffers["xs"].processes is None
+    for i, count in enumerate(counts):
+        assert parts[i].process == i
+        root = plan.buffers[i, "weights"]
+        assert root.nbytes < 1 << 31 and root.processes == [i]
+        end = 0
+        for key in qwen.STACKS:
+            parent, off, size = plan.views[i, key]
+            assert parent == (i, "weights") and off % 128 == 0 and off >= end
+            assert size == header["tensors"][key]["nbytes"] // 36 * count
+            end = off + size
+        assert end <= root.nbytes
+        for name in ("kv_k", "kv_v"):
+            assert plan.buffers[i, name].nbytes == count * capacity * 8 * 128 * 2
+    with pytest.raises(ValueError, match="no Qwen3 placement fits"):
+        stages.plan_qwen3(c, header, capacity, len(counts) - 1, capacity)
+
+
+def test_qwen3_streamed_8b_plan():
+    c = _wide(36)
+    header = _header(c)
+    parts, plan = stages.plan_qwen3(c, header, 4096, "auto", 4096, streamed=True)
+    assert [len(st.layers) for st in parts] == [9] * 4 and {st.process for st in parts} == {0}
+    assert [k for k, b in plan.buffers.items() if b.streamed] == [(i, "weights") for i in range(4)]
+    assert plan.streamed_budget == 2 * plan.buffers[0, "weights"].nbytes
+    assert plan.check() == [plan.streamed_budget + sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)]
+    assert len(plan.buffers) < 256 and sum(b.nbytes for b in plan.buffers.values()) > 4 << 30
+    # At 32K even the resident KV alone exceeds the process budget.
+    with pytest.raises(ValueError, match="no Qwen3 placement fits"):
+        stages.plan_qwen3(c, header, 32768, 1, 32768, streamed=True)
+    with pytest.raises(ValueError, match="one process"):
+        stages.plan_qwen3(c, header, 4096, 2, 4096, streamed=True)
+    with pytest.raises(ValueError, match="one domain per process"):
+        stages.plan_qwen3(c, header, 4096, 3, 4096, domains=[3, 4])
+    header["quant"]["head"]["group"] = 2048
+    with pytest.raises(ValueError, match="quantization for head"):
+        stages.plan_qwen3(c, header, 4096, 2, 4096)
 
 
 @pytest.mark.parametrize(("arch", "stage"), [("v79", "single"), ("v73", "first"), ("v79", "middle"), ("v73", "last")])

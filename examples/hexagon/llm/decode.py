@@ -572,12 +572,33 @@ def prefill_options(args) -> dict:
     return {"w8a8": args.w8a8, "prefill_workers": args.workers}
 
 
+def add_placement_arguments(parser) -> None:
+    """Options shared by generation, benchmarking and perplexity scoring."""
+    parser.add_argument("--max-pos", type=int, help="context capacity (default 4096)")
+    parser.add_argument("--processes", default="auto", help="DSP processes for staged bundles (default: fewest that fit)")
+    parser.add_argument("--domains", type=lambda s: [int(d) for d in s.split(",")], help="Qwen3 FastRPC domains in process order, e.g. 3,4")
+    parser.add_argument("--streamed", action="store_true", help="Qwen3: stream layer weights on a single process")
+
+
+def placement_options(args) -> dict:
+    opts = {}
+    if args.max_pos is not None:
+        opts.update(max_pos=args.max_pos, max_tokens=args.max_pos)
+    if args.processes != "auto":
+        opts["processes"] = int(args.processes)
+    if args.domains is not None:
+        opts["domains"] = args.domains
+    if args.streamed:
+        opts["streamed"] = True
+    return opts
+
+
 class Decoder:
     """A model on the device, in one session: its decode and prefill kernels,
     with the bundle, the KV cache and the conv state resident across calls.
-    The 4-bit bundle (quantize.py) runs LFM2's kernels here; the fp16 one
-    (convert.py), LFM2's or LFM3's, those of decode_fp16.py and
-    prefill_fp16.py.
+    A tied 4-bit bundle runs LFM2. An untied Qwen3 Q4 bundle runs one
+    token per pipeline step, including prompts. The fp16 kernels run
+    LFM2 and LFM3.
 
     The bundle is read from `device_path` on the phone when given (push it there
     once), and the host needs only its header at `bundle_path`; else it is
@@ -588,18 +609,19 @@ class Decoder:
     fit each call in the `max_tokens` scratch slots and the full request in
     the `max_pos` context positions.
 
-    The fp16 bundle runs on `processes` DSP processes ("auto": the fewest its
-    buffers fit at max_pos, including scratch), each a stage of the
-    layers (stages.plan_fp16) with its slices of the weights and its
-    own KV cache and conv state, and each step goes through the stages in
-    turn (Session.pipeline).
+    FP16 and Qwen3 run on `processes` DSP processes ("auto": the fewest
+    that fit at max_pos). Each step goes through the stages in strict
+    order. Qwen3 can assign one FastRPC domain per process via `domains`,
+    or map only the current and next stages' layer weights on one process
+    via `streamed=True`. Embedding, head and KV stay resident.
 
-    A 4-bit bundle of group-64 Q4 projections prefills with the token-batch
+    An LFM2 bundle of group-64 Q4 projections prefills with the token-batch
     W8A8 kernel (prefill_int8.py) unless `w8a8` is False (select_w8a8); True
     requires it. Its `prefill_workers` default to the DSP's worker capacity
     (prefill_worker_count); `profile_prefill` records its phases' cycles."""
 
     w8a8 = False
+    qwen3 = False
 
     def __init__(
         self,
@@ -610,6 +632,8 @@ class Decoder:
         prefill_rows: int | str | None = "auto",
         processes: int | str = "auto",
         *,
+        streamed: bool = False,
+        domains: list[int] | None = None,
         w8a8: bool | None = None,
         prefill_workers: int | None = None,
         profile_prefill: bool = False,
@@ -619,8 +643,15 @@ class Decoder:
         self.c, self.header, self.max_pos, self.max_tokens = c, header, max_pos, max_tokens
         # The fp16 bundle has no quantized tensors.
         self.fp16 = fp16 = not header["quant"]
-        if not fp16 and not c.tied:
-            raise ValueError("Qwen3 Q4 currently supports direct stage calls only")
+        self.qwen3 = not fp16 and not c.tied
+        if self.qwen3:
+            if prefill_rows not in ("auto", None):
+                raise ValueError("Qwen3 runs prompts through decode, use prefill_rows=None")
+            prefill_rows = None
+        else:
+            if streamed or domains is not None:
+                raise ValueError("streamed weights and domain placement are only available for Qwen3 Q4")
+            assert max_pos % POS_BLOCK == 0
         self.w8a8 = w8a8 = select_w8a8(header, prefill_rows, w8a8)
         if prefill_workers is not None and not w8a8:
             raise ValueError("prefill_workers sets the W8A8 prefill's workers, but this decoder runs another prefill")
@@ -629,8 +660,12 @@ class Decoder:
         self.prefill_workers, self.profile_prefill = prefill_workers, profile_prefill
         self.adaptive_prefill = w8a8 and prefill_rows == "auto" and min(max_tokens, max_pos) >= 1024
         self.prefill_rows = (512 if w8a8 else 256 if fp16 else 128) if prefill_rows == "auto" else prefill_rows
-        assert max_pos % POS_BLOCK == 0
-        if fp16:
+        if self.qwen3:
+            self.session, self.stages, bufs = stages.open_qwen3(
+                c, header, bundle_path, device_path, max_pos, max_tokens, processes, streamed=streamed, domains=domains
+            )
+            self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
+        elif fp16:
             self._open_fp16(bundle_path, device_path, processes)
         else:
             self._open_4bit(bundle_path, device_path)
@@ -744,7 +779,7 @@ class Decoder:
     def _pipeline(self, first: int, args: list, steps: int) -> None:
         self.seconds = stages.run_pipeline(self.session, self.stages, first, args, steps, self.CALL_STEPS)
 
-    def _fp16_decode_steps(self, pos0: int, n: int, n_forced: int) -> None:
+    def _staged_decode_steps(self, pos0: int, n: int, n_forced: int) -> None:
         self._pipeline(0, [[*st.decode, pos0, n_forced] for st in self.stages], n)
 
     def last_run_seconds(self) -> float:
@@ -769,6 +804,8 @@ class Decoder:
         """For tests: the conv layers' states [layers, taps - 1, dim], in order."""
         import decode_fp16
 
+        if self.qwen3:
+            return torch.empty((0, self.c.conv_taps - 1, self.c.dim))
         parts = []
         for st in self.stages:
             count = decode_fp16.stack_range(self.c, "conv", st.layers)[1]
@@ -777,12 +814,16 @@ class Decoder:
         return torch.cat(parts)
 
     def _conv_buffers(self):
+        if self.qwen3:
+            return []
         return [st.conv_state for st in self.stages] if self.fp16 else [self.conv_state]
 
     def _copy_chat_conv(self, *, restore: bool) -> None:
         from tilelang.hexagon.runtime.session import Copy
 
         states = self._conv_buffers()
+        if not states:
+            return
         if self._chat_backup is None:
             # The agent copies all stages' convolution states in one request.
             # Only the backup needs an extra mapping, on one process.
@@ -827,14 +868,21 @@ class Decoder:
         for state in self._conv_buffers():
             state.write(bytes(state.nbytes))
 
-    def _decode(self, tokens: list, pos0: int, n: int, n_forced: int, temperature: float = 0.0, seed: int = 0) -> None:
-        assert 1 <= n_forced <= n + 1 <= self.max_tokens and pos0 + n <= self.max_pos and 0 <= seed < 1 << 24
+    def _write_tokens(self, tokens, n_forced):
+        ids = list(tokens[:n_forced])
+        if self.qwen3 and (len(ids) != n_forced or any(not 0 <= token < self.c.vocab for token in ids)):
+            raise ValueError("missing or invalid forced token ID")
         self._chat_tokens = None
-        self.tokens.write(torch.tensor(list(tokens[:n_forced]), dtype=torch.int32))
+        self.tokens.write(torch.tensor(ids, dtype=torch.int32))
+
+    def _decode(self, tokens: list, pos0: int, n: int, n_forced: int, temperature: float = 0.0, seed: int = 0) -> None:
+        if pos0 < 0 or pos0 + n > self.max_pos or not 1 <= n_forced <= n + 1 <= self.max_tokens:
+            raise ValueError("decode exceeds the context or token capacity")
+        assert 0 <= seed < 1 << 24
+        self._write_tokens(tokens, n_forced)
         self.sampling.write(torch.tensor([1 / temperature if temperature > 0 else 0, seed], dtype=torch.float32))
-        if self.fp16:
-            # A token a step, through the stages in turn (decode_fp16.make_decode).
-            self._fp16_decode_steps(pos0, n, n_forced)
+        if self.fp16 or self.qwen3:
+            self._staged_decode_steps(pos0, n, n_forced)
         else:
             args = [
                 *self.args,
@@ -870,6 +918,15 @@ class Decoder:
         """Positions pos0 .. pos0 + len(tokens) - 1 from `tokens`: their KV cache
         entries and the conv state they leave, in chunks of prefill_rows."""
         n, R = len(tokens), self.prefill_rows
+        if self.qwen3:
+            # A forced prompt needs no extra output slot. The last prediction
+            # is discarded, or suppressed by the kernel at capacity.
+            if pos0 < 0 or pos0 + n > self.max_pos or not 1 <= n <= self.max_tokens:
+                raise ValueError("prompt exceeds the context or token capacity")
+            self._write_tokens(tokens, n)
+            self.sampling.write(bytes(8))
+            self._staged_decode_steps(pos0, n, n)
+            return
         assert R and pos0 >= 0 and 1 <= n <= self.max_tokens and pos0 + n <= self.max_pos
         chunks = -(-n // R)
         fits = pos0 + chunks * R <= self.max_pos
@@ -889,7 +946,7 @@ class Decoder:
                 # Match the prefill embedding's token clamp. Forced decode also
                 # uses the next token as an index when computing its score.
                 self.tokens.write(ids[batched:].clamp_(0, self.c.vocab - 1))
-                self._fp16_decode_steps(pos0 + batched, n - batched, n - batched)
+                self._staged_decode_steps(pos0 + batched, n - batched, n - batched)
                 self.seconds += seconds
         else:
             self.tokens.write(ids)

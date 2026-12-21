@@ -1,0 +1,272 @@
+"""Qwen3 stage binding, feedback across calls and device placement parity."""
+
+import os
+import struct
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from tilelang.engine.lower import extrac_params
+from tilelang.hexagon.runtime import session as runtime
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
+import bundle  # noqa: E402
+import decode_qwen3 as qwen  # noqa: E402
+import stages  # noqa: E402
+from decode import Decoder  # noqa: E402
+from quantize import build_tensors  # noqa: E402
+from tiny import tiny_qwen3  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def model(tmp_path_factory):
+    c, w, q = tiny_qwen3(vocab=1409, layers=3)
+    path = tmp_path_factory.mktemp("qwen") / "tiny.bundle"
+    bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
+    return str(path)
+
+
+class HostSession(runtime.Session):
+    """Use the real parameter plans and buffer views. Simulate one add per layer."""
+
+    def __init__(self, kernels, *, target, processes, domains, streamed_budget=0):
+        self.processes, self._domains = processes, tuple(domains or [3] * processes)
+        self.streamed_budget = streamed_budget
+        self._closed = False
+        self._allocations, self.storage, self.calls = {}, [], []
+        self.kernels = [runtime.SessionKernel(self, i, "decode", extrac_params(f), out) for i, (f, out) in enumerate(kernels)]
+
+    @property
+    def worker_capacities(self):
+        return (4,) * self.processes
+
+    def buffer(self, nbytes, processes=None, *, streamed=False):
+        bid = len(self.storage)
+        procs = tuple(range(self.processes) if processes is None else processes)
+        a = runtime._BufferAllocation(bid, nbytes, 1, processes=procs, streamed=streamed)
+        self._allocations[bid] = a
+        self.storage.append(bytearray(nbytes))
+        return runtime.DeviceBuffer(self, bid, nbytes, processes=procs, _allocation=a)
+
+    def _read(self, bid, offset, n):
+        return self.storage[bid][offset : offset + n]
+
+    def _write(self, bid, offset, raw):
+        self.storage[bid][offset : offset + len(raw)] = raw
+
+    def _load(self, bid, offset, nbytes, path, start):
+        with open(path, "rb") as f:
+            f.seek(start)
+            return f.readinto(memoryview(self.storage[bid])[offset : offset + nbytes])
+
+    def pipeline(self, calls, steps):
+        _, groups, _ = self._pipeline_plan(calls)
+        for p, local in groups.items():
+            runtime._stage_schedule(p, local, steps, self.streamed_budget)
+        self.calls.append((calls[0][2][-1].first, steps))
+        for s in range(steps):
+            for i, (kernel, _, args) in enumerate(calls):
+                tokens, _, scores, _, xs, pos0, forced, step = args[-8:]
+                t = step.first + s
+                if i == 0:
+                    value = struct.unpack("i", tokens.read(4, 4 * t))[0] + pos0 + t
+                else:
+                    value = struct.unpack("i", xs.read(4))[0]
+                value += int(kernel.params[0].shape[0])
+                if i + 1 < len(calls):
+                    xs.write(struct.pack("i", value))
+                elif t + 1 < forced:
+                    scores.write(struct.pack("f", -value), 4 * t)
+                elif t + 1 < tokens.nbytes // 4:
+                    tokens.write(struct.pack("i", value % 1409), 4 * (t + 1))
+
+    def last_run_seconds(self):
+        return 0.25
+
+    def close(self):
+        self._closed = True
+
+
+@pytest.mark.parametrize("options", [{"processes": 1}, {"domains": [3, 4]}, {"processes": 3}, {"streamed": True}])
+def test_qwen3_bindings_and_feedback(model, options, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime, "Session", HostSession)
+    h = bundle.read_header(model)
+    # Exercise both host writes and device file loads into nonzero offsets.
+    header = tmp_path / "tiny.header"
+    header.write_bytes(Path(model).read_bytes()[: h["data_offset"]])
+    d = Decoder(str(header), model, 512, 300, **options) if "domains" in options else Decoder(model, max_pos=512, max_tokens=300, **options)
+    try:
+        assert d.prefill_rows is None and not d.w8a8
+        assert d.session.domains == tuple(options.get("domains", [3] * options.get("processes", 1)))
+        sizes = list(map(len, d.session.storage))
+        assert sizes == sorted(sizes, reverse=True)
+        for st in d.stages:
+            args = st.decode
+            assert [b.nbytes for b in args] == [p.nbytes for p in d.session.kernels[st.kernel].plans[:-3]]
+            assert len({a.id for a in args[: len(qwen.STACKS)]}) == 1
+            with open(model, "rb") as f:
+                for k, buf in zip(qwen.BUNDLE_ARGS, args):
+                    assert buf.streamed == (k in qwen.STACKS and bool(options.get("streamed")))
+                    start = h["data_offset"] + h["tensors"][k]["offset"]
+                    if k in qwen.STACKS:
+                        start += bundle.part_nbytes(h, k, st.layers.start)
+                    elif not (st.first if k.startswith("embed") else st.last):
+                        assert buf.nbytes == 128
+                        continue
+                    f.seek(start)
+                    assert buf.read() == f.read(buf.nbytes)
+        ids = [1, 9, 23]
+        actual, _ = d.run(ids, 11, 257, len(ids))
+        for t in range(2, 257):
+            ids.append((ids[t] + 11 + t + 3) % d.c.vocab)
+        assert actual == ids
+        assert d.session.calls == [(0, 128), (128, 128), (256, 1)]
+        assert d.last_run_seconds() == 0.75
+        assert d.score([5, 8, 1]) == [-8.0, -12.0]
+        d.prefill(ids + [0] * (300 - len(ids)))
+        assert d.last_run_seconds() == 0.75
+        answer = next(d.stream([5, 8, 1], 4, reuse=True))
+        changed = [5, 8, 1, answer[0], 91]
+        assert next(d.stream(changed, 2, reuse=True)) == d.generate(changed, 2)
+        assert d._chat_backup is None and d.conv_states().numel() == 0
+        with pytest.raises(ValueError, match="forced token"):
+            d.generate([d.c.vocab], 1)
+    finally:
+        d.close()
+
+
+def test_qwen3_short_load_closes_before_dispatch(model, tmp_path, monkeypatch):
+    closed = []
+
+    class ShortLoad(HostSession):
+        def close(self):
+            if not self._closed:
+                closed.append(self.calls)
+            super().close()
+
+    monkeypatch.setattr(runtime, "Session", ShortLoad)
+    empty = tmp_path / "empty"
+    empty.touch()
+    with pytest.raises(ValueError, match="ends inside"):
+        Decoder(model, str(empty), max_pos=256, max_tokens=32, streamed=True)
+    assert closed == [[]]
+
+
+def test_streamed_window_wrap_and_handle_limit():
+    plan = stages.BufferPlan(1, budget=100)
+    for i, size in enumerate((40, 10, 50)):
+        plan.add(i, size, streamed=True)
+    plan.add("resident", 10)
+    assert plan.streamed_budget == 90 and plan.check() == [100]
+    plan = stages.BufferPlan(1, budget=4096)
+    for i in range(256):
+        plan.add(i, 1)
+    assert plan.check() == [256]
+    plan.add(256, 1)
+    with pytest.raises(ValueError, match="buffer limit"):
+        plan.check()
+
+
+def test_qwen3_rejects_prefill_and_bad_capacity_before_session(model, monkeypatch):
+    monkeypatch.setattr(runtime.Session, "__init__", lambda *a, **kw: pytest.fail("opened a session"))
+    with pytest.raises(ValueError, match="prefill_rows=None"):
+        Decoder(model, prefill_rows=128)
+    with pytest.raises(ValueError, match="W8A8 prefill is unavailable"):
+        Decoder(model, w8a8=True)
+    with pytest.raises(ValueError, match="256-aligned"):
+        Decoder(model, max_pos=384)
+
+
+def test_qwen3_cli(monkeypatch, tmp_path, capsys):
+    import bench
+    import generate
+    import ppl
+
+    decoder = Mock(prefill_rows=None, stages=[], qwen3=True)
+    decoder.c.bos, decoder.c.vocab = None, 1409
+    decoder.last_run_seconds.return_value = 0.25
+    make = Mock(return_value=decoder)
+    text = Mock(eos=7)
+    text.chat.return_value = [13, 27]
+    text.decode.return_value = "answer"
+
+    def stream(prompt, n, temperature, seed, *, timings, reuse):
+        timings.append(("decode", 3, 0.25))
+        yield [17, 18]
+
+    decoder.stream.side_effect = stream
+    monkeypatch.setattr(generate, "Decoder", make)
+    monkeypatch.setattr(generate, "Text", lambda _: text)
+    args = ["generate", "host", "device", "ckpt", "--prompt", "hi", "--no-think", "--show-ids", "--domains", "3,4"]
+    monkeypatch.setattr(sys, "argv", args)
+    generate.main()
+    assert make.call_args.kwargs["domains"] == [3, 4]
+    text.chat.assert_called_once_with([{"role": "user", "content": "hi"}], enable_thinking=False)
+    assert "reply IDs [17, 18]" in capsys.readouterr().out
+
+    monkeypatch.setattr(bench, "Decoder", make)
+    monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--streamed", "--pp", "0", "--tg", "128", "--runs", "1"])
+    bench.main()
+    assert make.call_args.kwargs["streamed"]
+    decoder.run.assert_called_once_with([0], 0, 128, 1, 0.0)
+
+    corpus = tmp_path / "text"
+    corpus.write_text("two windows")
+    text.encode.return_value = list(range(2048))
+    decoder.score.return_value = [-1.0] * 1023
+    monkeypatch.setattr(ppl, "Decoder", make)
+    monkeypatch.setattr(ppl, "Text", lambda _: text)
+    monkeypatch.setattr(sys, "argv", ["ppl", "host", "device", "ckpt", "--text", str(corpus), "--processes", "2"])
+    ppl.main()
+    assert make.call_args.kwargs == {"prefill_rows": None, "processes": 2}
+    assert [call.args[0] for call in decoder.score.call_args_list] == [list(range(1024)), list(range(1024, 2048))]
+
+
+def _device_result(path, **options):
+    d = Decoder(path, max_pos=256, max_tokens=32, **options)
+    try:
+        prompt = [7, 1408, 11, 1053, 8]
+        ids, logits = d.run(prompt, 0, 12, len(prompt))
+        cache = [x for k, v, _ in d.kv_positions(12) for x in (k, v)]
+        d.reset()
+        d.prefill(prompt[:-1])
+        rest, final = d.run(prompt[-1:], len(prompt) - 1, 8, 1)
+        assert rest == ids[len(prompt) - 1 :] and torch.equal(final, logits)
+        scores = d.score(prompt)
+        sampled = d.generate(prompt, 8, 1.0, 37)
+        d.CALL_STEPS = 3
+        assert d.generate(prompt, 8, 1.0, 37) == sampled
+        assert d.generate(prompt, 8) == ids[len(prompt) :]
+        assert d.score(prompt) == scores
+        chunk = next(d.stream(prompt, 4, reuse=True))
+        followup = prompt + [chunk[0], 73, 81]
+        assert next(d.stream(followup, 3, reuse=True)) == d.generate(followup, 3)
+        return ids, sampled, scores, [logits, *cache]
+    finally:
+        d.close()
+
+
+@pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
+def test_qwen3_placements_device(model):
+    """Bitwise equality across resident processes and one streamed process."""
+    ids, sampled, scores, tensors = _device_result(model, processes=1)
+    for options in ({"processes": 2}, {"processes": 3}, {"streamed": True}):
+        actual, sampled2, scores2, tensors2 = _device_result(model, **options)
+        assert (actual, sampled2, scores2) == (ids, sampled, scores), options
+        for a, b in zip(tensors, tensors2, strict=True):
+            assert torch.equal(a, b), options
+
+
+@pytest.mark.skipif(
+    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("TL_HEXAGON_DOMAINS") != "3,4",
+    reason="requires both SA8650 cDSPs",
+)
+def test_qwen3_domains_device(model):
+    local = _device_result(model, domains=[3, 3])
+    across = _device_result(model, domains=[3, 4])
+    assert local[:3] == across[:3]
+    for a, b in zip(local[-1], across[-1], strict=True):
+        assert torch.equal(a, b)

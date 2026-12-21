@@ -1,7 +1,7 @@
-"""Host-side layer placement, resident buffers and execution of LFM stages.
+"""Host-side layer placement, buffer planning and execution of decoder stages.
 
-A stage is identified by its position in the pipeline. Only placement assigns
-a process. Today each stage has one process and all its buffers stay mapped.
+Stages run in pipeline order. Several can share a process and equal stages
+can use the same kernel with different weights and cache buffers.
 """
 
 from __future__ import annotations
@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache
-from itertools import combinations
+from itertools import accumulate, combinations, pairwise
+from math import prod
 from typing import TYPE_CHECKING
 
 import torch
@@ -36,6 +37,11 @@ class Stage:
     prefill: list = field(default_factory=list)
     kv: list = field(default_factory=list)
     conv_state: DeviceBuffer | None = None
+    kernel: int | None = None
+
+
+def _stages(parts, streamed=False):
+    return [Stage(i, part, process=0 if streamed else i, first=i == 0, last=i == len(parts) - 1) for i, part in enumerate(parts)]
 
 
 def placements(layers: int, processes, cost: Callable[[range], int]):
@@ -59,7 +65,7 @@ def placements(layers: int, processes, cost: Callable[[range], int]):
     for count in range(1, most + 1) if processes == "auto" else [processes]:
         choices = (ranges(cuts) for cuts in combinations(range(1, layers), count - 1))
         for parts in sorted(choices, key=lambda parts: max(map(cost, parts))):
-            yield [Stage(i, part, process=i, first=i == 0, last=i == count - 1) for i, part in enumerate(parts)]
+            yield _stages(parts)
 
 
 @dataclass
@@ -67,35 +73,79 @@ class Buffer:
     nbytes: int
     processes: list[int] | None
     fill: Callable[[DeviceBuffer, str, str | None], None] | None
+    streamed: bool = False
 
 
 class BufferPlan:
     """One entry per allocation. Shared buffers count once in each mapping."""
 
-    def __init__(self, processes: int, budget: int):
+    def __init__(self, processes: int, budget: int, *, page_size: int = 1):
         self.budget = budget
         self.processes = processes
+        self.page_size = page_size
         self.buffers: dict[str | tuple, Buffer] = {}
+        self.views = {}
         # Extra allocations with disjoint lifetimes, outside the resident set.
         self.temporary = [0] * processes
 
-    def add(self, key, nbytes: int, processes=None, fill=None) -> None:
-        if key in self.buffers:
+    def add(self, key, nbytes: int, processes=None, fill=None, *, streamed=False) -> None:
+        if key in self.buffers or key in self.views:
             raise ValueError(f"duplicate buffer {key}")
-        self.buffers[key] = Buffer(nbytes, processes, fill)
+        if streamed and self.processes != 1:
+            raise ValueError("streamed stages share one process")
+        self.buffers[key] = Buffer(nbytes, processes, fill, streamed)
+
+    def pack(self, key, parts, processes, *, streamed=False):
+        """Pack (key, bytes, initializer) triples into one fd with HVX-aligned views."""
+        end = 0
+        initializers = []
+        for name, size, init in parts:
+            if size <= 0 or name in self.buffers or name in self.views:
+                raise ValueError(f"invalid packed buffer {name} of {size} bytes")
+            self.views[name] = (key, end, size)
+            if init is not None:
+                initializers.append((end, size, init))
+            end += -(-size // 128) * 128
+
+        def fill(buf, path, device_path):
+            for start, size, init in initializers:
+                init(buf.at(start, size), path, device_path)
+
+        self.add(key, self._mapped(end), processes, fill, streamed=streamed)
+
+    def _mapped(self, nbytes):
+        return -(-nbytes // self.page_size) * self.page_size
+
+    @property
+    def streamed_budget(self) -> int:
+        """One streamed root per stage in declaration order, including the wrap."""
+        sizes = [self._mapped(b.nbytes) for b in self.buffers.values() if b.streamed]
+        if len(sizes) < 2:
+            return sum(sizes)
+        return max(size + sizes[i - 1] for i, size in enumerate(sizes))
 
     def check(self) -> list[int]:
         """Check all mappings before opening a session or allocating a buffer."""
-        totals = self.temporary.copy()
+        # Views share the agent handle of their root. The DSP's separate
+        # address table also holds the turn word in multi-process sessions.
+        if len(self.buffers) + int(any(self.temporary)) > 256:
+            raise ValueError("stage plan exceeds the session buffer limit")
+        handles = [int(self.processes > 1) + int(bool(n)) for n in self.temporary]
+        streamed = self.streamed_budget
+        totals = [n + streamed for n in self.temporary]
         for key, buf in self.buffers.items():
             if not 0 < buf.nbytes < 1 << 31:
                 raise ValueError(f"buffer {key} needs {buf.nbytes} bytes, expected a positive size below 2 GiB")
             mapped = range(self.processes) if buf.processes is None else set(buf.processes)
             if not mapped or any(not 0 <= p < self.processes for p in mapped):
                 raise ValueError(f"buffer {key} has invalid process mappings {buf.processes}")
-            for p in mapped:
-                totals[p] += buf.nbytes
+            if not buf.streamed:
+                for p in mapped:
+                    handles[p] += 1
+                    totals[p] += self._mapped(buf.nbytes)
         for p, total in enumerate(totals):
+            if handles[p] > 256:
+                raise ValueError(f"process {p} exceeds the resident mapping limit")
             if self.temporary[p] >= 1 << 31:
                 raise ValueError(f"process {p} needs a temporary buffer of {self.temporary[p]} bytes, expected below 2 GiB")
             if total > self.budget:
@@ -108,9 +158,12 @@ class BufferPlan:
         self.check()
         result = {}
         for key, buf in sorted(self.buffers.items(), key=lambda item: -item[1].nbytes):
-            result[key] = session.buffer(buf.nbytes, buf.processes)
+            options = {"streamed": True} if buf.streamed else {}
+            result[key] = session.buffer(buf.nbytes, buf.processes, **options)
             if buf.fill is not None:
                 buf.fill(result[key], path, device_path)
+        for key, (root, start, size) in self.views.items():
+            result[key] = result[root].at(start, size)
         return result
 
 
@@ -118,7 +171,10 @@ def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, 
     """Run consecutive steps of a decode or prefill, summing device call times."""
     seconds = 0.0
     for s0 in range(0, steps, call_steps):
-        calls = [(session.kernels[first + st.index], st.process, [*a, session.STEP + s0]) for st, a in zip(stages, args, strict=True)]
+        calls = []
+        for st, a in zip(stages, args, strict=True):
+            k = st.index if st.kernel is None else st.kernel
+            calls.append((session.kernels[first + k], st.process, [*a, session.STEP + s0]))
         session.pipeline(calls, min(call_steps, steps - s0))
         seconds += session.last_run_seconds()
     return seconds
@@ -287,3 +343,175 @@ def open_fp16(c: Config, header: dict, path: str, device_path: str | None, max_p
         session.close()
         raise
     return session, stages, row_major, bufs
+
+
+def _validate_qwen3(c, header):
+    """Check the writer's layouts as well as the kernel's logical shapes."""
+    import decode_qwen3 as q
+
+    tensors = header["tensors"]
+    shapes = {k: tuple(t["shape"]) for k, t in tensors.items()}
+    q.stage_shapes(c, shapes, range(c.layers))
+    for name in q.BUNDLE_ARGS:
+        t = tensors[name]
+        dtype, bits, layout = "float32", 32, "row_major"
+        if name in q.PROJECTIONS or name == "head":
+            bits, group, block = (8, c.dim, q.HEAD_BLOCK) if name == "head" else (4, 64, q.BLOCK)
+            meta = header["quant"].get(name, {})
+            if (meta.get("bits"), meta.get("group"), meta.get("block")) != (bits, group, block):
+                raise ValueError(f"invalid quantization for {name}")
+            if name == "head" and meta.get("padded_rows") != shapes[name][2]:
+                raise ValueError("invalid padded_rows for head")
+            dtype, layout = f"int{bits}", "panel"
+        elif name == "embed":
+            dtype, bits = "int8", 8
+        elif name.endswith(".scale") and name != "embed.scale":
+            dtype, bits = "float16", 16
+        if (t["dtype"], t["layout"], t["nbytes"]) != (dtype, layout, prod(shapes[name]) * bits // 8):
+            raise ValueError(f"invalid dtype, layout or byte count for {name}")
+
+
+def _qwen3_buffers(c: Config, header: dict, max_pos: int, max_tokens: int, stages: list[Stage], streamed: bool) -> BufferPlan:
+    """Pack the stacks by layer range. Only these roots can be streamed."""
+    import decode_fp16 as fp
+    import decode_qwen3 as q
+
+    plan = BufferPlan(1 if streamed else len(stages), fp.PROCESS_BUDGET, page_size=4096)
+    first, last = stages[0].process, stages[-1].process
+
+    def tensor(name, st=None):
+        start, count = (st.layers.start, len(st.layers)) if st else (0, None)
+
+        def fill(buf, path, device_path):
+            bundle.load_part(buf, path, header, name, start, count, device_path)
+
+        return ((st.index, name) if st else name, bundle.part_nbytes(header, name, count), fill)
+
+    @cache
+    def tables():
+        return fp.rope_tables(c, max_pos)
+
+    rope = fp.RopeLayout(c)
+    for j, key in enumerate(("cos", "sin")):
+        plan.add(key, rope.nbytes(max_pos), fill=lambda buf, path, device, j=j: buf.write(tables()[j]))
+    plan.add("xs", c.dim * 4)
+    plan.add("tokens", max_tokens * 4, sorted({first, last}))
+    plan.add("logits", c.vocab * 4, [last])
+    plan.add("scores", max_tokens * 4, [last])
+    plan.add("sampling", 8, [last])
+    embed = ("embed", "embed.scale")
+    head = ("head", "head.scale", "final_norm")
+    plan.pack("embedding", [tensor(k) for k in embed], [first])
+    plan.pack("classifier", [tensor(k) for k in head], [last])
+
+    for st in stages:
+        i, procs = st.index, [st.process]
+        plan.pack((i, "weights"), [tensor(k, st) for k in q.STACKS], procs, streamed=streamed)
+        rows = fp.kv_plan(c, max_pos, st.layers)[2]
+        for key in ("kv_k", "kv_v"):
+            plan.add((i, key), c.kv_heads * rows * c.head_dim * 2, procs)
+
+        # Absent arguments are never accessed but still need their full
+        # formal extents. Keep them private to avoid extra endpoint mappings.
+        local = {"x": c.dim * 4, "mix": c.dim * 4, "ff": c.ff * 4, "cand": q.NW * 4 * 4}
+        if not st.first:
+            local.update(dict.fromkeys(embed, 128))
+        if not st.last:
+            local.update(dict.fromkeys(head, 128))
+            local.update(logits=128, scores=max_tokens * 4, sampling=8)
+        if not st.first and not st.last:
+            local["tokens"] = max_tokens * 4
+        plan.pack((i, "scratch"), [((i, k), size, None) for k, size in local.items()], procs)
+    return plan
+
+
+def plan_qwen3(c: Config, header: dict, max_pos: int, processes, max_tokens: int, *, streamed=False, domains=None):
+    """P1 balances equal-cost FULL layers plus the two resident endpoints.
+
+    P2 keeps endpoints, scratch and all KV in one process. Space successive
+    cuts evenly to minimize the largest cyclic pair of weight mappings.
+    """
+    import decode_fp16 as fp
+    import decode_qwen3 as q
+    from tilelang.hexagon.runtime.session import Session
+
+    if not 0 < max_pos <= 40960 or max_pos % fp.POS_BLOCK or max_tokens < 2:
+        raise ValueError("Qwen3 needs a 256-aligned context in [256, 40960] and at least two token slots")
+    _validate_qwen3(c, header)
+    limit = Session.MAX_PROCESSES
+    if domains is not None:
+        if not domains or processes not in ("auto", len(domains)):
+            raise ValueError("domains must list one domain per process")
+        if any(domains.count(d) > limit for d in domains):
+            raise ValueError(f"at most {limit} processes can share a domain")
+        processes = len(domains)
+        limit *= len(set(domains))
+    if streamed:
+        if processes not in ("auto", 1):
+            raise ValueError("streamed Qwen3 uses one process")
+        # With only two stages a current/next pair maps every weight.
+        counts = range(min(3, c.layers), c.layers + 1)
+    else:
+        most = min(c.layers, limit)
+        if processes != "auto" and not 1 <= processes <= most:
+            raise ValueError(f"Qwen3 needs 1 to {most} processes")
+        counts = range(1, most + 1) if processes == "auto" else [processes]
+
+    per_layer = sum(bundle.part_nbytes(header, k, 1) for k in q.STACKS) + c.kv_heads * c.head_dim * max_pos * 4
+    for count in counts:
+        if streamed:
+            bounds = [i * c.layers // count for i in range(count + 1)]
+        else:
+            # Each stage needs at least one layer. Adding each remaining
+            # equal increment to the lightest stage minimizes peak load.
+            sizes, extra = [1] * count, [0] * count
+            extra[0] += sum(bundle.part_nbytes(header, k) for k in ("embed", "embed.scale"))
+            extra[-1] += sum(bundle.part_nbytes(header, k) for k in ("head", "head.scale", "final_norm")) + c.vocab * 4
+            for _ in range(c.layers - count):
+                sizes[min(range(count), key=lambda i: sizes[i] * per_layer + extra[i])] += 1
+            bounds = accumulate(sizes, initial=0)
+        parts = _stages([range(a, b) for a, b in pairwise(bounds)], streamed)
+        plan = _qwen3_buffers(c, header, max_pos, max_tokens, parts, streamed)
+        try:
+            plan.check()
+        except ValueError as error:
+            failure = str(error)
+            continue
+        return parts, plan
+    raise ValueError(f"no Qwen3 placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}")
+
+
+def open_qwen3(
+    c: Config, header: dict, path: str, device_path: str | None, max_pos: int, max_tokens: int, processes, *, streamed=False, domains=None
+):
+    """Open a strict-turn pipeline, sharing identical stage kernels."""
+    import decode_qwen3 as q
+    from decode import make_decode
+    from tilelang.backend.target import determine_target
+    from tilelang.hexagon.runtime.session import Session
+
+    stages, plan = plan_qwen3(c, header, max_pos, processes, max_tokens, streamed=streamed, domains=domains)
+    shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
+    kernels, indices = [], {}
+    for st in stages:
+        key = (st.first, st.last, len(st.layers))
+        if key not in indices:
+            indices[key] = len(kernels)
+            kernels.append((make_decode(c, shapes, max_pos, max_tokens, st.layers), []))
+        st.kernel = indices[key]
+
+    target = determine_target("hexagon", return_object=True)
+    options = {"streamed_budget": plan.streamed_budget} if streamed else {}
+    session = Session(kernels, target=target, processes=plan.processes, domains=domains, **options)
+    try:
+        if min(session.worker_capacities) < q.NW:
+            raise ValueError(f"Qwen3 needs {q.NW} workers on every process")
+        bufs = plan.allocate(session, path, device_path)
+        keys = (*q.BUNDLE_ARGS, "cos", "sin", "kv_k", "kv_v", "x", "mix", "ff", "cand", "tokens", "logits", "scores", "sampling", "xs")
+        for st in stages:
+            st.kv = [bufs[st.index, k] for k in ("kv_k", "kv_v")]
+            st.decode = [bufs[st.index, k] if (st.index, k) in bufs else bufs[k] for k in keys]
+    except BaseException:
+        session.close()
+        raise
+    return session, stages, bufs

@@ -1,4 +1,4 @@
-"""LFM2 on the device in the style of llama-bench: prompt processing (ppN, a
+"""LFM2, LFM3 and Qwen3 in the style of llama-bench: prompt processing (ppN, a
 random prompt of N tokens through the prefill) and token generation (tgN, N
 tokens after a one-token prompt, greedy or sampled at `--temperature`), each
 the median of `--runs` runs. A run is timed on the phone around the kernel's
@@ -13,8 +13,8 @@ after D positions of context, a random prompt prefilled outside its timing
 
 The bundle is read on the host for its header and on the device for its
 tensors (push it there once). Without a prefill kernel (`--prefill-rows
-none`), ppN runs the prompt through the decode, a token a step. A group-64
-Q4 bundle prefills with the token-batch W8A8 kernel on as many workers as
+none`), ppN runs the prompt through the decode, a token a step. Qwen3 uses
+this path by default. A group-64 LFM2 Q4 bundle prefills with the token-batch W8A8 kernel on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
 auto`), its layers split among them (decode_fp16.plan_stages).
@@ -29,7 +29,7 @@ import time
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decode import Decoder, add_prefill_arguments, prefill_options  # noqa: E402
+from decode import Decoder, add_placement_arguments, add_prefill_arguments, placement_options, prefill_options  # noqa: E402
 
 
 def prefill_name(decoder) -> str:
@@ -50,9 +50,8 @@ def main():
     p.add_argument("--temperature", type=float, default=0.0, help="sample the generated tokens (0: greedy)")
     p.add_argument("--runs", type=int, default=5)
     p.add_argument("--prefill-rows", default="auto", help="the prefill's chunk (Decoder's prefill_rows)")
-    p.add_argument("--max-pos", type=int, default=4096, help="the KV cache's positions (Decoder's max_pos)")
     p.add_argument("--depth", type=int, default=0, help="positions of context before each test, prefilled untimed")
-    p.add_argument("--processes", default="auto", help="the DSP processes of the fp16 bundle (Decoder's processes)")
+    add_placement_arguments(p)
     add_prefill_arguments(p)
     p.add_argument("--profile-prefill", action="store_true", help="report cycles per W8A8 phase")
     args = p.parse_args()
@@ -61,28 +60,31 @@ def main():
     t0 = time.time()
     named = {"auto": "auto", "none": None}
     rows = named[args.prefill_rows] if args.prefill_rows in named else int(args.prefill_rows)
-    processes = args.processes if args.processes == "auto" else int(args.processes)
     decoder = Decoder(
         args.bundle,
         args.device_bundle,
-        max_pos=args.max_pos,
-        max_tokens=args.max_pos,
         prefill_rows=rows,
-        processes=processes,
         profile_prefill=args.profile_prefill,
+        **placement_options(args),
         **prefill_options(args),
     )
     stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
+    if decoder.qwen3 and stages:
+        stages += f" on domains {decoder.session.domains}"
+        if args.streamed:
+            stages += f", {decoder.session.streamed_budget} streamed bytes at once"
     print(
         f"session ready in {time.time() - t0:.0f} s; prefill: {prefill_name(decoder)}"
         + (f"; the layers' stages: {stages}" if stages else "")
     )
     torch.manual_seed(0)
     depth = args.depth
-    prompt = torch.randint(1000, decoder.c.vocab, (depth + max(pp + [1]),)).tolist()
+    prompt = torch.randint(1000 if decoder.c.vocab > 1000 else 0, decoder.c.vocab, (depth + max(pp + [1]),)).tolist()
+    # Qwen3 has no BOS. Use a fixed real vocabulary ID for all placements.
+    start = decoder.c.bos if decoder.c.bos is not None else 0
 
     def prefill(tokens, pos0=0):
-        if decoder.prefill_rows:
+        if decoder.prefill_rows or decoder.qwen3:
             decoder.prefill(tokens, pos0)
         else:
             decoder.run(tokens, pos0, len(tokens), len(tokens))
@@ -124,7 +126,7 @@ def main():
                             for w, phases in enumerate(layer):
                                 print(b, l, name, w, phases[phase], *counters[b, l, w, phase].tolist())
         for n in tg:
-            s = median(lambda n=n: decoder.run([decoder.c.bos], depth, n, 1, args.temperature))
+            s = median(lambda n=n: decoder.run([start], depth, n, 1, args.temperature))
             print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
     finally:
         decoder.close()

@@ -21,9 +21,9 @@ measured with.
 | `convert.py` | The fp16 bundle of an LFM2 or LFM3 checkpoint: its projections in HMX's Crouton tiles. |
 | `bundle.py` | The bundle file: one header and every tensor the kernels read, in their layouts. |
 | `stream.py` | The weight streams of the kernels (4-bit panels or fp16 Crouton tiles), and the decode's w4a16 GEMV blocks. |
-| `decode.py` | The decode kernel: every token of a generation in one call; and `Decoder`, which holds a bundle's kernels, the fp16 one's over as many DSP processes as its context needs. |
+| `decode.py` | LFM2's Q4 decode kernel and the `Decoder` interface for all three models. |
 | `decode_fp16.py` | The fp16 decode kernel for LFM2 and LFM3, one token per call and one kernel per stage. |
-| `stages.py` | Layer placement, buffer planning and execution of the fp16 stages. |
+| `stages.py` | Layer placement, buffer planning and execution for fp16 and Qwen3 Q4. |
 | `decode_qwen3.py` | Qwen3 Q4 decode with fp16 tiled KV, one token per stage call. |
 | `prefill_fp16.py` | The fp16 bundle's prefill kernel: a chunk of 256 rows of a prompt a call, on HMX, a kernel for each stage of the layers. |
 | `prefill_int8.py` | The default prefill of a group-64 Q4 bundle: token batches of a prompt through W8A8 GEMMs on HMX, layer by layer, in one call. |
@@ -39,11 +39,39 @@ measured with.
 
 ## Qwen3 decode
 
+`Decoder` runs an untied Qwen3 Q4 bundle through the decode kernel one token
+at a time, including the prompt. Leave `prefill_rows` automatic or set it to
+`None`. The host can use a header copy when the device has the full bundle.
+
+    python generate.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B \
+        --prompt "Why is the sky blue?" --no-think --show-ids --max-new 32
+    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 0 --tg 128 --streamed
+    python ppl.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B --text wikitext2_test.txt --windows 1
+
+All three commands take the same placement options. Each token passes
+through the stages in strict order before the next token starts.
+
+- By default the planner uses the fewest processes that fit the context,
+  with one resident stage each. For Qwen3-8B this gives 18/18 layers at
+  4096 positions and 11/14/11 at `--max-pos 32768`. Use `--processes N`
+  to request a count. On a dual-cDSP Linux board, `--domains 3,4` places
+  two processes on separate cDSPs. The list determines the process count.
+- `--streamed` uses a single process. Each stage's layer weights share one
+  allocation with aligned views. The current and next allocations fit
+  together, including the transition to the next token. At 4096 positions
+  Qwen3-8B uses four stages of nine layers. The embedding, head, KV cache
+  and scratch stay mapped, so this mode cannot fit the 32K cache.
+
+In Python, pass `processes=2`, `domains=[3, 4]` or `streamed=True` to
+`Decoder`. The planner checks the mapping budget before opening a session.
+Qwen3 has no initial BOS. The generation benchmark starts from token 0.
+Perplexity scores tokens 1 through 1023 in each 1024-token text window.
+
 `decode.make_decode(c, shapes, max_pos, max_tokens, layers)` selects the
 Qwen3 kernel for untied Q4 bundles with full attention and 128-wide heads.
 Pass the whole bundle's tensor shapes and a contiguous layer range. Omitting
-the range builds a single stage for all layers. Call the kernel directly
-through `Session.pipeline`. The higher-level `Decoder` still runs LFM.
+the range builds a single stage for all layers. `stages.open_qwen3`
+binds these kernels for `Session.pipeline`.
 
 The stage takes `decode_qwen3.BUNDLE_ARGS` in order. Use `stage_shapes` for
 local extents and slice each entry of `STACKS` on the layer axis, including
