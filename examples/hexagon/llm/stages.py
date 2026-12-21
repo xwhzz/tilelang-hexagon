@@ -502,7 +502,18 @@ def _qwen3_buffers(
     return plan
 
 
-def plan_qwen3(c: Config, header: dict, max_pos: int, processes, max_tokens: int, *, streamed=False, domains=None, tensor_parallel=False):
+def plan_qwen3(
+    c: Config,
+    header: dict,
+    max_pos: int,
+    processes,
+    max_tokens: int,
+    *,
+    streamed=False,
+    domains=None,
+    tensor_parallel=False,
+    profile_decode=False,
+):
     """P1 balances equal-cost FULL layers plus the two resident endpoints.
 
     P2 keeps endpoints, scratch and all KV in one process. Space successive
@@ -516,11 +527,19 @@ def plan_qwen3(c: Config, header: dict, max_pos: int, processes, max_tokens: int
     if not 0 < max_pos <= 40960 or max_pos % fp.POS_BLOCK or max_tokens < 2:
         raise ValueError("Qwen3 needs a 256-aligned context in [256, 40960] and at least two token slots")
     _validate_qwen3(c, header)
+    if profile_decode and not tensor_parallel:
+        raise ValueError("decode profiling requires tensor parallelism")
     if tensor_parallel:
         if streamed or processes not in ("auto", 2) or (domains is not None and list(domains) != [3, 4]):
             raise ValueError("tensor-parallel Qwen3 needs two resident processes on domains 3,4")
         parts = [Stage(p, range(c.layers), p, first=True, last=True) for p in range(2)]
         plan = _qwen3_buffers(c, header, max_pos, max_tokens, parts, False, tensor_parallel=True)
+        if profile_decode:
+            import decode_profile as prof
+
+            size = max_tokens * q.gang_workers(c) * len(prof.PHASES) * len(prof.FIELDS) * 8
+            for st in parts:
+                plan.add((st.index, "times"), size, [st.process])
         plan.check()
         return parts, plan
     limit = Session.MAX_PROCESSES
@@ -578,6 +597,7 @@ def open_qwen3(
     streamed=False,
     domains=None,
     tensor_parallel=False,
+    profile_decode=False,
 ):
     """Share identical stage kernels, including both ranks of a gang."""
     import decode_qwen3 as q
@@ -586,7 +606,15 @@ def open_qwen3(
     from tilelang.hexagon.runtime.session import Session
 
     stages, plan = plan_qwen3(
-        c, header, max_pos, processes, max_tokens, streamed=streamed, domains=domains, tensor_parallel=tensor_parallel
+        c,
+        header,
+        max_pos,
+        processes,
+        max_tokens,
+        streamed=streamed,
+        domains=domains,
+        tensor_parallel=tensor_parallel,
+        profile_decode=profile_decode,
     )
     if tensor_parallel:
         domains = [3, 4]
@@ -597,7 +625,7 @@ def open_qwen3(
         key = (st.first, st.last)
         if key not in indices:
             indices[key] = len(kernels)
-            func = q.make_decode(c, shapes, max_pos, max_tokens, st.layers, tensor_parallel=tensor_parallel)
+            func = q.make_decode(c, shapes, max_pos, max_tokens, st.layers, tensor_parallel=tensor_parallel, profile=profile_decode)
             kernels.append(q.lower_stage(func, target))
         st.kernel = indices[key]
 
@@ -609,6 +637,8 @@ def open_qwen3(
             raise ValueError(f"Qwen3 needs {workers} workers on every process")
         bufs = plan.allocate(session, path, device_path)
         keys = q.GANG_ARGS if tensor_parallel else q.BUFFER_ARGS
+        if profile_decode:
+            keys = (*keys, "times")
         for st in stages:
             st.kv = [bufs[st.index, k] for k in ("kv_k", "kv_v")]
             st.decode = [bufs[st.index, k] if (st.index, k) in bufs else bufs[k] for k in keys]

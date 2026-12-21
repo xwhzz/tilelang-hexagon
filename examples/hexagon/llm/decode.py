@@ -80,10 +80,10 @@ def store_block(b, rw, rs, k, xq, sa, acc, D: int, dst, off):
 
 
 @T.macro
-def residual_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, x, row0):
+def residual_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, x, row0, clock=None):
     """Block b: rows row0 + (b // slices) * BLOCK, slice b % slices of the input;
     after the last slice, the rows' sums are added to the residual x."""
-    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, 64, b % slices == 0)
+    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, 64, b % slices == 0, clock)
     if b % slices == slices - 1:
         r0 = row0 + b // slices * BLOCK
         for j in T.Parallel(BLOCK):
@@ -640,6 +640,7 @@ class Decoder:
         streamed: bool = False,
         domains: list[int] | None = None,
         tensor_parallel: bool = False,
+        profile_decode: bool = False,
         w8a8: bool | None = None,
         prefill_workers: int | None = None,
         profile_prefill: bool = False,
@@ -651,6 +652,9 @@ class Decoder:
         self.fp16 = fp16 = not header["quant"]
         self.qwen3 = not fp16 and not c.tied
         self.tensor_parallel = tensor_parallel
+        if profile_decode and not tensor_parallel:
+            raise ValueError("decode profiling requires tensor parallelism")
+        self.profile_decode = profile_decode
         if self.qwen3:
             if prefill_rows not in ("auto", None):
                 raise ValueError("Qwen3 runs prompts through decode, use prefill_rows=None")
@@ -679,7 +683,10 @@ class Decoder:
                 streamed=streamed,
                 domains=domains,
                 tensor_parallel=tensor_parallel,
+                profile_decode=profile_decode,
             )
+            if profile_decode:
+                self.decode_times = [bufs[st.index, "times"] for st in self.stages]
             self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
         elif fp16:
             self._open_fp16(bundle_path, device_path, processes)
@@ -973,6 +980,19 @@ class Decoder:
             state = (*self.rope, self.kv_k, self.kv_v, self.conv_state, self.kinds)
             self.session.kernels[1](*self.prefill_args, *state, *self.batch_scratch, self.tokens, pos0, n)
             self.seconds = self.session.last_run_seconds()
+
+    def decode_profile(self, n):
+        """Last n-step P4 run in pcycles [rank, token, worker, phase, field]."""
+        import decode_profile as prof
+        from decode_qwen3 import gang_workers
+
+        if not self.profile_decode:
+            raise ValueError("decode profiling was disabled")
+        if not 0 < n <= self.max_tokens:
+            raise ValueError("invalid decode profile length")
+        shape = (n, gang_workers(self.c), len(prof.PHASES), len(prof.FIELDS))
+        size = 8 * math.prod(shape)
+        return torch.stack([torch.frombuffer(bytearray(buf.read(size)), dtype=torch.int64).view(shape) for buf in self.decode_times])
 
     def prefill_profile(self, n, *, details=False):
         """Phase intervals and optionally their subcounters, by batch, layer and worker."""

@@ -115,11 +115,16 @@ def test_qwen3_tensor_parallel_8b_plan():
         stages.plan_qwen3(c, header, 32768, "auto", 32768, tensor_parallel=True)
 
 
-def test_qwen3_tensor_parallel_8b_lowers():
+@pytest.mark.parametrize("profile", [False, True])
+def test_qwen3_tensor_parallel_8b_lowers(profile):
     c = _wide(36)
-    func = qwen.make_decode(c, _shapes(c), 4096, 4096, tensor_parallel=True)
+    func = qwen.make_decode(c, _shapes(c), 4096, 4096, tensor_parallel=True, profile=profile)
     _, src, params, _ = qwen.lower_stage(func, {"kind": "hexagon", "mcpu": "hexagonv73"})
-    assert qwen.gang_workers(c) == 4 and len(params) == len(qwen.GANG_ARGS) + 5
+    assert qwen.gang_workers(c) == 4 and len(params) == len(qwen.GANG_ARGS) + 5 + int(profile)
+    assert ("HAP_perf_get_pcycles" in src) == profile
+    assert ("times_w[" in src) == profile
+    if profile:
+        assert list(params[-6].shape) == [4096, 4, 7, 6]
     assert int(re.search(r"tl_vtcm_worker_arenas\((\d+)u\)", src)[1]) * 4 <= 8 << 20
     assert src.count("for (int32_t layer = 0;") == 1
     # Embedding broadcast, mix, O residual, SwiGLU, W2 residual, head.

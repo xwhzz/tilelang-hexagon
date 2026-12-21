@@ -43,6 +43,7 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convert  # noqa: E402
+import decode_profile as prof  # noqa: E402
 from convert import TILE, qkv_group  # noqa: E402
 from decode import add_gumbel  # noqa: E402
 from model import CONV, SLIDING, Config, Model, rope_angles, rotary_pairs  # noqa: E402
@@ -380,6 +381,7 @@ def attend(
     mask_v_tail: bool = False,
     fetch=fetch_kv,
     fetch_groups: int = 2,
+    clock=None,
 ):
     """out[0, out0 + g * HD + d] = gate(g) softmax(q_g K^T / sqrt(HD)) V over
     positions [first, pos] of KV head kvh, for the `group` query heads at
@@ -436,7 +438,7 @@ def attend(
         if cooperative:
             # Preserve the online reduction and the prefetched KV slot only
             # after this block's GEMM has materialized its output.
-            T.sync_grid()
+            prof.sync(clock)
     # The loop's last step drained the queue; the wait tells the DMA queue's
     # bound (PlanDMAQueue), which cannot prove that the loop runs at all.
     T.dma_wait()

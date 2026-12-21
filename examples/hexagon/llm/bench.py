@@ -41,6 +41,26 @@ def prefill_name(decoder) -> str:
     return "fp16" if decoder.fp16 else "4-bit"
 
 
+def print_decode_profile(decoder, n):
+    """Use each rank's leader for an additive timeline. Keep worker skew visible."""
+    import decode_profile as prof
+
+    cycles = decoder.decode_profile(n).double().mean(dim=1)
+    print(f"Last run, mean pcycles per token over {n} steps, summed over layers")
+    print("Worker 0 per rank. Barrier includes arrival skew. DMA includes pending transfers drained at exchange.")
+    print("Other includes norms, quantization, weight submits, KV attention, epilogues and timer overhead.")
+    print("rank domain phase " + " ".join(prof.FIELDS) + " other")
+    for rank, workers in enumerate(cycles):
+        leader = workers[0]
+        for label, row in zip((*prof.PHASES, "all"), (*leader, leader.sum(dim=0)), strict=True):
+            rest = row[0] - row[1:].sum()
+            print(rank, decoder.session.domains[rank], label, *(round(v) for v in row.tolist()), round(rest.item()))
+        print(
+            f"rank {rank} local_sync by worker (includes nonleader wait for worker 0)",
+            *(round(v) for v in workers[:, :, prof.SYNC].sum(1).tolist()),
+        )
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("bundle")
@@ -54,9 +74,12 @@ def main():
     add_placement_arguments(p)
     add_prefill_arguments(p)
     p.add_argument("--profile-prefill", action="store_true", help="report cycles per W8A8 phase")
+    p.add_argument("--profile-decode", action="store_true", help="report P4 decode pcycles per phase and rank for the last tg run")
     args = p.parse_args()
     pp = [int(v) for v in args.pp.split(",") if int(v or 0)]
     tg = [int(v) for v in args.tg.split(",") if int(v or 0)]
+    if args.profile_decode and (not args.tensor_parallel or not tg):
+        p.error("--profile-decode requires --tensor-parallel and a nonzero --tg")
     t0 = time.time()
     named = {"auto": "auto", "none": None}
     rows = named[args.prefill_rows] if args.prefill_rows in named else int(args.prefill_rows)
@@ -65,6 +88,7 @@ def main():
         args.device_bundle,
         prefill_rows=rows,
         profile_prefill=args.profile_prefill,
+        profile_decode=args.profile_decode,
         **placement_options(args),
         **prefill_options(args),
     )
@@ -130,6 +154,8 @@ def main():
         for n in tg:
             s = median(lambda n=n: decoder.run([start], depth, n, 1, args.temperature))
             print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
+            if args.profile_decode:
+                print_decode_profile(decoder, n)
     finally:
         decoder.close()
 

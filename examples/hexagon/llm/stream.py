@@ -28,6 +28,8 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
+import decode_profile as prof
+
 
 @dataclass
 class Projection:
@@ -143,20 +145,24 @@ def submit_tiles(w, ring, layer, sl, row, k, cols: int, block: int, stacked: boo
 
 
 @T.macro
-def steady(ph: Phase, rings, base, n: int, depth: int, consume):
+def steady(ph: Phase, rings, base, n: int, depth: int, consume, clock):
     """Blocks [0, n) of phase ph, the first in ring position `base`: each waits
     for itself, is consumed, and submits the block `depth` later of the same
     phase."""
     p = ph.proj
     for b in T.serial(n):
+        prof.start(clock)
         T.dma_wait(p.groups * (depth - 1))
+        prof.stop(clock, prof.WAIT)
         consume(b, *rings, (base + b) % depth)
         p.submit(rings, ph.layer, ph.slice(b + depth), ph.row(b + depth), (base + b + depth) % depth)
 
 
 @T.macro
-def last(b: int, rings, k, pending: int, consume):
+def last(b: int, rings, k, pending: int, consume, clock):
+    prof.start(clock)
     T.dma_wait(pending)
+    prof.stop(clock, prof.WAIT)
     consume(b, *rings, k)
 
 
@@ -229,7 +235,7 @@ class Stream:
         """Prefetch one block of the next round."""
         self._submit(*self.items[offset], self.cycle + 1)
 
-    def run(self, i: int, consume):
+    def run(self, i: int, consume, clock=None):
         """Phase i: `consume(b, *rings, k)` each block b, in slot k of the
         rings (a projection's codes and scales, or its weights), once it
         arrives, keeping `depth` blocks in flight."""
@@ -239,14 +245,14 @@ class Stream:
         rings = self.rings[self._key(ph)]
         n = max(0, ph.blocks - d)
         if n > 0:
-            steady(ph, rings, self._base(i), n, d, consume)
+            steady(ph, rings, self._base(i), n, d, consume, clock)
         # The last blocks submit the next phases' first ones, of the next round
         # past the end of a cycle's.
         for b in range(n, ph.blocks):
             item = first + b
             ahead = item + d
             in_flight = d if self.cycle is not None else min(d, len(self.items) - item)
-            last(b, rings, (self._base(i) + b) % d, self._pending(item, in_flight), consume)
+            last(b, rings, (self._base(i) + b) % d, self._pending(item, in_flight), consume, clock)
             if ahead < len(self.items):
                 self._submit(*self.items[ahead])
             elif self.cycle is not None:
@@ -265,10 +271,11 @@ def quantize(src, xq, sa, amax, K: int):
 
 
 @T.macro
-def gemv_block(xq, sa, ring_w, ring_s, k, acc, c0, cols: int, G: int, clear):
+def gemv_block(xq, sa, ring_w, ring_s, k, acc, c0, cols: int, G: int, clear, clock=None):
     """acc[0, j] (+)= sa[0] sum_g ring_s[k, g, j] sum_{c in g} ring_w[k, j, c] xq[0, c0 + c]:
     the block in slot k, a slice of `cols` columns from c0, with its fp16
     scales per G columns; `clear` starts acc over."""
+    prof.start(clock)
     T.gemm_blockscaled(
         xq[:, c0 : c0 + cols],
         ring_w[k, :, :],
@@ -281,3 +288,4 @@ def gemv_block(xq, sa, ring_w, ring_s, k, acc, c0, cols: int, G: int, clear):
         sf_a_granularity_k=cols,
         sf_b_granularity_k=G,
     )
+    prof.stop(clock, prof.GEMV)

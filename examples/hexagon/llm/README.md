@@ -111,6 +111,38 @@ two local grid checkpoints. One final exchange publishes logits and proposals
 in vocabulary order. Rank zero scores or writes the next token before the
 pipeline joins the members. Only real logits are returned to the caller.
 
+To profile a single P4 generation run on the board, use
+
+    python bench.py qwen3.header /path/on/board/qwen3.bundle --tensor-parallel \
+        --profile-decode --pp 0 --tg 128 --runs 1
+
+The tables show mean pcycles per token in the last run, summed over layers.
+Read each rank's worker-zero timeline separately. The barrier column includes
+arrival skew. Other workers wait for that leader at the second local grid sync.
+Weight wait measures explicit waits in the projection and head streams.
+Exchange DMA includes outstanding weights drained there and the embedding
+owner's row lookup and conversion. KV work and any pending loads drained by
+attention count toward the attention phase. The head includes its final norm,
+logits and token selection. Read all worker counters from
+`Decoder.decode_profile(n)` as `[rank, step, worker, phase, field]`.
+Time throughput with profiling disabled to exclude the cost of timer reads.
+
+For Qwen3-8B Q4 on SA8650, each P4 leader averaged about 120 million
+pcycles per token over tg128. All entries below are in millions of pcycles.
+
+| Rank | Total | Weight wait | GEMV | Local sync | Barrier | Exchange DMA | Other |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 119.8 | 60.4 | 36.1 | 2.6 | 3.7 | 8.5 | 8.5 |
+| 1 | 119.7 | 62.5 | 36.1 | 2.6 | 1.5 | 8.7 | 8.4 |
+
+Weight phases streamed about 32 GB/s per rank, or 64 GB/s combined against
+a measured dual-cDSP ceiling of about 72 GB/s. Barriers took only 1–3% of
+each leader's time. In unprofiled ABBA comparisons, prefetching across
+exchanges, delaying the first exchange and shifting gate/up rows to domain 3
+each won one pair and lost the other. The largest average gain was about
+0.6%. Sessions varied by about 2.7% (12.50 vs 12.17 t/s) regardless of
+schedule. All greedy IDs matched. P4 keeps the original schedule.
+
 ## Weights
 
 Projections are 4-bit, with an fp16 scale per 64 columns (GPTQ, layer by

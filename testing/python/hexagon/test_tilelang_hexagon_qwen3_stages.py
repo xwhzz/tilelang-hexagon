@@ -215,6 +215,48 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
         d.close()
 
 
+def test_qwen3_decode_profile(model, host_session, capsys):
+    import bench
+    import decode_profile as prof
+
+    with pytest.raises(ValueError, match="tensor parallelism"):
+        Decoder(model, profile_decode=True)
+    d = Decoder(model, max_pos=256, max_tokens=32, tensor_parallel=True, profile_decode=True)
+    try:
+        # Each rank writes private token slots, including across split calls.
+        shape = (4, 2, len(prof.PHASES), len(prof.FIELDS))
+        calls = []
+
+        def profile(callspec, steps, *, control):
+            d.session._pipeline_plan(callspec)
+            for _, rank, args in callspec[0]:
+                assert args[-7] is control
+                times, first = args[-6], args[-1].first
+                assert times.processes == (rank,)
+                for t in range(first, first + steps):
+                    row = torch.zeros(shape[1:], dtype=torch.int64)
+                    row[:, :, prof.TOTAL] = 1000 + rank * 100 + t
+                    row[0, :, prof.BARRIER] = 7
+                    row[1, :, prof.SYNC] = 11
+                    times.write(row, t * row.numel() * 8)
+            calls.append(steps)
+
+        d.session.pipeline = profile
+        d.CALL_STEPS = 3
+        d.run([0], 0, 4, 1)
+        assert calls == [3, 1]
+        data = d.decode_profile(4)
+        assert data.shape == (2, *shape)
+        assert data[:, -1, 0, 0, 0].tolist() == [1003, 1103]
+        bench.print_decode_profile(d, 4)
+        output = capsys.readouterr().out
+        assert "0 3 all 7010 0 0 0 49 0" in output and "1 4 head 1102" in output
+        with pytest.raises(ValueError, match="profile length"):
+            d.decode_profile(33)
+    finally:
+        d.close()
+
+
 def test_qwen3_unequal_middle_stages_share_kernel(tmp_path, host_session):
     c, w, q = tiny_qwen3(vocab=1409, layers=5)
     path = tmp_path / "uneven.bundle"
@@ -392,3 +434,25 @@ def test_qwen3_tensor_parallel_device(model):
     assert single[:3] == gang[:3]
     for a, b in zip(single[-1], gang[-1], strict=True):
         assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(
+    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("TL_HEXAGON_DOMAINS") != "3,4",
+    reason="requires both SA8650 cDSPs",
+)
+def test_qwen3_tensor_parallel_profile_device(model):
+    import decode_profile as prof
+
+    single = _device_result(model, domains=[3])
+    d = Decoder(model, max_pos=256, max_tokens=32, tensor_parallel=True, profile_decode=True)
+    try:
+        d.CALL_STEPS = 3
+        ids, logits = d.run([7, 1408, 11, 1053, 8], 0, 12, 5)
+        assert ids == single[0] and torch.equal(logits, single[-1][0])
+        data = d.decode_profile(12)
+        assert (data[..., prof.TOTAL] >= data[..., 1:].sum(dim=-1)).all()
+        assert (data[:, :, 0, :, prof.BARRIER].sum(dim=-1) > 0).all()
+        assert not data[:, :, 1:, :, prof.BARRIER].any()
+        assert (data[..., prof.GEMV].sum(dim=-1) > 0).all()
+    finally:
+        d.close()

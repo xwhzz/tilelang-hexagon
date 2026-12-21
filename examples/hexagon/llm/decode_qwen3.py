@@ -15,6 +15,7 @@ from math import prod
 
 from tilelang.hexagon import language as T
 
+import decode_profile as prof
 from decode import BLOCK, DEPTH, HEAD_BLOCK, NW, add_gumbel, residual_block, rms_norm
 from decode_fp16 import POS_BLOCK, TILE, RopeLayout, attend, kv_layouts, norm_rope
 from model import FULL, Config
@@ -136,18 +137,18 @@ def quantize(src, xq, sa, amax, K: int):
 
 
 @T.macro
-def store_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, dst, off):
+def store_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, dst, off, clock=None):
     """Complete all K slices of a Q, K or V block before publishing it."""
-    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, 64, b % slices == 0)
+    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, 64, b % slices == 0, clock)
     if b % slices == slices - 1:
         for j in T.Parallel(BLOCK):
             dst[0, off + b // slices * BLOCK + j] = acc[0, j]
 
 
 @T.macro
-def glu_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, gate, ff, row0):
+def glu_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, gate, ff, row0, clock=None):
     """Finish a gate block, then its up block, before applying SwiGLU."""
-    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, 64, b % slices == 0)
+    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, 64, b % slices == 0, clock)
     if b % slices == slices - 1:
         row = b // slices
         if row % 2 == 0:
@@ -186,6 +187,7 @@ def head_block(
     hy,
     cooperative: bool,
     local: bool,
+    clock,
 ):
     """Merge a 64-row block into this worker's log-sum-exp and proposal.
 
@@ -194,7 +196,7 @@ def head_block(
     """
     v0 = first + b * HEAD_BLOCK
     if v0 < V:
-        gemv_block(xq, sa, rw, rs, k, acc, 0, D, D, True)
+        gemv_block(xq, sa, rw, rs, k, acc, 0, D, D, True, clock)
         for j in T.Parallel(HEAD_BLOCK):
             if v0 + j < V:
                 logits[0, b * HEAD_BLOCK + j if local else v0 + j] = acc[0, j]
@@ -218,11 +220,13 @@ def head_block(
             best[0] = bm[0]
             besti[0] = bi[0] + T.Cast("float32", v0)
     if cooperative and (b + 1) % 16 == 0:
-        T.sync_grid()
+        prof.sync(clock)
 
 
 @T.macro
-def propose(st, phase: int, w, xq, sa, logits, cand, pos, sampling, D: int, V: int, VW: int, cooperative: bool, local: bool = False):
+def propose(
+    st, phase: int, w, xq, sa, logits, cand, pos, sampling, D: int, V: int, VW: int, cooperative: bool, local: bool = False, clock=None
+):
     """Publish the winning ID and unperturbed softmax statistics for worker w."""
     acc_h = T.alloc_fragment((1, HEAD_BLOCK), "float32")
     ex = T.alloc_fragment((1, HEAD_BLOCK), "float32")
@@ -242,8 +246,8 @@ def propose(st, phase: int, w, xq, sa, logits, cand, pos, sampling, D: int, V: i
     besti[0] = T.float32(0)
     st.run(phase, lambda b, rw, rs, k: head_block(
         b, rw, rs, k, xq, sa, acc_h, D, V, logits, w * VW, pos, sampling,
-        run_m, run_s, best, besti, bm, bs, bi, ex, idx, hx, hy, cooperative, local,
-    ))  # fmt: skip
+        run_m, run_s, best, besti, bm, bs, bi, ex, idx, hx, hy, cooperative, local, clock,
+    ), clock)  # fmt: skip
     cand[w, 0] = best[0]
     cand[w, 1] = besti[0]
     cand[w, 2] = run_m[0]
@@ -358,26 +362,32 @@ def fetch_layer(kv_k, kv_v, kb, vb, block, blocks: int, planes, b, slot):
 
 
 @T.macro
-def gang_barrier(control, w):
+def gang_barrier(control, w, clock):
     """Publish completed writes, with one participant per cDSP even on error."""
     T.dma_wait()
-    T.sync_grid()
+    prof.stop(clock, prof.DMA)
+    prof.sync(clock)
     if w == 0:
+        prof.start(clock)
         T.evaluate(T.call_extern("int32", "tl_gang_barrier", control.access_ptr("rw")))
-    T.sync_grid()
+        prof.stop(clock, prof.BARRIER)
+    prof.sync(clock)
+    prof.start(clock)
 
 
 @T.macro
 def exchange(local, shared, width: int, gang, reload: bool = True):
     """Each worker publishes its rows. A different exchange separates reuses."""
     if gang is not None:
-        control, w, worker = gang
+        control, w, worker, clock = gang
         start = worker * width
+        prof.start(clock)
         T.dma_copy(local[:, start : start + width], shared[:, start : start + width])
-        gang_barrier(control, w)
+        gang_barrier(control, w, clock)
         if T.call_extern("int32", "tl_gang_ok") != 0:
             T.dma_copy(shared, local)
             T.dma_wait()
+        prof.stop(clock, prof.DMA)
     else:
         T.sync_grid()
         if reload:
@@ -393,6 +403,7 @@ def make_decode(
     *,
     cooperative: bool = True,
     tensor_parallel: bool = False,
+    profile: bool = False,
 ):
     """One Qwen3 step. shapes describes the unsplit bundle from quantize.py.
 
@@ -401,6 +412,8 @@ def make_decode(
     """
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
+    if profile and not tp:
+        raise ValueError("decode profiling requires tensor parallelism")
     sh = stage_shapes(c, shapes, layers, tensor_parallel=tp)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
         raise ValueError("Qwen3 needs a positive token capacity and 256-aligned context up to 40960")
@@ -459,6 +472,7 @@ def make_decode(
         sampling: T.Tensor((2,), "float32"),
         # A gang has no inter-stage residual. Bind its control page here.
         xs: T.Tensor((1024,) if tp else (1, D), "int32" if tp else "float32"),
+        times: T.Tensor((max_tokens, nw, len(prof.PHASES), len(prof.FIELDS)), "int64"),
         rank: T.int32,
         count: T.int32,
         pos0: T.int32,
@@ -469,7 +483,8 @@ def make_decode(
             # w indexes local weights and KV. bx is the global block index
             # for activation stripes, proposal slots and vocabulary offsets.
             bx = T.max(0, T.min(rank, 1)) * nw + w if tp else w
-            gang = (xs, w, bx) if tp else None
+            clock = prof.Clock() if profile else None
+            gang = (xs, w, bx, clock) if tp else None
             qkv_p = Projection(qkv_w, qkv_s, 64, BLOCK)
             out_p = Projection(out_w, out_s, 64, BLOCK)
             w13 = Projection(w13_w, w13_s, 64, BLOCK)
@@ -529,6 +544,11 @@ def make_decode(
                 T.annotate_write_through(kv_k, kv_v, tokens)
             else:
                 T.annotate_write_through(kv_k, kv_v)
+            if profile:
+                for p in T.unroll(len(prof.PHASES)):
+                    for j in T.unroll(len(prof.FIELDS)):
+                        clock.words[p, j] = T.int64(0)
+                prof.start(clock, 1)
             st.prologue()
             pos = pos0 + t
             if first:
@@ -537,6 +557,7 @@ def make_decode(
                 T.dma_wait()
                 token = T.max(T.min(tv[0], V - 1), 0)
                 if tp:
+                    prof.start(clock)
                     if w == 0 and token // (padded // 2) == rank:
                         row = token % (padded // 2)
                         T.dma_copy(embed[row : row + 1, :], erow)
@@ -544,10 +565,11 @@ def make_decode(
                         for i, j in T.Parallel(1, D):
                             xf[i, j] = T.Cast("float32", erow[i, j]) * embed_s[row]
                         T.dma_copy(xf, x)
-                    gang_barrier(xs, w)
+                    gang_barrier(xs, w, clock)
                     if T.call_extern("int32", "tl_gang_ok") != 0:
                         T.dma_copy(x, xf)
                         T.dma_wait()
+                    prof.stop(clock, prof.DMA)
                 else:
                     T.dma_copy(embed[token : token + 1, :], erow)
                     T.dma_wait()
@@ -561,7 +583,11 @@ def make_decode(
                 for j in T.Parallel(DW):
                     x[0, w * DW + j] = xf[0, w * DW + j]
 
+            if profile:
+                prof.stop(clock, prof.TOTAL, 1)
+                clock.select("qkv")
             for i in T.serial(n_layers):
+                prof.start(clock, 1)
                 st.begin(i)
                 if not tp and i > 0:
                     T.copy(x, xf)
@@ -570,8 +596,10 @@ def make_decode(
                 for part, off in ((0, 0), (1, DW), (2, DW + KW)):
                     st.run(
                         part,
-                        lambda b, rw, rs, k, off=off: store_block(b, rw, rs, k, xq, sa, acc, qkv_p.cols, qkv_p.slices, qkv, off),
+                        lambda b, rw, rs, k, off=off: store_block(b, rw, rs, k, xq, sa, acc, qkv_p.cols, qkv_p.slices, qkv, off, clock),
+                        clock,
                     )
+                prof.phase(clock, "attention")
                 # Q, K and V are concatenated, unlike the interleaved FP16
                 # projection. Each worker owns complete GQA groups.
                 coeffs = (rope_cos, rope_sin, span, rope.width, pos, tmp, sq_hd, s1, HD, eps)
@@ -591,7 +619,7 @@ def make_decode(
                     attend(
                         qkv, q0, kv_k, kv_v, lambda b: b, max_pos // POS_BLOCK,
                         [key, *panels], pos, 0, att, q0, lambda q: T.float32(1), group, HD, qg, kb, vb, sc, pr, pr16,
-                        o, m, mb, ls, lb, alpha, cooperative, True, fetch_layer, 1 + HD // TILE,
+                        o, m, mb, ls, lb, alpha, cooperative, True, fetch_layer, 1 + HD // TILE, clock,
                     )  # fmt: skip
                 # In a gang the full VTCM vectors also hold each worker's
                 # output stripe. No cached read or store touches the exchange.
@@ -601,21 +629,39 @@ def make_decode(
                     else:
                         mix[0, w * DW + j] = T.Cast("float32", att[0, j])
                 exchange(hf, mix, DW, gang)
+                prof.phase(clock, "out")
                 quantize(hf, xq, sa, amax, D)
                 st.run(
                     3,
-                    lambda b, rw, rs, k: residual_block(b, rw, rs, k, xq, sa, acc, out_p.cols, out_p.slices, xf if tp else x, bx * DW),
+                    lambda b, rw, rs, k: residual_block(
+                        b, rw, rs, k, xq, sa, acc, out_p.cols, out_p.slices, xf if tp else x, bx * DW, clock
+                    ),
+                    clock,
                 )
                 exchange(xf, x, DW, gang)
+                prof.phase(clock, "gate/up")
                 rms_norm(xf, lambda j, i=i: ffn_norm[i, j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                st.run(4, lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, w13.cols, S, gate, ffx if tp else ff, bx * FW))
+                st.run(
+                    4,
+                    lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, w13.cols, S, gate, ffx if tp else ff, bx * FW, clock),
+                    clock,
+                )
                 exchange(ffx, ff, FW, gang)
+                prof.phase(clock, "down")
                 quantize(ffx, ffq, sa, amax, F)
-                st.run(5, lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, w2.cols, w2.slices, xf if tp else x, bx * DW))
+                st.run(
+                    5,
+                    lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, w2.cols, w2.slices, xf if tp else x, bx * DW, clock),
+                    clock,
+                )
                 exchange(xf, x, DW, gang, reload=False)
+                prof.stop(clock, prof.TOTAL, 1)
 
             if last:
+                if profile:
+                    clock.select("head")
+                    prof.start(clock, 1)
                 if not tp:
                     T.copy(x, xf)
                 rms_norm(xf, lambda j: final_norm[j], hf, sq, s1, D, eps)
@@ -626,14 +672,21 @@ def make_decode(
                     raw = T.alloc_shared((1, VW), "float32")
                     proposals = T.alloc_shared((workers, 4), "float32")
                     T.clear(raw)
-                    propose(st.head, 0, bx, xq, sa, raw, proposals, pos, sampling, D, V, VW, cooperative, True)
+                    propose(st.head, 0, bx, xq, sa, raw, proposals, pos, sampling, D, V, VW, cooperative, True, clock)
+                    prof.start(clock)
                     T.dma_copy(raw, logits[:, bx * VW : bx * VW + VW])
                     T.dma_copy(proposals[bx, :], cand[bx, :])
-                    gang_barrier(xs, w)
+                    gang_barrier(xs, w, clock)
                     if bx == 0 and T.call_extern("int32", "tl_gang_ok") != 0:
                         T.dma_copy(cand, proposals)
                         T.dma_wait()
+                        prof.stop(clock, prof.DMA)
                         finish_head(proposals, tokens, logits, scores, t, n_forced, V, max_tokens, workers, True)
+                    if profile:
+                        prof.stop(clock, prof.TOTAL, 1)
+                        for p in T.unroll(len(prof.PHASES)):
+                            for j in T.unroll(len(prof.FIELDS)):
+                                times[t, w, p, j] = clock.words[p, j]
                     # The pipeline joins both members before the next token.
                 else:
                     propose(st.head, 0, w, xq, sa, logits, cand, pos, sampling, D, V, VW, cooperative)
@@ -646,5 +699,11 @@ def make_decode(
                     T.dma_copy(xv, xs)
                     T.dma_wait()
 
-    # Preserve the existing strict-turn ABI. Only a gang takes a rank.
+    if profile:
+        return decode
+    # Keep the original signatures and cache keys for unprofiled kernels.
+    params = list(decode.params)
+    times = params.pop(len(GANG_ARGS))
+    buffers = {k: v for k, v in decode.buffer_map.items() if not k.same_as(times)}
+    decode = type(decode)(params, decode.body, decode.ret_type, buffers, decode.attrs)
     return decode if tp else decode.specialize({decode.params[-5]: 0})
