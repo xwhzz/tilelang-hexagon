@@ -215,8 +215,13 @@ At 32K, all 128 greedy IDs agreed (#566).
 | P3, overlapped prefill, strict decode | 870.4 | 1021.7 | 1039.8 | 917.0 | 10.6 |
 | P4, tensor parallel | 1390.6 | 1307.3 | 1161.5 | 948.5 | 12.5 |
 
-On this board the llama.cpp Q4_0 tests failed to open the required FastRPC
-sessions in both the dual-cDSP and virtual-session configurations.
+Board decode varies with the board's state. With the same code, P4 tg128
+ranged from about 10.3 to 12.5 t/s across sessions and reboots, and prefill
+moved by a few percent. DSP-side power votes did not change it.
+
+There is no full-NPU llama.cpp number for this board. Its Hexagon backend
+opens only one cDSP per process on this BSP. A split that keeps some layers
+on the CPU runs, but far slower.
 
 ## Context and mapping limits
 
