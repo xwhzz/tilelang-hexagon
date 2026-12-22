@@ -10,7 +10,7 @@
 
 namespace tl_gang {
 using page = volatile uint32_t *;
-enum result { ok, cancelled, expired, invalid };
+enum result { ok, cancelled, expired, invalid, stopped };
 
 static inline uint32_t load(page p) {
 #ifdef __hexagon__
@@ -44,13 +44,17 @@ static inline result cancel(page control, result why) {
 
 // A faster peer may already be at its next epoch. Counters never wrap
 // within a call. This bounds polling even if the abort line is invisible.
-static inline result wait(page control, page counter, uint32_t epoch) {
+template <class Stop>
+static inline result wait(page control, page counter, uint32_t epoch,
+                          Stop stop) {
   const uint64_t start = HAP_perf_get_qtimer_count();
   for (unsigned spins = 0;; ++spins) {
     if (load(line(control, 1)))
       return cancelled;
     if (load(counter) >= epoch)
       return ok;
+    if (stop())
+      return stopped;
     if (HAP_perf_get_qtimer_count() - start >= 5 * 19200000ULL)
       return cancel(control, expired);
     if (spins < 512) {
@@ -62,6 +66,11 @@ static inline result wait(page control, page counter, uint32_t epoch) {
       qurt_sleep(QURT_TIMER_MIN_DURATION);
     }
   }
+}
+
+// Once admitted, kernel barriers, joins and IOVA retirements must finish.
+static inline result wait(page control, page counter, uint32_t epoch) {
+  return wait(control, counter, epoch, [] { return false; });
 }
 
 // Only one kernel runs in a PD. Dispatch binds this before releasing the

@@ -144,9 +144,11 @@ def test_stage_mapper_on_host(tmp_path, arch):
         timeout=30,
     )
     subprocess.run([str(exe), "inline", "roots"], check=True, timeout=5)
+    stops = ("stop", "stop_map", "stop_kernel", "stop_retire")
     for mode in ("inline", "ahead"):
         for fault in (
             "none",
+            *stops,
             "single",
             "range",
             "range_bad",
@@ -172,7 +174,7 @@ def test_stage_mapper_on_host(tmp_path, arch):
                 continue
             subprocess.run([str(exe), mode, fault], check=True, timeout=5)
         if arch == "v73":
-            for fault in ("none", "first", "next", "kernel", "cache", "invalidate", "unmap", "stuck", "iova_timeout"):
+            for fault in ("none", *stops, "stop_iova", "first", "next", "kernel", "cache", "invalidate", "unmap", "stuck", "iova_timeout"):
                 subprocess.run([str(exe), mode, fault, "recycle"], check=True, timeout=5)
 
 

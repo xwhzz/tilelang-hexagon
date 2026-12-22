@@ -51,6 +51,7 @@ import weakref
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from tilelang.hexagon.codegen import _GeneratedSource, single_device_kernel
 
@@ -98,6 +99,7 @@ _OP_IOVA_STREAM = 16  # record metadata now, register on first DSP use
 _OP_FREE_STREAM, _OP_CLOSE_STREAM = 17, 18  # acknowledged releases, resident frames stay unchanged
 _ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
 _RECYCLE_IOVA = 16  # grouped RPC flag
+_DYNAMIC = 32  # grouped RPC flag, adds a schedule page and a framed reply
 _DEFAULT_IOVA_BUDGET = 3 << 30
 _MAX_EDGE_STAGES = 1024
 _PROCESSES_PER_DOMAIN = 4
@@ -116,6 +118,14 @@ _TURN_GAVE_UP = fastrpc.KERNEL_STATUS_BASE + 0xFF
 _ALIGN = 128
 _MAX_BUFFERS = 256
 _TURN_BYTES = 4096
+
+
+class _SchedulePage:
+    """Shared with schedule.h. Offsets are in 128-byte cache lines."""
+
+    BYTES, VERSION, PROCESSES = 65536, 1, 8
+    HEADER, STOPS, CANCEL = 0, 1, 9
+    WRITES, READS, RINGS, RING_BYTES = 16, 24, 32, 4096
 
 
 def _align(n: int) -> int:
@@ -269,6 +279,7 @@ def _skel_headers(iface: str) -> str:
         f'#include "{iface}.h"\n\n'
         + fastrpc.SKEL_INCLUDES
         + "#include <tl_templates/hexagon/worker_capacity.h>\n#include <tl_templates/hexagon/gang.h>\n"
+        + "#include <tl_templates/hexagon/schedule.h>\n"
         + "#include <tl_templates/hexagon/stream_access.h>\n"
     )
 
@@ -354,7 +365,9 @@ static void tl_turn_write(volatile uint32_t* t, uint32_t v) {{
 // letting idle PDs starve the active PD's workers at grid checkpoints.
 #define TL_TURN_SLEEP_US QURT_TIMER_MIN_DURATION
 #define TL_TURN_TIMEOUT -2
-static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* abort = nullptr, bool bounded = false) {{
+#define TL_TURN_STOPPED -3
+static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* abort = nullptr,
+                        bool bounded = false, tl_sched::stop_check stop = {{}}) {{
   // A broken cross-cDSP handoff must not leave a PD polling indefinitely.
   // The 19.2 MHz qtimer bounds only this wait, never a running kernel or RPC.
   const uint64_t start = bounded ? HAP_perf_get_qtimer_count() : 0;
@@ -363,6 +376,7 @@ static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* 
     uint32_t now = tl_turn_read(t);
     if (now == mine) return 0;
     if (now == TL_TURN_FAILED) return -1;
+    if (stop()) return TL_TURN_STOPPED;
     if (spins < TL_TURN_SPINS)
       asm volatile("pause(#255)");
     else {{
@@ -373,6 +387,7 @@ static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* 
 }}
 
 #define TL_STAGE_PARAMS {max_params}
+#define TL_DYNAMIC {_DYNAMIC}
 #define TL_RECYCLE_IOVA {_RECYCLE_IOVA}
 #define TL_EDGE_SCHEDULE {_EDGE_SCHEDULE}
 #define TL_SECOND_DSP {_SECOND_DSP}
@@ -732,6 +747,7 @@ struct stage {{
   int words, flags, turn;
   int deadline_ms;
   uint8_t* control;  // explicit resident page for gang and ring schedules
+  uint32_t* schedule_page;  // on the first caller, for the final reply
   uint32_t budget, iova_budget;
 }};
 {iova.AGENT}
@@ -794,6 +810,23 @@ static void* watch_single(void* arg) {{
   return NULL;
 }}
 
+static int pipeline_reply(int cli, const struct stage* st, uint8_t status) {{
+  if (!st->schedule_page) return reply(cli, status, 0, 0);
+  // The agent's mapping is uncached. All callers have joined and each
+  // writer published its own line before leaving the dispatch.
+  uint32_t done = st->steps;
+  uint8_t stopped = 0;
+  for (int p = 0; p < {_SchedulePage.PROCESSES}; ++p) {{
+    uint32_t* line = st->schedule_page + ({_SchedulePage.STOPS} + p) * {_ALIGN // 4};
+    uint32_t at = __atomic_load_n(line, __ATOMIC_ACQUIRE);
+    if (at && at <= done) {{ done = at; stopped = 1; }}
+  }}
+  uint8_t final[6] = {{status}};
+  memcpy(final + 1, &done, 4);
+  final[5] = stopped;
+  return reply(cli, 0, final, sizeof(final));  // type 0: final frame
+}}
+
 static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   int grouped = st[0].words != 0;
   int turns = !st[0].control && count > 1;
@@ -803,7 +836,7 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     if ({iface}_sync(g_handles[p], g_turn_fd, 0, 256, 0) != AEE_SUCCESS) {{
       // A stage must not wait on a turn whose initialization failed.
       for (int i = 0; i < count; ++i) free(st[i].args);
-      return reply(cli, 255, 0, 0);
+      return pipeline_reply(cli, st, 255);
     }}
   }}
   struct timespec t0, t1;
@@ -892,7 +925,7 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     if (!(st[0].flags & {_BOUND_TURN_WAIT})) return 1;
     status = {_TURN_TIMEOUT};
   }}
-  int rc = reply(cli, status, 0, 0);
+  int rc = pipeline_reply(cli, st, status);
   return rc || (grouped && (status == {_STREAM_ERROR} || (status == {_TURN_TIMEOUT} && (st[0].flags & {_BOUND_TURN_WAIT}))));
 }}
 
@@ -946,19 +979,25 @@ static int serve_stages(int cli, int edges) {{
   uint32_t h[5]; // processes, steps, stages, VA budget, flags
   if (read_full(cli, h, sizeof(h)) || !h[0] || h[0] > (unsigned)g_processes ||
       h[1] > INT32_MAX || !h[2] || h[2] > INT32_MAX || (uint64_t)h[1] * h[2] > UINT32_MAX ||
-      !h[3] || (h[4] & ~(1u | {_RECYCLE_IOVA}u))) return 1;
+      !h[3] || (h[4] & ~(1u | {_RECYCLE_IOVA}u | {_DYNAMIC}u))) return 1;
   struct stage st[MAX_PROCESSES] = {{0}};
   int used = 0, at[MAX_PROCESSES] = {{0}};
-  int32_t control = -1, *plan = 0;
+  int32_t control = -1, page = -1, *plan = 0;
   int recycle = !!(h[4] & {_RECYCLE_IOVA});
   uint32_t iova_budget = 0;
   if ((edges || recycle) && (read_full(cli, &st[0].deadline_ms, 4) || st[0].deadline_ms <= 6000)) return 1;
   if (recycle && (read_full(cli, &iova_budget, 4) || !iova_budget)) return 1;
   int prefix = recycle ? 2 : 0;
+  if (h[4] & {_DYNAMIC}) {{
+    if (read_full(cli, &page, 4) || page < 0 || page >= MAX_BUFFERS ||
+        !g_buffers[page].ptr || g_buffers[page].fd < 0 || g_buffers[page].streamed ||
+        g_buffers[page].size < {_SchedulePage.BYTES}) return 1;
+    prefix += 2;
+  }}
   if (edges) {{
     if (!g_multiple_domains || h[0] < 2 || h[2] > {_MAX_EDGE_STAGES} ||
         read_full(cli, &control, 4) || control < 0 || control >= MAX_BUFFERS ||
-        !g_buffers[control].ptr || g_buffers[control].streamed ||
+        control == page || !g_buffers[control].ptr || g_buffers[control].streamed ||
         g_buffers[control].size < (6 + 2 * h[2]) * {_ALIGN}u) return 1;
     // Prefix each PD's local schedule with depths and domain masks. The
     // agent derives the masks from the actual placements and member lists.
@@ -1001,7 +1040,7 @@ static int serve_stages(int cli, int edges) {{
           continue;
         }}
         unsigned id = arg[1], offset = arg[2];
-        if (id >= MAX_BUFFERS || !g_buffers[id].ptr || !(g_buffers[id].procs >> st[i].process & 1) ||
+        if (id >= MAX_BUFFERS || id == (unsigned)page || !g_buffers[id].ptr || !(g_buffers[id].procs >> st[i].process & 1) ||
             (g_buffers[id].streamed && g_buffers[id].recycle != recycle) ||
             arg[0] != (g_buffers[id].streamed ? {_STREAMED} : {_RESIDENT}) ||
             offset % {_ALIGN} || offset > g_buffers[id].size ||
@@ -1016,19 +1055,22 @@ static int serve_stages(int cli, int edges) {{
   }}
   for (unsigned i = 0; i < h[0]; ++i)
     if (at[i] != st[i].words) goto invalid;
+  if (edges && (active != 3 || (g_buffers[control].procs & used) != (unsigned)used)) goto invalid;
+  if (page >= 0) {{
+    if ((g_buffers[page].procs & used) != (unsigned)used) goto invalid;
+    st->schedule_page = (uint32_t*)g_buffers[page].ptr;
+    memset(st->schedule_page, 0, {_SchedulePage.BYTES});
+    st->schedule_page[{_SchedulePage.HEADER * _ALIGN // 4}] = {_SchedulePage.VERSION};
+    for (unsigned i = 0; i < h[0]; ++i)
+      if ({iface}_sync(g_handles[st[i].process], g_buffers[page].fd, 0, {_SchedulePage.BYTES}, 0) != AEE_SUCCESS)
+        goto failed;
+  }}
   if (edges) {{
-    if (active != 3 || (g_buffers[control].procs & used) != (unsigned)used) goto invalid;
     uint32_t bytes = (6 + 2 * h[2]) * {_ALIGN}u;
-    if (sync_buffer(control, 0, bytes, 0) != AEE_SUCCESS) {{
-      reply(cli, {_STREAM_ERROR}, 0, 0);
-      goto invalid;
-    }}
+    if (sync_buffer(control, 0, bytes, 0) != AEE_SUCCESS) goto failed;
     memset(g_buffers[control].ptr, 0, bytes);
   }}
-  if ((recycle || (!edges && h[0] > 1)) && !g_turn && open_turn()) {{
-    reply(cli, {_STREAM_ERROR}, 0, 0);
-    goto invalid;
-  }}
+  if ((recycle || (!edges && h[0] > 1)) && !g_turn && open_turn()) goto failed;
   for (unsigned i = 0; i < h[0]; ++i) {{
     st[i].turn = h[0] == 1 ? -1 : g_turn_fd;
     if (recycle || (g_multiple_domains && h[0] > 1)) st[i].flags |= {_BOUND_TURN_WAIT};
@@ -1036,6 +1078,10 @@ static int serve_stages(int cli, int edges) {{
     int32_t* dst = st[i].args;
     if (recycle) {{
       *dst++ = g_turn_fd;
+      *dst++ = st[i].process;
+    }}
+    if (page >= 0) {{
+      *dst++ = g_buffers[page].fd;
       *dst++ = st[i].process;
     }}
     if (edges) {{
@@ -1048,6 +1094,8 @@ static int serve_stages(int cli, int edges) {{
   }}
   free(plan);
   return launch_pipeline(cli, st, h[0], 1);
+failed:
+  pipeline_reply(cli, st, {_STREAM_ERROR});
 invalid:
   free(plan);
   for (unsigned i = 0; i < h[0]; ++i) free(st[i].args);
@@ -1560,6 +1608,13 @@ def lower_kernels(kernels, target="hexagon") -> list[tuple[str, str, list, list]
     return lowered
 
 
+class PipelineResult(NamedTuple):
+    """Completed steps and whether a kernel requested a stop."""
+
+    steps: int
+    stopped: bool
+
+
 @dataclass
 class _PipelineStage:
     """One process's work at a global stage index."""
@@ -1633,6 +1688,7 @@ class Session:
     _recycle_iova = False
     prefetch = True
     _multiple_domains = False
+    _schedule_id: int | None = None
 
     # This limit applies independently to each FastRPC domain.
     MAX_PROCESSES = _PROCESSES_PER_DOMAIN
@@ -2114,7 +2170,9 @@ class Session:
             raise ValueError("overlapped steps require both cDSPs")
         return records, groups, depths
 
-    def pipeline(self, stages, steps: int, *, prefetch: bool | None = None, control: DeviceBuffer | None = None) -> None:
+    def pipeline(
+        self, stages, steps: int, *, prefetch: bool | None = None, control: DeviceBuffer | None = None, dynamic: bool = False
+    ) -> PipelineResult:
         """Run ordered ``(kernel, process, args)`` stages for each of ``steps`` steps.
 
         A list of triples at one stage runs as a gang on distinct cDSPs.
@@ -2124,12 +2182,22 @@ class Session:
         the page automatically. Use :class:`Stage` with outgoing ring depths
         to overlap steps. Otherwise stages and steps run in strict order.
 
+        Return ``PipelineResult(steps, stopped)``. With ``dynamic=True``, a
+        kernel can call ``tl_sched_stop()`` to finish the current step and
+        stop. The count includes that step, even on a last-step request.
+        Strict schedules start no later step. In a ring, already admitted
+        stages of later steps can finish with unspecified outputs. Without a
+        request, or with the default ``dynamic=False``, the result is
+        ``(steps, False)``. Dynamic calls share one 64 KiB resident buffer.
+
         Each participating process gets one FastRPC call. Arguments are device
         buffers, scalars and ``Session.STEP + k`` for the step index plus k.
         Data exchanged between processes must move by DMA. Each pair of
         consecutive stages on a process must fit its streamed budget together,
         including the last and first across steps. Views count their entire
         allocation once. ``prefetch=False`` maps inline for this invocation.
+        Dynamic calls only prefetch within a strict step. Dynamic rings
+        map inline because even a stage in the current step may be skipped.
         Gang, ring and IOVA waits each have a five-second DSP deadline. Ordinary
         multi-domain turns retain their 30-second limit. Expiration or a
         mapping failure aborts the pipeline and retires the Session.
@@ -2141,6 +2209,8 @@ class Session:
             prefetch = self.prefetch
         if not isinstance(prefetch, bool):
             raise ValueError("prefetch must be a bool")
+        if not isinstance(dynamic, bool):
+            raise ValueError("dynamic must be a bool")
         steps = operator.index(steps)
         if steps >= 1 << 31 or steps * len(stages) >= 1 << 32:
             raise ValueError("pipeline steps or turn numbers overflow the wire format")
@@ -2151,7 +2221,7 @@ class Session:
         recycle = self._recycle_iova and any(record.streamed for record in records)
         if control is not None and not edges:
             raise ValueError("control requires gang stages or a ring")
-        grouped = self._multiple_domains or len(groups) != len(stages) or any(record.streamed for record in records)
+        grouped = dynamic or self._multiple_domains or len(groups) != len(stages) or any(record.streamed for record in records)
         if not grouped:
             # Preserve the original resident pipeline frame, including stage order.
             wire = [struct.pack("<Bii", _OP_PIPELINE, len(stages), steps)]
@@ -2160,7 +2230,7 @@ class Session:
                 wire.append(struct.pack(f"<iii{len(words)}i", stage.kernel, stage.process, len(words) // 3, *words))
         else:
             op = _OP_EDGES if edges else _OP_STAGES
-            flags = int(prefetch) | (_RECYCLE_IOVA if recycle else 0)
+            flags = int(prefetch) | (_RECYCLE_IOVA if recycle else 0) | (_DYNAMIC if dynamic else 0)
             wire = [struct.pack("<BiiiIi", op, len(groups), steps, len(stages), self.streamed_budget, flags)]
             for process, local in groups.items():
                 wire.append(_stage_schedule(process, local, steps, self.streamed_budget))
@@ -2169,9 +2239,7 @@ class Session:
         temporary = None
         if edges:
             size = self.control_bytes(len(stages))
-            if control is None:
-                temporary = control = self.buffer(size, processes=list(groups))
-            elif (
+            if control is not None and (
                 not isinstance(control, DeviceBuffer)
                 or control.session is not self
                 or control.streamed
@@ -2180,18 +2248,34 @@ class Session:
                 or not groups.keys() <= set(control.processes)
             ):
                 raise ValueError(f"control must be a shared resident buffer of at least {size} bytes at offset zero")
+        extra = b""
         if edges or recycle:
             extra = struct.pack("<i", math.ceil(CALL_TIMEOUT * 1000))
-            if recycle:
-                extra += struct.pack("<I", self.iova_budget)
-            if edges:
-                extra += struct.pack(f"<i{len(depths)}i", control.id, *depths)
+        if recycle:
+            extra += struct.pack("<I", self.iova_budget)
+        if dynamic:
+            if self._schedule_id is None:
+                self._schedule_id = self.buffer(_SchedulePage.BYTES).id
+            extra += struct.pack("<i", self._schedule_id)
+        if edges:
+            if control is None:
+                temporary = control = self.buffer(size, processes=list(groups))
+            extra += struct.pack(f"<i{len(depths)}i", control.id, *depths)
+        if extra:
             wire.insert(1, extra)
         try:
             # One write: adb relays each as a packet (see the agent's reply()).
             with self._exchange():
                 self._sock.sendall(b"".join(wire))
-                self._status("a pipeline", grouped=grouped)
+                if not dynamic:
+                    self._status("a pipeline", grouped=grouped)
+                    return PipelineResult(steps, False)
+                # Consume the entire final frame even on recoverable errors.
+                kind, status, done, flags = struct.unpack("<BBIB", self._recv(7))
+                if kind or flags & ~1 or done > steps or (not flags and done != steps) or (flags and not done):
+                    raise RuntimeError("invalid dynamic pipeline reply")
+                self._status("a pipeline", grouped=True, status=status)
+                return PipelineResult(done, bool(flags))
         except (OSError, RuntimeError) as exc:
             if self._closed and not isinstance(exc, _KernelError):
                 if isinstance(exc, TimeoutError) and not (edges or recycle):
@@ -2202,8 +2286,9 @@ class Session:
             if temporary is not None and not self._closed:
                 temporary.free()
 
-    def _status(self, what: str, *, grouped: bool = False) -> None:
-        status = self._recv(1)[0]
+    def _status(self, what: str, *, grouped: bool = False, status: int | None = None) -> None:
+        if status is None:
+            status = self._recv(1)[0]
         if grouped and (self._multiple_domains or self._recycle_iova) and status == _TURN_TIMEOUT:
             raise RuntimeError("Hexagon session: a DSP pipeline turn timed out, closing the session")
         if grouped and status == _STREAM_ERROR:

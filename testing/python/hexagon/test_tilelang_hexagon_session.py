@@ -1007,18 +1007,24 @@ def test_session_dispatch_lifecycle_on_host(tmp_path):
 
 
 def test_session_pipeline_error_propagation_on_host(tmp_path):
+    from tilelang.engine.param import KernelParam
+
     compiler = shutil.which("cc")
     if compiler is None:
         pytest.skip("a host C compiler is required for the pipeline error test")
     # Compile the actual generated handler and launch function. Only the
     # FastRPC/I/O boundary is replaced; pthread synchronization remains real.
-    agent = session.gen_agent("tl_session_x")
+    agent = session.gen_agent("tl_session_x", [("work", "", fastrpc._plan([KernelParam("int32", [32])], []))])
     launch = agent[agent.index("struct launch_gate {") : agent.index("static int sync_buffer(")]
+    metadata = agent[agent.index("#define TL_SEQ_KERNELS") : agent.index("struct tl_seq_op {")]
+    groups = agent[agent.index("static int serve_stages(") : agent.index("// One operation of the host")]
     start = agent.index(f"  if (op == {session._OP_PIPELINE}) {{")
     handler = agent[start : agent.index(f"  if (op == {session._OP_ALLOC} ||", start)]
     harness = Path(__file__).with_name("session_pipeline_host.c").read_text()
     source, executable = tmp_path / "pipeline.c", tmp_path / "pipeline"
-    source.write_text(harness.replace("// GENERATED_PIPELINE_LAUNCH", launch).replace("// GENERATED_PIPELINE_HANDLER", handler))
+    source.write_text(
+        harness.replace("// GENERATED_PIPELINE_LAUNCH", launch + metadata + groups).replace("// GENERATED_PIPELINE_HANDLER", handler)
+    )
     subprocess.run(
         [
             compiler,
@@ -1031,6 +1037,8 @@ def test_session_pipeline_error_propagation_on_host(tmp_path):
             f"-DTEST_PIPELINE_OP={session._OP_PIPELINE}",
             f"-DTEST_RESIDENT={session._RESIDENT}",
             f"-DTEST_STEP={session._STEP}",
+            f"-DTEST_DYNAMIC={session._DYNAMIC}",
+            f"-DTEST_STREAM_ERROR={session._STREAM_ERROR}",
             f"-DTEST_TURN_GAVE_UP={session._TURN_GAVE_UP}",
             f"-DTEST_KERNEL_STATUS_BASE={fastrpc.KERNEL_STATUS_BASE}",
             str(source),
@@ -1539,13 +1547,93 @@ def test_resident_allocation_run_and_pipeline_keep_original_frames():
     kernel = session.SessionKernel(instance, 0, "read", [KernelParam("int32", [32]), KernelParam("int32", [])], [])
     buffer = instance.buffer(256).at(128)
     kernel(buffer, 7, process=1)
-    instance.pipeline([(kernel, 1, [buffer, 7]), (kernel, 0, [buffer, instance.STEP])], 3)
+    assert instance.pipeline([(kernel, 1, [buffer, 7]), (kernel, 0, [buffer, instance.STEP])], 3) == (3, False)
     assert sock.sent == [
         struct.pack("<BQI", 3, 256, 3),
         struct.pack("<B11i", 1, 0, 2, 0, 1, 0, 1, 128, 3, 7, 0, 0),
         struct.pack("<B20i", 9, 2, 3, 0, 1, 2, 0, 1, 128, 3, 7, 0, 0, 0, 2, 0, 1, 128, 4, 0, 0),
     ]
     instance.close()
+
+
+def test_dynamic_pipeline_frames_reuse_one_page_and_consume_complete_errors():
+    cases = [(3, 2, 1), (3, 3, 1), (3, 3, 0), (0, 0, 0)]
+    replies = b"".join(struct.pack("<BBIB", 0, 0, done, flags) for _, done, flags in cases)
+    sock = _WireSocket(struct.pack("<iBBIB", 1, 0, 7, 1, 1) + replies + b"\0")
+    s, _ = _wire_session(sock)
+    s.processes = 2
+    plan = [(s.kernels[0], 1, [])]
+    with pytest.raises(session._KernelError):
+        s.pipeline(plan, 3, dynamic=True)
+    assert sock.sent[0] == struct.pack("<BQI", 3, 65536, 3)
+    page = s._allocations[1]
+    assert not page.streamed and page.processes == (0, 1)
+    for steps, done, flags in cases:
+        result = s.pipeline(plan, steps, dynamic=True)
+        assert isinstance(result, session.PipelineResult)
+        assert result.steps == done and result.stopped is bool(flags)
+        assert sock.sent[-1] == struct.pack("<BiiiIi6i", 13, 1, steps, 1, s.streamed_budget, 33, 1, 1, 3, 0, 0, 0)
+    assert s.pipeline(plan, 3) == (3, False)
+    assert len(sock.sent) == 7 and sock.sent[-1] == struct.pack("<B5i", 9, 1, 3, 0, 1, 0)
+    assert not sock.reply
+    s.close()
+    assert not page.alive
+
+
+def test_dynamic_ring_with_recycling_keeps_prefix_order():
+    from tilelang.engine.param import KernelParam
+
+    sock = _WireSocket(struct.pack("<iiiBBIB", 1, 2, 3, 0, 0, 1, 1))
+    s, _ = _wire_session(sock)
+    s._domains, s.processes, s._multiple_domains, s._recycle_iova = (3, 4), 2, True, True
+    k = session.SessionKernel(s, 0, "read", [KernelParam("int32", [32])], [])
+    buf = s.buffer(4096, streamed=True)
+    plan = [s.Stage((k, 0, [buf]), ring_depth=2), (k, 1, [buf])]
+    assert s.pipeline(plan, 4, dynamic=True, prefetch=False) == (1, True)
+    header = struct.pack("<BiiiIiiI4i", 15, 2, 4, 2, s.streamed_budget, 48, 600000, s.iova_budget, 2, 3, 2, 0)
+    groups = b"".join(struct.pack("<8i", p, 6, p, 0, 1, 6, 1, 0) for p in range(2))
+    assert sock.sent[-2:] == [header + groups, struct.pack("<Bi", 4, 3)]
+    sock.reply = b"\0"
+    s.close()
+
+
+def test_dynamic_pipeline_validation_precedes_allocation():
+    sock = _WireSocket(struct.pack("<i", -1))
+    s, buf = _wire_session(sock)
+    plan = [(s.kernels[0], 0, [])]
+    with pytest.raises(ValueError, match="dynamic must be a bool"):
+        s.pipeline(plan, 1, dynamic=1)
+    with pytest.raises(ValueError, match="control requires"):
+        s.pipeline(plan, 1, dynamic=True, control=buf)
+    with pytest.raises(ValueError, match="overflow"):
+        s.pipeline(plan, 1 << 31, dynamic=True)
+    with pytest.raises(ValueError, match="at least one stage"):
+        s.pipeline([], 0, dynamic=True)
+    assert not sock.sent
+    with pytest.raises(RuntimeError, match="could not allocate"):
+        s.pipeline(plan, 1, dynamic=True)
+    assert s._schedule_id is None and not s._closed
+    s.close()
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        b"\x00\x00",
+        struct.pack("<BBIB", 1, 0, 2, 0),
+        struct.pack("<BBIB", 0, 0, 3, 1),
+        struct.pack("<BBIB", 0, 0, 1, 0),
+        struct.pack("<BBIB", 0, 0, 2, 2),
+        struct.pack("<BBIB", 0, 0, 0, 1),
+        struct.pack("<BBIB", 0, session._STREAM_ERROR, 1, 1),
+    ],
+)
+def test_invalid_or_unsafe_dynamic_reply_retires_session(frame):
+    sock = _WireSocket(struct.pack("<i", 1) + frame)
+    s, buf = _wire_session(sock)
+    with pytest.raises(RuntimeError, match="DSP state unknown"):
+        s.pipeline([(s.kernels[0], 0, [])], 2, dynamic=True)
+    assert sock.closed and not buf._allocation.alive
 
 
 @pytest.mark.parametrize("reply_kind", ["success", "kernel error", "truncated"])

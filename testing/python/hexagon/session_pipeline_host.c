@@ -16,7 +16,7 @@ typedef uint64_t remote_handle64;
 #define AEE_SUCCESS 0
 #define MAX_PROCESSES 4
 #define MAX_BUFFERS 4
-static int g_processes;
+static int g_processes, g_multiple_domains;
 static remote_handle64 g_handles[MAX_PROCESSES];
 static uint32_t turn_storage[1024];
 static uint8_t *g_turn = (uint8_t *)turn_storage;
@@ -26,7 +26,7 @@ static struct {
   void *ptr;
   int fd;
   unsigned procs, held;
-  int recycle;
+  int recycle, streamed;
   uint64_t size;
 } g_buffers[MAX_BUFFERS];
 // Legacy resident pipelines must never enter the IOVA service.
@@ -44,6 +44,10 @@ static atomic_int launched;
 static pthread_t caller;
 static int32_t wire[64];
 static size_t wire_size, wire_read;
+static uint32_t schedule_page[65536 / 4], control_page[65536 / 4];
+static int page_syncs, fail_page, framed, requested[2];
+static uint32_t done;
+static uint8_t stopped;
 
 static int read_full(int fd, void *out, size_t size) {
   assert(fd == 42 && wire_read + size <= wire_size);
@@ -52,7 +56,17 @@ static int read_full(int fd, void *out, size_t size) {
   return 0;
 }
 static int reply(int fd, unsigned char status, const void *data, size_t size) {
-  assert(fd == 42 && data == NULL && size == 0);
+  assert(fd == 42);
+  framed = size != 0;
+  if (framed) {
+    const uint8_t *body = data;
+    assert(status == 0 && size == 6);
+    status = body[0];
+    memcpy(&done, body + 1, 4);
+    stopped = body[5];
+  } else {
+    assert(!data);
+  }
   ++replies;
   reply_status = status;
   return 0;
@@ -64,12 +78,30 @@ static void *counted_malloc(size_t size) {
   return p;
 }
 static void counted_free(void *p) {
-  assert(p);
+  if (!p)
+    return;
   ++frees;
   free(p);
 }
+static void *counted_calloc(size_t count, size_t size) {
+  return memset(counted_malloc(count * size), 0, count * size);
+}
+static int sync_buffer(int id, uint64_t offset, uint64_t size, int writeback) {
+  assert(id == 2 && !offset && size == 1280 && !writeback);
+  assert(!atomic_load(&launched));
+  return 0;
+}
+static int open_turn(void) { abort(); }
 static int tl_session_x_sync(remote_handle64 h, int fd, uint32_t offset,
                              uint32_t size, int writeback) {
+  if (fd == 101) {
+    assert(h == (unsigned)page_syncs && !atomic_load(&launched));
+    assert(!offset && size == sizeof(schedule_page) && !writeback);
+    assert(schedule_page[0] == 1);
+    for (unsigned i = 1; i < sizeof(schedule_page) / 4; ++i)
+      assert(!schedule_page[i]);
+    return page_syncs++ == fail_page ? 123 : AEE_SUCCESS;
+  }
   assert(fd == g_turn_fd && offset == 0 && size == 256 && writeback == 0);
   assert(h == (remote_handle64)sync_calls && atomic_load(&launched) == 0);
   assert(turn_storage[0] == 0 && turn_storage[32] == 0);
@@ -102,19 +134,48 @@ static AEEResult tl_session_x_pipeline(remote_handle64 h, int kernel,
 
 static AEEResult tl_session_x_stages(remote_handle64 h, const int32_t *schedule,
                                      int words, int steps, int total, int fd,
-                                     uint32_t budget, int prefetch) {
-  (void)h;
-  (void)schedule;
-  (void)words;
-  (void)steps;
-  (void)total;
-  (void)fd;
-  (void)budget;
-  (void)prefetch;
-  abort();
+                                     uint32_t budget, int flags) {
+  int p = (int)h;
+  assert(p < 2 && steps == 4 && total == 2 && budget == 4096);
+  if (flags & 16) {
+    assert(schedule[0] == g_turn_fd && schedule[1] == p);
+    schedule += 2;
+    words -= 2;
+  }
+  if (flags & TEST_DYNAMIC) {
+    assert(page_syncs == 2 && schedule[0] == 101 && schedule[1] == p);
+    schedule += 2;
+    words -= 2;
+    schedule_page[32 * (1 + p)] = requested[p];
+  } else {
+    assert(!page_syncs);
+  }
+  if (flags & 4) {
+    assert(fd == 102 && !sync_calls && !!(flags & 8) == p);
+    assert(schedule[0] == 2 && !schedule[1] && schedule[2] == 1 &&
+           schedule[3] == 2);
+    schedule += 4;
+    words -= 4;
+  } else {
+    assert(fd == g_turn_fd && sync_calls == 2);
+  }
+  assert(words == 6 && schedule[0] == p && !schedule[1] && schedule[2] == 1);
+  assert(schedule[3] == TEST_RESIDENT && schedule[4] == 100 && !schedule[5]);
+  atomic_fetch_add(&launched, 1);
+  if (injected[p] == -1) {
+    for (int n = 0; n < 2000; ++n) {
+      if (__atomic_load_n(turn_storage + 32, __ATOMIC_ACQUIRE))
+        return TEST_TURN_GAVE_UP;
+      struct timespec pause = {0, 1000000};
+      nanosleep(&pause, NULL);
+    }
+    abort();
+  }
+  return injected[p];
 }
 
 #define malloc counted_malloc
+#define calloc counted_calloc
 #define free counted_free
 // GENERATED_PIPELINE_LAUNCH
 static int serve_pipeline(int cli, unsigned char op) {
@@ -122,6 +183,7 @@ static int serve_pipeline(int cli, unsigned char op) {
   return 1;
 }
 #undef malloc
+#undef calloc
 #undef free
 
 static void run_case(int processes, int sync_failure, int a, int b, int c,
@@ -151,7 +213,8 @@ static void run_case(int processes, int sync_failure, int a, int b, int c,
   wire_size = n * sizeof(wire[0]);
   wire_read = 0;
   assert(serve_pipeline(42, TEST_PIPELINE_OP) == 0);
-  assert(wire_read == wire_size && replies == 1 && reply_status == expected);
+  assert(wire_read == wire_size && replies == 1 && !framed &&
+         reply_status == expected);
   assert(allocations == processes && frees == allocations);
   assert(atomic_load(&launched) == (sync_failure < 0 ? processes : 0));
   assert(sync_calls == (processes == 1     ? 0
@@ -186,6 +249,98 @@ static void check_resident_deadline(void) {
   assert(atomic_load(&launched) == 2);
 }
 
+static void grouped(int flags, int edges, int page, int expected, int completed,
+                    int stop) {
+  g_processes = 2;
+  g_multiple_domains = edges;
+  sync_calls = page_syncs = replies = allocations = frees = 0;
+  atomic_store(&launched, 0);
+  int32_t header[] = {2, 4, 2, 4096, flags};
+  memcpy(wire, header, sizeof(header));
+  int n = 5;
+  if (edges || (flags & 16))
+    wire[n++] = 60000;
+  if (flags & 16)
+    wire[n++] = 65536;
+  if (flags & TEST_DYNAMIC)
+    wire[n++] = page;
+  if (edges) {
+    wire[n++] = 2;
+    wire[n++] = 2;
+    wire[n++] = 0;
+  }
+  for (int p = 0; p < 2; ++p) {
+    g_placement[p].domain = edges ? 3 + p : 3;
+    int32_t group[] = {p, 6, p, 0, 1, TEST_RESIDENT, 0, 0};
+    memcpy(wire + n, group, sizeof(group));
+    n += 8;
+  }
+  wire_size = n * 4;
+  wire_read = 0;
+  int rc = serve_stages(42, edges);
+  assert(allocations == frees);
+  if (expected < 0) {
+    assert(rc && !page_syncs && !sync_calls && !replies && !launched);
+    return;
+  }
+  assert(rc == (expected == TEST_STREAM_ERROR));
+  assert(wire_read == wire_size && replies == 1 && reply_status == expected);
+  assert(framed == !!(flags & TEST_DYNAMIC));
+  if (framed)
+    assert(done == (unsigned)completed && stopped == stop);
+  assert(launched == (fail_sync < 0 && fail_page < 0 ? 2 : 0));
+}
+
+static void check_dynamic(void) {
+  g_buffers[0].size = 128;
+  g_buffers[0].procs = 3;
+  g_buffers[1].ptr = schedule_page;
+  g_buffers[1].procs = 3;
+  g_buffers[1].size = sizeof(schedule_page);
+  g_buffers[2].ptr = control_page;
+  g_buffers[2].procs = 3;
+  g_buffers[2].size = sizeof(control_page);
+  fail_page = -1;
+  // Invalid flags, ids, sizes, registrations, participant masks and aliases.
+  grouped(64, 0, 1, -1, 0, 0);
+  for (int id = -1; id <= MAX_BUFFERS; ++id)
+    if (id != 1 && id != 2)
+      grouped(TEST_DYNAMIC, 0, id, -1, 0, 0);
+  grouped(TEST_DYNAMIC, 1, 2, -1, 0, 0);
+  g_buffers[0].size = sizeof(schedule_page);
+  grouped(TEST_DYNAMIC, 0, 0, -1, 0, 0);
+  g_buffers[0].size = 128;
+  g_buffers[1].streamed = 1;
+  grouped(TEST_DYNAMIC, 0, 1, -1, 0, 0);
+  g_buffers[1].streamed = 0;
+  g_buffers[1].procs = 1;
+  grouped(TEST_DYNAMIC, 1, 1, -1, 0, 0);
+  g_buffers[1].procs = 3;
+  memset(schedule_page, 0xaa, sizeof(schedule_page));
+  grouped(1, 0, 0, 0, 4, 0);
+  assert(schedule_page[0] == 0xaaaaaaaa);
+  requested[0] = 4;
+  requested[1] = 2;
+  grouped(TEST_DYNAMIC, 0, 1, 0, 2, 1);
+  requested[1] = 0;
+  grouped(TEST_DYNAMIC | 16, 1, 1, 0, 4, 1);
+  requested[0] = 0;
+  grouped(TEST_DYNAMIC, 0, 1, 0, 4, 0);
+  requested[0] = 1;
+  injected[1] = TEST_KERNEL_STATUS_BASE + 7;
+  grouped(TEST_DYNAMIC, 0, 1, 7, 1, 1);
+  injected[1] = 123;
+  grouped(TEST_DYNAMIC, 0, 1, TEST_STREAM_ERROR, 1, 1);
+  injected[0] = -1; // transport failure must still signal abort
+  grouped(TEST_DYNAMIC, 0, 1, TEST_STREAM_ERROR, 1, 1);
+  injected[0] = injected[1] = 0;
+  fail_page = 1;
+  grouped(TEST_DYNAMIC, 0, 1, TEST_STREAM_ERROR, 4, 0);
+  fail_page = -1;
+  fail_sync = 0;
+  grouped(TEST_DYNAMIC, 0, 1, 255, 4, 0);
+}
+
 int main(int argc, char **argv) {
   // Isolate either fault when checking that an older handler fails this test.
   if (argc == 2) {
@@ -214,6 +369,7 @@ int main(int argc, char **argv) {
   // Failures must not retain request allocations or poison the next request.
   run_case(1, -1, 0, 0, 0, 0);
   run_case(3, -1, 0, 0, 0, 0);
-  puts("14 generated pipeline cases passed");
+  check_dynamic();
+  puts("generated pipeline cases passed");
   return 0;
 }

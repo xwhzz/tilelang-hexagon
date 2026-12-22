@@ -21,11 +21,16 @@ def test_concurrent_scheduler_on_host(tmp_path):
     if not compiler:
         pytest.skip("requires a native C++ compiler")
     harness = Path(__file__).with_name("session_gang_host.cc")
-    skel = session.gen_dsp("gang_test", [("work", "", fastrpc._plan([KernelParam("int32", [])], []))])
-    start = skel.index("#define TL_STAGE_PARAMS")
-    scheduler = skel[start : skel.index("#ifdef __cplusplus", start)]
+    params = [KernelParam("int32", []), KernelParam("int32", [32])]
+    skel = session.gen_dsp("gang_test", [("work", "", fastrpc._plan(params, []))])
+    start = skel.index("#define TL_TURN_SPINS")
+    scheduler = skel[start : skel.index("#ifdef __cplusplus", start)].replace('asm volatile("pause(#255)")', "(void)0")
+    layout = "\n".join(
+        f"static_assert(tl_sched::{key.lower()} == {value});" for key, value in vars(session._SchedulePage).items() if key.isupper()
+    )
+    layout += f"\n#define TEST_LINE_BYTES {session._ALIGN}\n"
     source, exe = tmp_path / "gang.cc", tmp_path / "gang"
-    source.write_text(harness.read_text().replace("// GENERATED_SCHEDULER", scheduler))
+    source.write_text(harness.read_text().replace("// GENERATED_SCHEDULER", scheduler + layout))
     subprocess.run(
         [compiler, "-std=c++17", "-pthread", "-O2", "-I", harness.parent, "-I", harness.parents[3] / "src", source, "-o", exe],
         check=True,

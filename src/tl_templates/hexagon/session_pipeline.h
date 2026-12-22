@@ -1,7 +1,7 @@
 // Streamed Session stages. Included by the generated skel after its dispatch
 // and turn helpers. One pipeline RPC owns this PD's table until it returns.
 #pragma once
-#include <tl_templates/hexagon/gang.h>
+#include <tl_templates/hexagon/schedule.h>
 #include <tl_templates/hexagon/stream_access.h>
 
 struct tl_stream_buffer {
@@ -39,8 +39,8 @@ struct tl_stream_buffer {
   }
 };
 
-static tl_stream_buffer tl_stream_buffers[TL_SESSION_MAPS];
-static int tl_stream_count;
+TL_HEXAGON_SESSION_STATE tl_stream_buffer tl_stream_buffers[TL_SESSION_MAPS];
+TL_HEXAGON_SESSION_STATE int tl_stream_count;
 
 static tl_stream_buffer *tl_stream_find(int fd) {
   for (int i = 0; i < tl_stream_count; ++i)
@@ -328,16 +328,20 @@ struct tl_stage_turns {
   uint32_t total;
   bool bounded;
 
-  AEEResult wait(uint32_t step, tl_stage stage) const {
-    if (!word)
-      return AEE_SUCCESS;
-    int rc =
-        tl_turn_wait(word, step * total + stage.index(), word + 32, bounded);
-    if (rc == TL_TURN_TIMEOUT) {
-      tl_turn_write(word + 32, 1);
-      return TL_STAGE_TIMEOUT;
+  tl_gang::result wait(tl_sched::stop_check stop, tl_stage stage) const {
+    if (word) {
+      int rc = tl_turn_wait(word, stop.step * total + stage.index(), word + 32,
+                            bounded, stop);
+      if (rc == TL_TURN_STOPPED)
+        return tl_gang::stopped;
+      if (rc == TL_TURN_TIMEOUT) {
+        tl_turn_write(word + 32, 1);
+        return tl_gang::expired;
+      }
+      if (rc)
+        return tl_gang::cancelled;
     }
-    return rc ? TL_STAGE_GAVE_UP : AEE_SUCCESS;
+    return stop() ? tl_gang::stopped : tl_gang::ok;
   }
 
   bool handoff(tl_stage stage, tl_stage next) const {
@@ -364,30 +368,32 @@ struct tl_stage_edges {
     return tl_gang::line(control, 6 + 2 * stage + domain);
   }
 
-  tl_gang::result completed(unsigned stage, uint32_t epoch) const {
+  tl_gang::result completed(unsigned stage, uint32_t epoch,
+                            tl_sched::stop_check stop) const {
     for (unsigned d = 0; d < 2; ++d) {
       if (!(mask[stage] & (1 << d)))
         continue;
-      auto rc = tl_gang::wait(control, done(stage, d), epoch);
+      auto rc = tl_gang::wait(control, done(stage, d), epoch, stop);
       if (rc != tl_gang::ok)
         return rc;
     }
     return tl_gang::ok;
   }
 
-  tl_gang::result start(uint32_t k, unsigned s) const {
+  tl_gang::result start(tl_sched::stop_check stop, unsigned s) const {
     using namespace tl_gang;
+    uint32_t k = stop.step;
     if (load(line(control, 1)))
       return cancelled;
     if (s) {
-      auto rc = completed(s - 1, k + 1);
+      auto rc = completed(s - 1, k + 1, stop);
       if (rc != ok)
         return rc;
     }
     if (!depth[0]) {
       // Strict steps wrap the dependency chain back to stage zero.
       if (!s && k) {
-        auto rc = completed(total - 1, k);
+        auto rc = completed(total - 1, k, stop);
         if (rc != ok)
           return rc;
       }
@@ -395,24 +401,26 @@ struct tl_stage_edges {
       // Intra-step edges already order every PD on this cDSP. Also order
       // the last local stage of k-1 before the first local stage of k.
       if (s == first && k) {
-        auto rc = completed(last, k);
+        auto rc = completed(last, k, stop);
         if (rc != ok)
           return rc;
       }
       unsigned slots = depth[s];
       if (slots && k >= slots) {
-        auto rc = completed(s + 1, k - slots + 1);
+        auto rc = completed(s + 1, k - slots + 1, stop);
         if (rc != ok)
           return rc;
       }
     }
+    if (stop())
+      return stopped;
     if (mask[s] == 3) {
       // A gang spans both domains. Reset each member's own epoch before
       // announcing arrival. The preceding gang joined before this reset.
       publish(line(control, 2 + rank), 0);
       uint32_t ticket = k * total + s + 1;
       publish(line(control, 4 + rank), ticket);
-      auto rc = tl_gang::wait(control, line(control, 5 - rank), ticket);
+      auto rc = tl_gang::wait(control, line(control, 5 - rank), ticket, stop);
       if (rc != ok)
         return rc;
       active = {control, rank, 0, ok};
@@ -467,6 +475,20 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
     schedule += 2;
     words -= 2;
   }
+  tl_gang::page dynamic = nullptr;
+  unsigned process = 0;
+  if (flags & TL_DYNAMIC) {
+    if (words < 5 || schedule[0] < 0 ||
+        (unsigned)schedule[1] >= tl_sched::processes)
+      return AEE_EBADPARM;
+    dynamic = (tl_gang::page)tl_session_address(schedule[0]);
+    if (!dynamic || tl_gang::load(tl_gang::line(dynamic, tl_sched::header)) !=
+                        tl_sched::version)
+      return AEE_EFAILED;
+    process = schedule[1];
+    schedule += 2;
+    words -= 2;
+  }
   bool advanced = flags & TL_EDGE_SCHEDULE;
   unsigned rank = !!(flags & TL_SECOND_DSP);
   tl_stage_edges edges{word, schedule,        nullptr, (unsigned)total,
@@ -503,18 +525,34 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
   tl_stage_mapper mapper{maps};
   tl_stream_access ranges[TL_STAGE_PARAMS];
   AEEResult rc = AEE_SUCCESS;
-  for (int step = 0; !rc && step < steps; ++step) {
+  bool ring = advanced && edges.depth[0];
+  bool stopped = false;
+  for (int step = 0; !rc && !stopped && step < steps; ++step) {
+    tl_sched::stop_check stop{dynamic, (uint32_t)step};
     for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
-      rc = advanced ? edges.status(edges.start(step, s.index()))
-                    : turns.wait(step, s);
-      if (rc)
+      auto ready =
+          advanced ? edges.start(stop, s.index()) : turns.wait(stop, s);
+      if (ready == tl_gang::stopped) {
+        stopped = true;
         break;
+      }
+      if (ready != tl_gang::ok) {
+        rc = tl_stage_edges::status(ready);
+        break;
+      }
       tl_stage next{s.arg(s.count())};
+      // Never speculate into a step that a stop could skip. In a ring,
+      // even the next local stage of this step can still be skipped.
+      bool prefetch = (flags & 1) && (!dynamic || (!ring && next.words != end));
       if (next.words == end)
         next.words = step + 1 < steps ? schedule : nullptr;
       if (!word)
         tl_stream_accesses = {ranges, 0, TL_STAGE_PARAMS};
-      rc = tl_stage_run(s, next, step, mapper, (flags & 1) != 0);
+      if (dynamic)
+        tl_sched::active = {dynamic, process, (uint32_t)step, 0};
+      rc = tl_stage_run(s, next, step, mapper, prefetch);
+      if (dynamic)
+        tl_sched::active = {};
       auto accesses = tl_stream_accesses;
       tl_stream_accesses = {};
       // Dispatch has joined workers and drained their DMA contexts. The

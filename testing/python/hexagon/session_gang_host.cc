@@ -20,13 +20,28 @@ enum {
   TL_SESSION_MAPS = 256
 };
 static int qurt_thread_get_priority(qurt_thread_t) { return 240; }
-static int qurt_mem_cache_clean(qurt_addr_t, int, int, int) { abort(); }
-static int HAP_munmap(void *, int) { abort(); }
-static void *HAP_mmap(void *, int, int, int, int, int) { abort(); }
+// One read-only fd per PD, retained across all uses until shutdown.
+alignas(128) static thread_local uint8_t weight[128];
+static thread_local int maps, drops;
+static int qurt_mem_cache_clean(qurt_addr_t addr, int size, int how, int) {
+  assert(addr == (qurt_addr_t)weight && size == 128);
+  assert(how == QURT_MEM_CACHE_INVALIDATE);
+  return 0;
+}
+static int HAP_munmap(void *base, int size) {
+  assert(base == weight && size == 128 && ++drops == 1);
+  return 0;
+}
+static void *HAP_mmap(void *, int size, int, int, int fd, int) {
+  assert(fd == 97 && size == 128 && ++maps == 1);
+  return weight;
+}
 static qurt_sem_t *tl_stage_wake;
 #define QURT_TIMER_MIN_DURATION 100uL
+static std::atomic<bool> sleeping;
 static void qurt_sleep(int us) {
   assert(us >= QURT_TIMER_MIN_DURATION);
+  sleeping = true;
   std::this_thread::sleep_for(std::chrono::microseconds(us));
 }
 static uint64_t HAP_perf_get_qtimer_count() {
@@ -38,17 +53,21 @@ static uint64_t HAP_perf_get_qtimer_count() {
   return us * (failure == "missing" || failure == "unequal" ? 1920 : 19);
 }
 alignas(128) static uint32_t page[1024];
+#include <tl_templates/hexagon/schedule.h>
+alignas(128) static uint32_t dynamic_page[tl_sched::bytes / 4];
 static uint8_t *tl_session_address(int fd) {
+  if (fd == 98)
+    return (uint8_t *)dynamic_page;
   assert(fd == 99);
   return (uint8_t *)page;
 }
 #define TL_TURN_FAILED UINT32_MAX
-#define TL_TURN_TIMEOUT -2
-static int tl_turn_wait(volatile uint32_t *, uint32_t, volatile uint32_t *,
-                        bool) {
-  abort();
+static uint32_t tl_turn_read(volatile uint32_t *word) {
+  return tl_gang::load(word);
 }
-static void tl_turn_write(volatile uint32_t *, uint32_t) { abort(); }
+static void tl_turn_write(volatile uint32_t *word, uint32_t value) {
+  tl_gang::publish(word, value);
+}
 static int tl_session_dispatch_run(int kernel, void **args);
 // GENERATED_SCHEDULER
 
@@ -57,7 +76,11 @@ static std::atomic<int> entered[2], progress[2], active[2], slots[2];
 static int data[2];
 static int depth;
 static thread_local int domain;
-enum { gang, produce, consume, before, after };
+enum { gang, produce, consume, before, after, mark, join, tail };
+
+static thread_local int process;
+static int visits[2][3], request[2];
+static bool overlap, enabled;
 
 static int tl_session_dispatch_run(int kernel, void **args) {
   int k = (int)(intptr_t)args[0];
@@ -65,6 +88,23 @@ static int tl_session_dispatch_run(int kernel, void **args) {
   assert(active[d].fetch_add(1) == 0); // two PDs on one DSP must never overlap
   int status = 0;
   switch (kernel) {
+  case mark:
+  case join:
+  case tail:
+    assert(args[1] == weight && maps == 1 && drops == 0);
+    assert(visits[process][kernel - mark]++ == k);
+    if (!enabled)
+      assert(tl_sched_stop() != 0);
+    if (k == request[process]) {
+      // Force a producer to finish k+1 before the consumer stops at k.
+      if (overlap && process == 1 && k + 1 < steps)
+        assert(tl_gang::wait(page, tl_gang::line(page, 6), k + 2) ==
+               tl_gang::ok);
+      assert(!tl_sched_stop() && !tl_sched_stop());
+    }
+    if (kernel == join)
+      assert(!tl_gang_barrier(page));
+    break;
   case gang:
     if (failure == "kernel" && d == 1) {
       status = 0x1003;
@@ -122,7 +162,10 @@ struct pd {
   std::vector<int> schedule;
   int result = -1;
   void member(int stage, int kernel) {
-    schedule.insert(schedule.end(), {stage, kernel, 1, TL_STEP, 0, 0});
+    int n = kernel >= mark ? 2 : 1;
+    schedule.insert(schedule.end(), {stage, kernel, n, TL_STEP, 0, 0});
+    if (n == 2)
+      schedule.insert(schedule.end(), {TL_STREAMED, 97, 0});
   }
   void run(int total) {
     domain = rank;
@@ -138,9 +181,127 @@ static void reset() {
     word = 0;
   for (int d : {0, 1})
     progress[d] = entered[d] = slots[d] = 0;
+  for (auto &word : dynamic_page)
+    word = 0;
+  dynamic_page[0] = tl_sched::version;
+}
+
+enum shape { single, strict, mixed, paired, ring };
+
+static void check_stop(shape kind, int a, int b, bool dynamic = true) {
+  reset();
+  for (auto &counts : visits)
+    for (int &n : counts)
+      n = 0;
+  request[0] = a;
+  request[1] = b;
+  enabled = dynamic;
+  overlap = kind == ring;
+  int total = kind == paired ? 3 : 2;
+  auto run = [&](int p) {
+    process = p;
+    domain = kind == strict ? 0 : p;
+    if (!tl_stream_count)
+      assert(!tl_stream_register(97, sizeof(weight), 0));
+    maps = drops = 0;
+    pd local{domain, {}};
+    if (dynamic)
+      local.schedule = {98, p};
+    int flags = dynamic ? TL_DYNAMIC : 0;
+    if (kind >= mixed)
+      flags |= TL_BOUND_TURN_WAIT;
+    if (kind == paired || kind == ring) {
+      flags |= TL_EDGE_SCHEDULE | (p ? TL_SECOND_DSP : 0);
+      if (kind == paired)
+        local.schedule.insert(local.schedule.end(), {0, 0, 0, 1, 3, 2});
+      else
+        local.schedule.insert(local.schedule.end(), {2, 0, 1, 2});
+    }
+    if (!p)
+      local.member(0, mark);
+    if (kind == paired)
+      local.member(1, join);
+    if (p || kind == single)
+      local.member(total - 1, tail);
+    assert(!tl_session_stages(local.schedule.data(), local.schedule.size(),
+                              steps, total, kind == single ? -1 : 99, 4096,
+                              flags));
+    assert(!tl_gang::active.control && tl_sched_stop() != 0);
+    assert(maps == 1 && drops == 1 && !tl_stream_find(97)->base);
+  };
+  if (kind == single) {
+    run(0);
+  } else {
+    std::thread peer(run, 1);
+    run(0);
+    peer.join();
+  }
+  assert(!page[32]);
+  int done = steps;
+  for (int p : {0, 1}) {
+    auto *line = tl_gang::line(dynamic_page, tl_sched::stops + p);
+    assert(*line == (unsigned)(request[p] + 1));
+    if (*line)
+      done = std::min(done, (int)*line);
+  }
+  int producer = overlap && b >= 0 ? std::min(done + 1, steps) : done;
+  assert(visits[0][0] == producer && visits[kind != single][2] == done);
+  if (kind == paired)
+    assert(visits[0][1] == done && visits[1][1] == done);
+}
+
+// Inject a stop only after the real wait has begun sleeping. No peer
+// ever publishes the missing dependency, turn, slot or arrival.
+static void check_waiters() {
+  for (int test = 0; test < 5; ++test) {
+    reset();
+    sleeping = false;
+    std::thread writer([] {
+      while (!sleeping)
+        std::this_thread::yield();
+      tl_gang::publish(tl_gang::line(dynamic_page, tl_sched::stops + 7), 2);
+    });
+    tl_sched::stop_check stop{dynamic_page, 2};
+    if (test < 2) {
+      assert(tl_turn_wait(page, 4, page + 32, test != 0, stop) ==
+             TL_TURN_STOPPED);
+    } else {
+      int depth[] = {2, 0}, mask[] = {1, 2};
+      tl_stage_edges edges{page, depth, mask, 2, 0, 0, 0};
+      tl_gang::publish(edges.done(0, 0), 2);
+      if (test == 4) {
+        mask[0] = 3;
+        tl_gang::publish(edges.done(0, 1), 2);
+        tl_gang::publish(edges.done(1, 1), 1);
+      }
+      assert(edges.start(stop, test == 2 ? 1 : 0) == tl_gang::stopped);
+    }
+    writer.join();
+    assert(!page[32] && !tl_gang::active.control);
+  }
 }
 
 int main() {
+  assert(tl_gang::line(dynamic_page, 1) ==
+         dynamic_page + TEST_LINE_BYTES / sizeof(uint32_t));
+  assert(tl_sched_stop() != 0);
+  tl_sched::active = {dynamic_page, 7, 5, 0};
+  auto *line = tl_gang::line(dynamic_page, tl_sched::stops + 7);
+  *line = 2;
+  assert(!tl_sched_stop() && *line == 2);
+  tl_sched::active = {};
+  check_waiters();
+  for (auto kind : {single, strict, mixed, paired, ring}) {
+    for (int k : {0, steps / 2, steps - 1}) {
+      check_stop(kind, k, -1);
+      if (kind != single) {
+        check_stop(kind, -1, k);
+        check_stop(kind, kind == ring && k + 1 < steps ? k + 1 : k, k);
+      }
+    }
+    check_stop(kind, -1, -1);
+    check_stop(kind, -1, -1, false);
+  }
   for (depth = 1; depth <= 2; ++depth) {
     reset();
     pd a{0, {depth, 0, 1, 2}}, b{1, a.schedule};

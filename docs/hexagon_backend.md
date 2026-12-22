@@ -593,6 +593,46 @@ sums those times when it splits a long run across calls. For scale, an
 ordinary phone call with resident arguments took about 2.4 ms from the
 host, including 0.25–0.4 ms in FastRPC.
 
+##### Stopping a pipeline from a kernel
+
+Pass `dynamic=True` to let a kernel finish the current pipeline step and
+stop. For example, a kernel receiving `s.STEP` as `step` can request a stop
+on its fourth invocation.
+
+```python
+# Inside the kernel, with worker index w
+if w == 0 and step == 3:
+    T.evaluate(T.call_extern("int32", "tl_sched_stop"))
+```
+
+```python
+result = s.pipeline([(decide, 0, [s.STEP]), (save, 1, [out, s.STEP])], 64, dynamic=True)
+assert result.steps == 4 and result.stopped
+```
+
+`save` still runs for step 3. The first dynamic call allocates one shared
+64 KiB resident buffer, using one of the Session's 256 handles until close.
+Each dynamic call resets the requests. The helper returns zero, including
+for repeated calls from several workers. The earliest requested end step
+wins across processes. In a direct call or an ordinary pipeline the helper
+returns a nonzero value and has no effect.
+
+Every pipeline returns `PipelineResult(steps, stopped)`. The count includes
+the requesting step and starts from zero on each call, independently of
+any `s.STEP + k` argument offset. A request on the last step sets
+`stopped=True` even though the count reaches the requested length.
+Without a request the result is `(steps, False)`, including `(0, False)`
+for zero steps. Kernel, mapping and IOVA failures still raise errors.
+
+Strict turns and strict gang schedules start no later step. All members
+of an admitted gang must still participate in its barriers. With overlapped
+steps, a producer can be ahead of the requesting stage. Later ring stages
+already admitted when the request becomes visible can finish. Their
+outputs are unspecified. Consume only the first `result.steps` steps.
+Dynamic strict schedules prefetch streamed buffers only within a step.
+Dynamic rings map them at stage admission because an earlier step may
+still request a stop. Both drain mappings before returning.
+
 #### Streamed buffers
 
 `s.buffer(nbytes, streamed=True)` allocates zeroed, CPU-uncached rpcmem
