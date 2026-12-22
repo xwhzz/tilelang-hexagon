@@ -20,11 +20,12 @@ from test_tilelang_hexagon_dequant_sim import _tool
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "examples/hexagon/llm"))
-from convert import crouton_weight  # noqa: E402
-from decode import DEPTH, residual_block  # noqa: E402
-from decode_fp16 import attend, fetch_kv, kv_layouts  # noqa: E402
-from decode_qwen3 import LayerStream, fetch_layer, finish_head, gate_phase, glu_block, propose, quantize, store_block  # noqa: E402
-from stream import Phase, Projection, Stream  # noqa: E402
+from engine.weights.panels import crouton_weight  # noqa: E402
+from engine.kernels.common.q4 import DEPTH, residual_block  # noqa: E402
+from engine.kernels.common.attention import attend, fetch_kv  # noqa: E402
+from engine.kernels.common.kv import kv_layouts  # noqa: E402
+from engine.kernels.qwen3.decode_q4 import LayerStream, fetch_layer, finish_head, gate_phase, glu_block, propose, quantize, store_block  # noqa: E402
+from engine.kernels.common.stream import Phase, Projection, Stream  # noqa: E402
 
 pytestmark = [
     pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator"),

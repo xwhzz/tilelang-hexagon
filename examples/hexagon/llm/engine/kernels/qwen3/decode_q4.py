@@ -15,11 +15,17 @@ from math import prod
 
 from tilelang.hexagon import language as T
 
-import decode_profile as prof
-from decode import BLOCK, DEPTH, HEAD_BLOCK, NW, add_gumbel, residual_block, rms_norm
-from decode_fp16 import POS_BLOCK, TILE, RopeLayout, attend, kv_layouts, norm_rope
-from model import FULL, Config
-from stream import Phase, Projection, Stream, gemv_block
+from ...model.config import FULL, Config
+from ...weights.panels import TILE
+from ..common import decode_profile as prof
+from ..common.attention import attend
+from ..common.gang import gang_barrier
+from ..common.kv import POS_BLOCK, kv_layouts
+from ..common.norm import rms_norm
+from ..common.q4 import BLOCK, DEPTH, HEAD_BLOCK, NW, residual_block
+from ..common.rope import RopeLayout, norm_rope
+from ..common.sampling import add_gumbel
+from ..common.stream import Phase, Projection, Stream, gemv_block
 
 PROJECTIONS = ("attn.qkv", "out_proj", "ffn.w13", "ffn.w2")
 STACKS = tuple(key for p in PROJECTIONS for key in (p, p + ".scale")) + ("op_norm", "ffn_norm", "q_norm", "k_norm")
@@ -365,20 +371,6 @@ def fetch_layer(kv_k, kv_v, kb, vb, block, blocks: int, planes, b, slot):
     T.dma_copy(kv_k[planes[0], at : at + POS_BLOCK, :], kb[slot, :, :])
     for j in list(range(128 // TILE)):
         T.dma_copy(kv_v[planes[1 + j], at : at + POS_BLOCK, :], vb[slot, :, j * TILE : (j + 1) * TILE])
-
-
-@T.macro
-def gang_barrier(control, w, clock):
-    """Publish completed writes, with one participant per cDSP even on error."""
-    T.dma_wait()
-    prof.stop(clock, prof.DMA)
-    prof.sync(clock)
-    if w == 0:
-        prof.start(clock)
-        T.evaluate(T.call_extern("int32", "tl_gang_barrier", control.access_ptr("rw")))
-        prof.stop(clock, prof.BARRIER)
-    prof.sync(clock)
-    prof.start(clock)
 
 
 @T.macro

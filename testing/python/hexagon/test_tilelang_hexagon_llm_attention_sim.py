@@ -14,7 +14,7 @@ from tilelang.hexagon.runtime.session import lower_kernels
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "examples/hexagon/llm"))
-from decode import attend  # noqa: E402
+from engine.kernels.lfm.decode_q4 import attend  # noqa: E402
 
 SIMULATOR = pytest.mark.skipif(
     os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1",

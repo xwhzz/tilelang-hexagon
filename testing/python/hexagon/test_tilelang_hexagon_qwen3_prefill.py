@@ -14,17 +14,18 @@ import torch
 from tilelang.hexagon.runtime.session import lower_kernels
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
-import bundle  # noqa: E402
-import prefill_qwen3 as pp  # noqa: E402
-import quantize  # noqa: E402
-from tiny import tiny_qwen3  # noqa: E402
+from engine.weights import bundle  # noqa: E402
+from engine.kernels.qwen3 import prefill_w8a8 as pp  # noqa: E402
+from engine.weights import evaluate as quantize  # noqa: E402
+from engine.weights.q4 import build_tensors  # noqa: E402
+from engine.weights.tiny import tiny_qwen3  # noqa: E402
 from qwen3_test_utils import _header, _shapes, _wide, _write_model  # noqa: E402
 
 
 def test_streamed_token_batch(tmp_path, monkeypatch):
     c, w, _ = tiny_qwen3(vocab=1409)
     path = tmp_path / "tiny.bundle"
-    tensors, quant = quantize.build_tensors(c, w)
+    tensors, quant = build_tensors(c, w)
     bundle.write(path, c.to_dict(), tensors, quant)
     values = torch.arange(65536).short().view(torch.float16)
     monkeypatch.setattr(quantize, "backend_half_tables", lambda arch: (values.sigmoid(), values.exp2()))
@@ -107,7 +108,7 @@ def test_panel_batching_preserves_worker():
     ],
 )
 def test_sliced_arena(arch, workers, tb, start, stop, profile):
-    from prefill_int8 import make_prefill
+    from engine.kernels import make_prefill
 
     c = _wide(1 if stop == 1 else 36)
     capacity = 32768 if start == 11 else 4096
@@ -144,7 +145,7 @@ device = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", rea
 
 @pytest.mark.parametrize("dim", [1024, 2048])
 def test_single_slice_tiny_lowers(dim):
-    from prefill_int8 import make_prefill
+    from engine.kernels import make_prefill
 
     c = replace(_wide(3), dim=dim, heads=dim // 128, kv_heads=4, ff=2048, vocab=1409)
     target = {"kind": "hexagon", "mcpu": "hexagonv79", "vtcm-capacity": 8 << 20}
@@ -156,7 +157,7 @@ def test_single_slice_tiny_lowers(dim):
 
 
 def test_prefill_8b_placements():
-    import stages
+    from engine.runtime import stages
 
     c = _wide(36)
     h = _header(c)
@@ -204,7 +205,7 @@ def test_overlap_residual_dma(start):
 
 
 def test_overlap_8b_plan():
-    import stages
+    from engine.runtime import stages
 
     c = _wide(36)
     args = c, _header(c), 4096, "auto", 4096
@@ -217,7 +218,7 @@ def test_overlap_8b_plan():
 
 
 def test_tensor_parallel_8b_plan():
-    import stages
+    from engine.runtime import stages
 
     c = _wide(36)
     h = _header(c)
@@ -355,11 +356,11 @@ def _append(d, prefix, prompt, *, split=None):
 @device
 def test_three_process_prefill_device(tmp_path):
     """#561. Exercise several turns in one RPC on three PDs on the same cDSP."""
-    from decode import Decoder
+    from engine.runtime.decoder import Decoder
 
     c, w, q = tiny_qwen3(vocab=1409, layers=3)
     path = str(tmp_path / "tiny.bundle")
-    bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+    bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
     d = Decoder(path, max_pos=1536, max_tokens=1536, prefill_rows=512, processes=3)
     try:
         assert d.w8a8 and len(d.session.domains) == 3 and len(set(d.session.domains)) == 1
@@ -390,13 +391,13 @@ def _compare_prefill(n, layers, ids, expected, tensors, reference):
 
 @device
 def test_staged_prefill_device(tmp_path):
-    from decode import Decoder
+    from engine.runtime.decoder import Decoder
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
 
     c, w, q = tiny_qwen3(vocab=1409, layers=3)
     path = str(tmp_path / "tiny.bundle")
-    bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+    bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
     prefix = [11, 23, 19]
     prompt = [7, 1408, 11, 1053]
     arch = hexagon_arch(determine_target("hexagon", return_object=True))
@@ -451,11 +452,11 @@ def test_staged_prefill_device(tmp_path):
 @device
 def test_streamed_kv_device(tmp_path):
     """Check remaps across batches, the prefill/decode switch and split calls."""
-    from decode import Decoder
+    from engine.runtime.decoder import Decoder
 
     c, w, q = tiny_qwen3(vocab=1409, layers=3)
     path = str(tmp_path / "tiny.bundle")
-    bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+    bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
     prefix = [11, 23, 19]
     # The first three-step decode call at 542 crosses the tile edge at 544.
     prompt = [(i * 17) % c.vocab for i in range(539)]
@@ -485,11 +486,11 @@ def test_streamed_kv_device(tmp_path):
 @pytest.mark.skipif(os.environ.get("TL_HEXAGON_DOMAINS") != "3,4", reason="requires both SA8650 cDSPs")
 def test_overlap_prefill_device(tmp_path):
     """Compare every live KV row and the exact greedy continuation with strict turns."""
-    from decode import Decoder
+    from engine.runtime.decoder import Decoder
 
     c, w, q = tiny_qwen3(vocab=1409, layers=3)
     path = str(tmp_path / "tiny.bundle")
-    bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+    bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
     prefix = [11, 23, 19]
     baseline = {}
     for overlap in (False, True):
@@ -534,7 +535,7 @@ def _wide_bundle(tmp_path):
 
 def _open_prefill(path, **options):
     """Report a real FastRPC build or cache hit independently of numerical checks."""
-    from decode import Decoder
+    from engine.runtime.decoder import Decoder
     from tilelang.hexagon.runtime import build
 
     print(f"decoder setup arch={os.environ.get('HEXAGON_DSP_ARCH')} {options}", flush=True)
@@ -560,7 +561,7 @@ def test_tensor_parallel_prefill_device(tmp_path, wide):
     else:
         path = str(tmp_path / "model.bundle")
         c, w, q = tiny_qwen3(vocab=1409, layers=3)
-        bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+        bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
         lengths = (5, 129, 512, 513, 1025)
     prefix = [11, 1408, 19]
     baseline = {}
@@ -587,7 +588,7 @@ def test_tensor_parallel_prefill_device(tmp_path, wide):
 
 @device
 def test_exact_width_prefill_device(tmp_path):
-    from prefill_int8 import PHASES, COUNTERS
+    from engine.kernels.common.profile import PHASES, COUNTERS
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
 

@@ -26,9 +26,9 @@ DSP runs at about 2.06 GHz under a session's clock vote. MB and GB are 10^6 and
 The decode runs at 96-98% of the DMA roofline. The prefill's GEMM phases are
 close to the HMX limit; most of what remains is HVX work that HMX waits for.
 
-The prefill in this record is the 4-bit one (`prefill.py`, w4a16). The
+The prefill in this record is the 4-bit one (`engine/kernels/lfm/prefill_q4.py`, w4a16). The
 example's default prefill of a group-64 Q4 bundle is now the token-batch
-W8A8 kernel (`prefill_int8.py`, pp1024 13897-13952 t/s on this phone, see
+W8A8 kernel (`engine/kernels/lfm/prefill_w8a8.py`, pp1024 13897-13952 t/s on this phone, see
 the [README](README.md#token-batch-w8a8-prefill)); `--no-w8a8` runs the
 4-bit prefill measured here.
 
@@ -60,7 +60,7 @@ prefill equal the decode's.
   totals agree to 0.1%, and runs agree to about 0.5%: the steadiest
   measure.
 - **Correctness gates.**
-  - The tiny model (`tiny.py`) against the reference, in the device tests.
+  - The tiny model (`engine/model/tiny.py`) against the reference, in the device tests.
   - On LFM2-1.2B, the prefill's KV cache against the decode's (a token a
     step) and the 16 tokens generated after it.
   - `ppl.py` on the device against `quantize.py --eval` on the host.
@@ -303,7 +303,7 @@ limits at once: at about 55 GB/s, and with HMX at about 9.7 cycles per
 VTCM holds; the rest of the time is HVX work between the GEMM phases.
 
 Quality: WikiText-2 perplexity on the device is 15.8834 over 16 windows of
-1024 tokens, against 15.8812 for the fp32 reference (`model.py`) on the host;
+1024 tokens, against 15.8812 for the fp32 reference (`engine/model/reference.py`) on the host;
 15.8814 with the device's fp16 projection inputs emulated. After a chat
 prompt, prefilled, the first 64 greedy tokens match the checkpoint's own code
 (transformers 5.22, fp32).

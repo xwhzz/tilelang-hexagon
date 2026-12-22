@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 
-from model import Config
+from ..kernels.qwen3.prefill_w8a8 import schedule
+from ..model.config import Config
+from ..weights.w8a8 import validate_q4
 
 # Plan one SA8650 Linux context bank per FastRPC session,
 # including additional sessions opened on the same cDSP.
@@ -38,13 +40,11 @@ class Placement:
 
 def select_w8a8(header: dict, prefill_rows, w8a8: bool | None, *, config=None) -> bool:
     """Whether a Decoder of this bundle runs the token-batch W8A8 prefill
-    (prefill_int8.py). By default (`w8a8` None) it does whenever it can: on a
+    (prefill_w8a8.py). By default (`w8a8` None) it does whenever it can: on a
     4-bit bundle whose projections are signed Q4 in groups of 64
     (w8a8.validate_q4), with a prefill (`prefill_rows` not None). Otherwise
     LFM can use its own 4-bit or fp16 prefill. Qwen3 has no other prefill
     and uses forced decode on opt-out. `w8a8` True requires the W8A8 prefill."""
-    from w8a8 import validate_q4
-
     if w8a8 is False:
         return False
     if config is None:
@@ -194,8 +194,6 @@ def normalize_placement(
     if qwen3 or workers is not None:
         arch = "v73" if offline and target is None and domains and 4 in domains else target_arch(target)
     if qwen3 and rows:
-        from prefill_qwen3 import schedule
-
         if workers is None:
             workers = 6 if arch == "v79" and rows <= 512 and not tensor_parallel else 4
         if tensor_parallel and workers != 4:
@@ -233,3 +231,16 @@ def normalize_placement(
         profile_prefill=profile_prefill,
         profile_decode=profile_decode,
     )
+
+
+def prefill_worker_count(requested: int | None, capacity: int) -> int:
+    """The W8A8 prefill's workers: `requested`, or the DSP's `capacity`
+    (Session.worker_capacity) when None. The kernel takes any count from 1,
+    but its cooperative grid needs all of them at once, and a DSP runs at
+    most `capacity` (6 on the v79 phone, 4 on the v73 board): more fail with
+    TL_ERR_GRID."""
+    if requested is None:
+        return capacity
+    if not 1 <= requested <= capacity:
+        raise ValueError(f"the W8A8 prefill runs 1 to {capacity} workers on this DSP, got --workers {requested}")
+    return requested

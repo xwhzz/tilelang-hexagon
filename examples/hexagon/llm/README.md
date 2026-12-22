@@ -16,27 +16,27 @@ The LFM kernel factories accept `cooperative=False` to reproduce those builds.
 
 | File | |
 |---|---|
-| `model.py` | The PyTorch reference for LFM2, LFM3 and Qwen3 with explicit decode state. |
-| `quantize.py` | GPTQ for LFM2, RTN bundle packing and streamed Qwen3 decode and prefill references. |
-| `convert.py` | The fp16 bundle of an LFM2 or LFM3 checkpoint: its projections in HMX's Crouton tiles. |
-| `bundle.py` | The bundle file: one header and every tensor the kernels read, in their layouts. |
-| `stream.py` | The weight streams of the kernels (4-bit panels or fp16 Crouton tiles), and the decode's w4a16 GEMV blocks. |
-| `decode.py` | LFM2's Q4 decode kernel and the `Decoder` interface for all three models. |
-| `decode_fp16.py` | The fp16 decode kernel for LFM2 and LFM3, one token per call and one kernel per stage. |
-| `placement.py` | Model, target and placement checks before lowering. |
-| `stages.py` | Layer placement, buffer planning and execution for fp16 and Qwen3 Q4. |
-| `prefill_qwen3.py` | Sliced Q4 panels, W8A8 HMX and grouped flash attention for Qwen3. |
-| `decode_qwen3.py` | Qwen3 Q4 decode with fp16 tiled KV, one token per stage call. |
-| `prefill_fp16.py` | The fp16 bundle's prefill kernel: a chunk of 256 rows of a prompt a call, on HMX, a kernel for each stage of the layers. |
-| `prefill_int8.py` | The default prefill of a group-64 Q4 bundle: token batches of a prompt through W8A8 GEMMs on HMX, layer by layer, in one call. |
-| `w8a8.py` | The W8A8 prefill's bundle check (`validate_q4`) and the NumPy reference of its integer maps. |
-| `prefill.py` | The 4-bit prefill kernel (`--no-w8a8`): a prompt in chunks of 128 rows on HMX, in one call. |
-| `text.py` | The checkpoint's tokenizer and chat template, on the host, without transformers. |
+| `engine/model/reference.py` | The PyTorch reference for LFM2, LFM3 and Qwen3 with explicit decode state. |
+| `quantize.py`, `engine/weights/gptq.py`, `engine/weights/q4.py`, `engine/weights/evaluate.py` | GPTQ for LFM2, RTN bundle packing and streamed Qwen3 decode and prefill references. |
+| `convert.py`, `engine/weights/fp16.py` | The fp16 bundle of an LFM2 or LFM3 checkpoint: its projections in HMX's Crouton tiles. |
+| `engine/weights/bundle.py` | The bundle file: one header and every tensor the kernels read, in their layouts. |
+| `engine/kernels/common/stream.py` | The weight streams of the kernels (4-bit panels or fp16 Crouton tiles), and the decode's w4a16 GEMV blocks. |
+| `engine/kernels/lfm/decode_q4.py`, `engine/runtime/decoder.py` | LFM2's Q4 decode kernel and the `Decoder` interface for all three models. |
+| `engine/kernels/lfm/decode_fp16.py` | The fp16 decode kernel for LFM2 and LFM3, one token per call and one kernel per stage. |
+| `engine/runtime/placement.py` | Model, target and placement checks before lowering. |
+| `engine/runtime/stages.py` | Layer placement, buffer planning and execution for fp16 and Qwen3 Q4. |
+| `engine/kernels/qwen3/prefill_w8a8.py` | Sliced Q4 panels, W8A8 HMX and grouped flash attention for Qwen3. |
+| `engine/kernels/qwen3/decode_q4.py` | Qwen3 Q4 decode with fp16 tiled KV, one token per stage call. |
+| `engine/kernels/lfm/prefill_fp16.py` | The fp16 bundle's prefill kernel: a chunk of 256 rows of a prompt a call, on HMX, a kernel for each stage of the layers. |
+| `engine/kernels/lfm/prefill_w8a8.py` | The default prefill of a group-64 Q4 bundle: token batches of a prompt through W8A8 GEMMs on HMX, layer by layer, in one call. |
+| `engine/weights/w8a8.py` | The W8A8 prefill's bundle check (`validate_q4`) and the NumPy reference of its integer maps. |
+| `engine/kernels/lfm/prefill_q4.py` | The 4-bit prefill kernel (`--no-w8a8`): a prompt in chunks of 128 rows on HMX, in one call. |
+| `engine/model/text.py` | The checkpoint's tokenizer and chat template, on the host, without transformers. |
 | `generate.py` | Chat on the device: the reply streams as it is generated. |
 | `bench.py` | Prompt processing and token generation on the device, in the style of llama-bench. |
 | `ppl.py` | The bundle's perplexity on the device. |
 | `passkey.py` | Passkey retrieval at a long context on the device. |
-| `tiny.py` | Small random LFM2, LFM3 and Qwen3 models for tests. |
+| `engine/model/tiny.py`, `engine/weights/tiny.py` | Small random LFM2, LFM3 and Qwen3 models for tests. |
 | `OPTIMIZATION.md` | How the decode and the prefill got fast: each step's measured gain, what did not help, where the time goes, and what is left. |
 
 ## Qwen3-8B
@@ -62,7 +62,7 @@ calibration text.
     python quantize.py --model "$MODEL" --rtn --out "$B"
     python - "$B" "$H" <<'PY'
     import sys
-    import bundle
+    from engine.weights import bundle
 
     source, header = sys.argv[1:]
     size = bundle.read_header(source)["data_offset"]
@@ -335,7 +335,7 @@ For the host decode reference, omit `--w8a8`. On 16 disjoint WikiText-2
 windows, host perplexity was 9.8812 from the bf16 checkpoint and 10.4336
 from the RTN bundle (#544).
 
-`decode.make_decode(c, shapes, max_pos, max_tokens, layers)` selects the
+`engine.kernels.make_decode(c, shapes, max_pos, max_tokens, layers)` selects the
 Qwen3 kernel for untied Q4 bundles with full attention and 128-wide heads.
 Pass the whole bundle's tensor shapes and a contiguous layer range. Omitting
 the range builds a single stage for all layers. `stages.open_qwen3`
@@ -346,11 +346,11 @@ All FULL layers in a stage run in one loop. Each worker prefetches the next
 layer's QKV blocks while finishing the current layer, switching to the head
 on the last layer of the last stage.
 
-Each strict-turn stage takes `decode_qwen3.BUNDLE_ARGS` in order. Use
+Each strict-turn stage takes `engine.kernels.qwen3.decode_q4.BUNDLE_ARGS` in order. Use
 `stage_shapes` for local extents and slice each entry of `STACKS` on the layer axis, including
-the scales. Supply `decode_fp16.rope_tables` and the stage's own tiled K and V,
+the scales. Supply `engine.kernels.common.rope.rope_tables` and the stage's own tiled K and V,
 each logically `[kv_heads, len(layers) * max_pos, 128]`. For a direct call, use
-`Session.of_lowered([decode_qwen3.lower_stage(func)])`. This gives Session
+`Session.of_lowered([decode_q4.lower_stage(func)])`. This gives Session
 the minimum buffer spans for one layer while the compiler uses static
 layout bounds. The caller checks the full spans for all layers, token IDs
 and capacity.
@@ -499,7 +499,7 @@ bundle has its own prefill ([LFM3's prefill](#lfm3s-prefill)), and
 `prefill_rows=None` runs prompts through the decode.
 
 The 4-bit prefill runs a prompt in chunks of 128 rows, all in one kernel call
-(`prefill.py`), on HMX, and `Decoder.generate` prefills the prompt but its last
+(`engine/kernels/lfm/prefill_q4.py`), on HMX, and `Decoder.generate` prefills the prompt but its last
 token, which the decode's first step runs. The four workers keep the decode's
 shares of every projection, and a chunk's activations stay in VTCM that the
 workers share (`global.vtcm`): its residual, the normalized input of a layer's
@@ -540,7 +540,7 @@ match the decode's.
 ### Token-batch W8A8 prefill
 
 On a group-64 Q4 LFM2 bundle, the `Decoder`, and so `generate.py` and
-`bench.py`, prefill with the layer-major integer kernel (`prefill_int8.py`)
+`bench.py`, prefill with the layer-major integer kernel (`engine/kernels/lfm/prefill_w8a8.py`)
 by default (`--no-w8a8` opts out). It converts each weight panel once
 per token batch and uses a separate activation scale per row and
 per FFN down-projection slice. The KV cache and convolution history feed
@@ -654,7 +654,7 @@ LFM3-1.7B has 24 layers: 13 short convs of 7 taps, 6 of full attention and 5
 of sliding attention over the last 256 positions, each followed by a SwiGLU
 FFN of 7680 hidden units. Each branch's output is normed too (sandwich norm),
 and each head's attention output is gated by a sigmoid of the layer's input.
-`model.py` matches Liquid AI's implementation (the checkpoint's own code, on
+`engine/model/reference.py` matches Liquid AI's implementation (the checkpoint's own code, on
 transformers 5): on a 700-token prompt, which spans the sliding window, its
 logits are within 1.5e-4 of it (relative 4.5e-6), and every argmax agrees.
 
@@ -679,7 +679,7 @@ read from the device's copy in 0.6 s.
 
 ### LFM3's decode
 
-`decode_fp16.py` decodes the fp16 bundle as `decode.py` decodes the 4-bit one:
+`engine/kernels/lfm/decode_fp16.py` decodes the fp16 bundle as `engine/kernels/lfm/decode_q4.py` decodes the 4-bit one:
 4 workers, with synchronization between layer phases, each worker's share of every
 projection streaming by DMA a panel of 32 channels at a time and multiplied on
 HVX straight from the HMX weight layout (`T.gemm` of a weight-layout B). A
@@ -715,7 +715,7 @@ for one.
 
 ### LFM3's prefill
 
-`prefill_fp16.py` runs a prompt in chunks of 256 rows: a chunk a kernel call,
+`engine/kernels/lfm/prefill_fp16.py` runs a prompt in chunks of 256 rows: a chunk a kernel call,
 all of them in one FastRPC call (`Session.pipeline`). The bundle's fp16 tiles
 are HMX's weight operand as they are: each worker streams the decode's share
 of every projection, a panel of 32 channels a block, and multiplies it by the
@@ -807,7 +807,7 @@ text, each window scored token by token):
 
 | | ppl |
 |---|---:|
-| the reference (`model.py`) in fp32 on the bundle's weights, on the host | 15.8812 |
+| the reference (`engine/model/reference.py`) in fp32 on the bundle's weights, on the host | 15.8812 |
 | the same, each projection's input rounded to fp16 as on the device | 15.8814 |
 | the bundle, on the device (`ppl.py`) | 15.8834 |
 
@@ -819,7 +819,7 @@ fp32.
 ### LFM3's long contexts
 
 LFM3-1.7B's checkpoint goes to 262144 positions. Its KV cache is fp16, a run
-of rows for each attention layer (`decode_fp16.kv_plan`):
+of rows for each attention layer (`engine.kernels.common.kv.kv_plan`):
 - max_pos rows for each of the 6 full-attention layers;
 - a ring of 1024 positions for each of the 5 sliding-window layers, which see
   the last 256, with a pad of 512 rows on either side for the prefill's
@@ -843,7 +843,7 @@ allocates resident buffers largest first, preserving request order on ties.
   token from a row-major copy of the embedding, which it maps instead of the
   head; in one process, the copy maps beside the head up to 10K positions,
   and past them the token's pairs come from the head's tiles
-  (`decode_fp16.row_major_embedding`): a process more would cost more than
+  (`stages.row_major_embedding`): a process more would cost more than
   the copy saves (pp1024 +1.8%, tg128 +1.7% at 16K).
 - Feasible cuts minimize the largest weight, KV and RoPE total. From 64K to 256K that
   is two stages, layers [0, 12) and [12, 24).

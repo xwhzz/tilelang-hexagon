@@ -8,7 +8,7 @@ arrive while the workers still finish the last one and meet at
 ``T.sync_grid()``.
 
 A block is ``block`` rows (output channels) of one slice of a projection's
-columns (its K), contiguous in the bundle (``bundle.py``), so one DMA brings
+columns (its K), contiguous in the bundle (``weights/bundle.py``), so one DMA brings
 it: a 4-bit ``Projection``'s codes in the panel layout and their scales (two
 DMA groups), or fp16 ``Weights`` in Crouton tiles (one). The schedule is
 planned in Python while the kernel is traced: a ``Stream`` knows every phase
@@ -28,7 +28,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
-import decode_profile as prof
+from . import decode_profile as prof
 
 
 @dataclass

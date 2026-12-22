@@ -13,12 +13,12 @@ from tilelang.engine.lower import extrac_params
 from tilelang.hexagon.runtime import session as runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
-import bundle  # noqa: E402
-import decode_qwen3 as qwen  # noqa: E402
-import stages  # noqa: E402
-from decode import Decoder  # noqa: E402
-from quantize import build_tensors  # noqa: E402
-from tiny import tiny_qwen3  # noqa: E402
+from engine.weights import bundle  # noqa: E402
+from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
+from engine.runtime import stages  # noqa: E402
+from engine.runtime.decoder import Decoder  # noqa: E402
+from engine.weights.q4 import build_tensors  # noqa: E402
+from engine.weights.tiny import tiny_qwen3  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -227,7 +227,7 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
 
 def test_qwen3_tensor_parallel_prefill_binding(model, host_session, capsys):
     from bench import print_qwen3_prefill_profile
-    from prefill_int8 import PHASES, PROFILE_WORDS
+    from engine.kernels.common.profile import PHASES, PROFILE_WORDS
 
     d = Decoder(model, max_pos=1536, max_tokens=1536, tensor_parallel=True, profile_decode=True, profile_prefill=True)
     try:
@@ -278,7 +278,7 @@ def test_qwen3_tensor_parallel_prefill_binding(model, host_session, capsys):
 
 def test_qwen3_decode_profile(model, host_session, capsys):
     import bench
-    import decode_profile as prof
+    from engine.kernels.common import decode_profile as prof
 
     with pytest.raises(ValueError, match="--profile-decode requires --tensor-parallel"):
         Decoder(model, profile_decode=True)
@@ -550,7 +550,7 @@ def test_qwen3_prefill_defaults(model, host_session, monkeypatch, arch, kwargs, 
 @pytest.fixture
 def no_build(monkeypatch):
     """Fail even if a constructor bypasses Session.__init__ via of_lowered."""
-    import prefill_qwen3
+    from engine.kernels.qwen3 import prefill_w8a8 as prefill_qwen3
 
     def fail(*args, **kwargs):
         pytest.fail("invalid options reached kernel creation, lowering or session setup")
@@ -795,7 +795,7 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
 
 def test_qwen3_prefill_summary(monkeypatch, capsys):
     import bench
-    from prefill_int8 import PHASES, COUNTERS
+    from engine.kernels.common.profile import PHASES, COUNTERS
 
     # Two batches, uneven stages, two workers. Phase maxima on different
     # workers must not count the same time twice. Waits can be nested.
@@ -891,7 +891,7 @@ def test_qwen3_tensor_parallel_device(model):
     reason="requires both SA8650 cDSPs",
 )
 def test_qwen3_tensor_parallel_profile_device(model):
-    import decode_profile as prof
+    from engine.kernels.common import decode_profile as prof
 
     single = _device_result(model, domains=[3])
     d = Decoder(model, max_pos=256, max_tokens=32, tensor_parallel=True, profile_decode=True)
@@ -920,7 +920,7 @@ def test_qwen3_tensor_parallel_profile_device(model):
     ],
 )
 def test_qwen3_batch_pipeline(model, host_session, monkeypatch, rows, options):
-    from prefill_int8 import PHASES, PROFILE_WORDS
+    from engine.kernels.common.profile import PHASES, PROFILE_WORDS
 
     class BatchSession(HostSession):
         def pipeline(self, calls, steps):

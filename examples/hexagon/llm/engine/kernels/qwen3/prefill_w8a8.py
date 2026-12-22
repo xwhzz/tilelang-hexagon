@@ -14,41 +14,45 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 from tilelang.hexagon.target import hexagon_arch
 
-from convert import TILE
-from decode_fp16 import POS_BLOCK, RopeLayout, kv_layouts, kv_plan
-from decode_qwen3 import gang_barrier, stage_shapes
-from model import FULL
-from prefill import KEYS, LOG2E, flash_softmax, flash_stamp, normalize_flash_head
-from w8a8 import SIGMOID_MIN_INPUT
-from prefill_int8 import (
-    ATT,
-    B,
+from ...model.config import FULL
+from ...weights.panels import TILE
+from ...weights.w8a8 import SIGMOID_MIN_INPUT
+from ..common.attention import KEYS, LOG2E, flash_softmax, flash_stamp, normalize_flash_head
+from ..common.gang import gang_barrier
+from ..common.kv import POS_BLOCK, kv_layouts, kv_plan
+from ..common.profile import (
     COUNTERS,
     EPILOGUE,
     FALLBACK_CHUNKS,
     GATE_MAP,
     GATE_WAIT,
     GEMM,
-    OUTLINE,
     PHASES,
     PROFILE_WORDS,
     QUANTIZE,
-    R,
     WEIGHT_WAIT,
+    finish,
+    start,
+    wait,
+)
+from ..common.rope import RopeLayout
+from ..common.w8a8 import (
+    ATT,
+    B,
+    OUTLINE,
+    R,
     activation_code,
     fetch_panel,
-    finish,
     gemm_chunk,
     hidden_peaks,
     prepare,
     quant_multipliers,
     quantize_hidden,
-    start,
     store_hidden,
-    wait,
     weight_tile,
     workspace_view,
 )
+from .decode_q4 import stage_shapes
 
 HD = 128
 

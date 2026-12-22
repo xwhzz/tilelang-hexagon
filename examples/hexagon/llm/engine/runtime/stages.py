@@ -15,9 +15,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
-import bundle
-from model import Config
-from placement import V73_BANK_LIMIT, V79_STREAMED_KV_LIMIT, Placement, normalize_placement, target_arch
+from ..kernels.common import decode_profile as prof, kv, rope as rotary
+from ..kernels.common.profile import PROFILE_WORDS
+from ..kernels.lfm import decode_fp16 as fp, prefill_fp16
+from ..kernels.qwen3 import decode_q4 as q, prefill_w8a8
+from ..model.config import Config
+from ..weights import bundle
+from ..weights.panels import TILE
+from .placement import V73_BANK_LIMIT, V79_STREAMED_KV_LIMIT, Placement, normalize_placement, target_arch
 
 if TYPE_CHECKING:
     from tilelang.hexagon.runtime.session import DeviceBuffer, Session
@@ -112,14 +117,13 @@ class BufferPlan:
         recycler also caps outstanding *streamed* grants across a domain.
         Only P2 uses that channel, always with just one PD.
         """
-        import decode_fp16 as fp
         from tilelang.hexagon.runtime.session import _DEFAULT_IOVA_BUDGET, _TURN_BYTES
 
         recycle = arch == "v73" and streamed
         # P3 also decodes in strict turns. P4 only uses its explicit gang
         # control buffer. A lone v73 recycler uses the page for grants.
         turn = recycle or (processes > 1 and not gang)
-        plan = cls(processes, fp.PROCESS_BUDGET, page_size=4096, turn_bytes=_TURN_BYTES if turn else 0)
+        plan = cls(processes, PROCESS_BUDGET, page_size=4096, turn_bytes=_TURN_BYTES if turn else 0)
         if arch == "v73" and plan.budget > V73_BANK_LIMIT:
             plan.budget, plan.limit = V73_BANK_LIMIT, "v73 IOVA bank"
         if arch == "v79" and streamed_kv and plan.budget > V79_STREAMED_KV_LIMIT:
@@ -244,13 +248,87 @@ def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, 
     return seconds
 
 
+# The bundle's tensors stacked over layers: over every layer, the attention
+# layers or the conv layers. A stage of a model split over DSP processes maps
+# its layers' slices of each.
+STACKS = {
+    "conv.in_proj": "conv",
+    "conv": "conv",
+    "attn.qkv": "attention",
+    "q_norm": "attention",
+    "k_norm": "attention",
+    "out_proj": "layer",
+    "ffn.w13": "layer",
+    "ffn.w2": "layer",
+    "op_norm": "layer",
+    "ffn_norm": "layer",
+    "post_op_norm": "layer",
+    "post_ffn_norm": "layer",
+}
+
+# The budget for all mappings (stages.BufferPlan) on a DSP process, of its 4
+# GB of addresses: LFM3-1.7B's at 48K positions, 3947 MiB, mapped in one;
+# at 64K, 4155 MiB, they did not.
+PROCESS_BUDGET = 3960 << 20
+
+
+def embedding_nbytes(c: Config) -> int:
+    """The bytes of the row-major embedding [vocab, dim] (make_embedding)."""
+    return c.vocab * c.dim * 2
+
+
+def stack_range(c: Config, kind: str, layers: range) -> tuple:
+    """The first index and the count, in a stack of `kind`, of the slices of
+    `layers`."""
+
+    def of(i: int) -> bool:
+        return kind == "layer" or (kind == "attention") == c.is_attention(i)
+
+    return sum(of(i) for i in range(layers.start)), sum(of(i) for i in layers)
+
+
+def stage_bytes(c: Config, header: dict, max_pos: int, layers: range, row_major_embedding: bool = False) -> int:
+    """The bytes a stage of `layers` maps that grow with the model and the
+    context: its slices of the weights, the head in the last stage and the
+    embedding in the first (the head again, or a row-major copy:
+    make_embedding), its KV cache and the RoPE tables."""
+    total = sum(
+        stack_range(c, STACKS[name], layers)[1] * (t["nbytes"] // t["shape"][0]) for name, t in header["tensors"].items() if name in STACKS
+    )
+    head = header["tensors"]["head"]["nbytes"]
+    if layers.stop == c.layers:
+        total += head
+    if layers.start == 0 and row_major_embedding:
+        total += embedding_nbytes(c)
+    elif layers.start == 0 and layers.stop != c.layers:
+        total += head
+    total += 2 * c.kv_heads * kv.kv_plan(c, max_pos, layers)[2] * c.head_dim * 2
+    if any(c.is_attention(i) for i in layers):
+        total += 2 * rotary.RopeLayout(c).nbytes(max_pos)
+    return total
+
+
+def plan_stages(c: Config, header: dict, max_pos: int, processes="auto", *, max_tokens: int = 4096, prefill_rows: int | None = 256) -> list:
+    """Layer ranges of the FP16 plan, using Decoder's default scratch sizes."""
+    stages, _, _ = plan_fp16(c, header, max_pos, processes, max_tokens, prefill_rows)
+    return [s.layers for s in stages]
+
+
+def row_major_embedding(c: Config, header: dict, max_pos: int, stages: list) -> bool:
+    """Whether the first stage should try a row-major
+    copy of the embedding (make_embedding), a transfer of 2 * dim bytes a
+    token, rather than from the head's tiles, where a token's pairs lie 128
+    bytes apart (about six times slower in the prefill on v79). Only where
+    the copy takes no process more: past one stage, whose first maps it
+    instead of the head, and in one if it maps beside the head (up to 10K
+    positions of LFM3-1.7B). The planner also checks the full scratch budget."""
+    return len(stages) > 1 or stage_bytes(c, header, max_pos, stages[0], True) <= PROCESS_BUDGET
+
+
 def _fp16_buffers(
     c: Config, header: dict, max_pos: int, max_tokens: int, rows: int | None, stages: list[Stage], row_major: bool, arch: str
 ):
     """FP16's resident set and initializers, in the original request order."""
-    import decode_fp16 as fp
-    import prefill_fp16
-
     plan = BufferPlan.for_target(len(stages), arch)
     D, F, HD = c.dim, c.ff, c.head_dim
 
@@ -266,11 +344,11 @@ def _fp16_buffers(
     # Defer the large tables until allocation, sharing one computation.
     @cache
     def tables():
-        return fp.rope_tables(c, max_pos)
+        return rotary.rope_tables(c, max_pos)
 
     heads = [s.process for s in stages if s.last or (s.first and not row_major)]
     attends = [s.process for s in stages if any(c.is_attention(i) for i in s.layers)]
-    rope = fp.RopeLayout(c)
+    rope = rotary.RopeLayout(c)
     for key, size in (("tokens", max_tokens * 4), ("logits", c.vocab * 4), ("scores", max_tokens * 4), ("sampling", 8), ("xs", D * 4)):
         plan.add(key, size)
     if rows:
@@ -278,26 +356,26 @@ def _fp16_buffers(
     tensor("final_norm", "final_norm")
     tensor("head", "head", heads)
     if row_major:
-        plan.add("embed", fp.embedding_nbytes(c), [stages[0].process])
+        plan.add("embed", embedding_nbytes(c), [stages[0].process])
     for j, key in enumerate(("cos", "sin")):
         plan.add(key, rope.nbytes(max_pos), attends, lambda buf, path, device, j=j: buf.write(tables()[j]))
 
     for st in stages:
         i, procs = st.index, [st.process]
-        for name, kind in fp.STACKS.items():
+        for name, kind in STACKS.items():
             if name in header["tensors"]:
-                tensor((i, name), name, procs, *fp.stack_range(c, kind, st.layers))
+                tensor((i, name), name, procs, *stack_range(c, kind, st.layers))
         if st.process not in heads:
-            plan.add((i, "head"), fp.TILE * 2 * fp.TILE * 2, procs)
+            plan.add((i, "head"), TILE * 2 * TILE * 2, procs)
         if not st.first:
-            plan.add((i, "embed"), fp.TILE * 2, procs)
+            plan.add((i, "embed"), TILE * 2, procs)
         if st.process not in attends:
             for key in ("cos", "sin"):
-                plan.add((i, key), rope.nbytes(fp.EMPTY_ROWS), procs)
-        kv_rows = fp.kv_plan(c, max_pos, st.layers)[2] or fp.EMPTY_ROWS
+                plan.add((i, key), rope.nbytes(kv.EMPTY_ROWS), procs)
+        kv_rows = kv.kv_plan(c, max_pos, st.layers)[2] or kv.EMPTY_ROWS
         for key in ("kv_k", "kv_v"):
             plan.add((i, key), c.kv_heads * kv_rows * HD * 2, procs)
-        convs = max(fp.stack_range(c, "conv", st.layers)[1], 1)
+        convs = max(stack_range(c, "conv", st.layers)[1], 1)
         plan.add((i, "conv_state"), convs * (c.conv_taps - 1) * D * 4, procs)
         for j, size in enumerate((D * 2, D * 4, F * 2, fp.NW * 4, fp.NW * 4 * 4)):
             plan.add((i, "scratch", j), size, procs)
@@ -308,7 +386,7 @@ def _fp16_buffers(
 
     # The embedding transfer buffer is freed before the first chat backup.
     backup = sum(plan.buffers[s.index, "conv_state"].nbytes for s in stages)
-    part = fp.embedding_blocks(c) * fp.TILE * D * 2 if row_major and stages[0].process not in heads else 0
+    part = fp.embedding_blocks(c) * TILE * D * 2 if row_major and stages[0].process not in heads else 0
     plan.temporary[stages[0].process] = max(backup, part)
     return plan
 
@@ -319,16 +397,15 @@ def plan_fp16(c: Config, header: dict, max_pos: int, processes, max_tokens: int,
     Prefer the row-major copy, but in a single process drop it before
     considering a split. Even a forced process count must fit the budget.
     """
-    import decode_fp16 as fp
 
     def cost(layers):
-        return fp.stage_bytes(c, header, max_pos, layers)
+        return stage_bytes(c, header, max_pos, layers)
 
     arch = target_arch(target)
     failure = None
     for stages in placements(c.layers, processes, cost):
         ranges = [s.layers for s in stages]
-        preferred = fp.row_major_embedding(c, header, max_pos, ranges)
+        preferred = row_major_embedding(c, header, max_pos, ranges)
         for row_major in (True, False) if preferred and len(stages) == 1 else (preferred,):
             plan = _fp16_buffers(c, header, max_pos, max_tokens, rows, stages, row_major, arch)
             try:
@@ -343,14 +420,13 @@ def plan_fp16(c: Config, header: dict, max_pos: int, processes, max_tokens: int,
 def _write_embedding(session, process, c, header, embed, head, path, device_path):
     """Convert the tied head on the first process, loading a part at a time
     when that process does not map the head."""
-    import decode_fp16 as fp
 
     blocks = fp.embedding_blocks(c)
-    nbytes = blocks * fp.TILE * c.dim * 2
+    nbytes = blocks * TILE * c.dim * 2
     kernel = session.kernels[-1]
     part = session.buffer(nbytes, [process]) if head is None else None
-    for first in range(0, c.vocab // fp.TILE, blocks):
-        start = first * fp.TILE * c.dim * 2
+    for first in range(0, c.vocab // TILE, blocks):
+        start = first * TILE * c.dim * 2
         if head is None:
             bundle.load_bytes(part, path, header, "head", start, nbytes, device_path)
         kernel(part if head is None else head.at(start, nbytes), embed, first, process=process)
@@ -360,13 +436,10 @@ def _write_embedding(session, process, c, header, embed, head, path, device_path
 
 def _bind_fp16(c, stages, bufs, row_major, rows):
     """Bind the kernel arguments by key, including each stage's placeholders."""
-    import decode_fp16 as fp
-    import prefill_fp16
-
     shared = [bufs[k] for k in ("tokens", "logits", "scores", "sampling", "xs")]
     for st in stages:
         i = st.index
-        weights = {k: bufs[i, k] for k in fp.STACKS if (i, k) in bufs}
+        weights = {k: bufs[i, k] for k in STACKS if (i, k) in bufs}
         weights["final_norm"] = bufs["final_norm"]
         weights["head"] = bufs.get((i, "head"), bufs["head"])
         weights["embed"] = bufs["embed" if row_major else "head"] if st.first else bufs[i, "embed"]
@@ -382,8 +455,6 @@ def _bind_fp16(c, stages, bufs, row_major, rows):
 
 def open_fp16(c: Config, header: dict, path: str, device_path: str | None, max_pos: int, max_tokens: int, rows: int | None, processes):
     """Plan before opening the session, then allocate, initialize and bind."""
-    import decode_fp16 as fp
-    import prefill_fp16
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.runtime.session import Session
 
@@ -414,8 +485,6 @@ def open_fp16(c: Config, header: dict, path: str, device_path: str | None, max_p
 
 def _validate_qwen3(c, header):
     """Check the writer's layouts as well as the kernel's logical shapes."""
-    import decode_qwen3 as q
-
     tensors = header["tensors"]
     shapes = {k: tuple(t["shape"]) for k, t in tensors.items()}
     q.stage_shapes(c, shapes, range(c.layers))
@@ -476,7 +545,6 @@ def _shard(header, rank, name, rows):
 
 def _gang_buffers(plan, c, header, max_pos, max_tokens, tensor):
     """P4. Shared read-only norms and tables, private weights and KV."""
-    import decode_qwen3 as q
     from tilelang.hexagon.runtime.session import Session
 
     kv = c.kv_heads * c.head_dim
@@ -520,9 +588,6 @@ def _qwen3_buffers(
     profile=False,
 ) -> BufferPlan:
     """Pack the read-only stacks separately from each stage's K and V."""
-    import decode_fp16 as fp
-    import decode_qwen3 as q
-
     plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed, streamed_kv=streamed_kv, gang=tensor_parallel)
     first, last = stages[0].process, stages[-1].process
 
@@ -536,16 +601,14 @@ def _qwen3_buffers(
 
     @cache
     def tables():
-        return fp.rope_tables(c, max_pos)
+        return rotary.rope_tables(c, max_pos)
 
-    rope = fp.RopeLayout(c)
+    rope = rotary.RopeLayout(c)
     for j, key in enumerate(("cos", "sin")):
         plan.add(key, rope.nbytes(max_pos), fill=lambda buf, path, device, j=j: buf.write(tables()[j]))
     if tensor_parallel:
         _gang_buffers(plan, c, header, max_pos, max_tokens, tensor)
         if rows:
-            from prefill_int8 import PROFILE_WORDS
-
             plan.add("batch_x", rows * c.dim * 4)
             # Attention and SwiGLU publish into the same shared rows, with
             # the O exchange between them. Only local columns need partials.
@@ -557,8 +620,6 @@ def _qwen3_buffers(
         return plan
     plan.add("xs", c.dim * 4)
     if rows:
-        from prefill_int8 import PROFILE_WORDS
-
         plan.add("batch_x", (PREFILL_SLOTS if overlap else 1) * rows * c.dim * 4)
         if overlap:
             from tilelang.hexagon.runtime.session import Session
@@ -580,7 +641,7 @@ def _qwen3_buffers(
     for st in stages:
         i, procs = st.index, [st.process]
         plan.pack((i, "weights"), [tensor(k, st) for k in q.STACKS], procs, stream_stage=i if streamed else None)
-        positions = fp.kv_plan(c, max_pos, st.layers)[2]
+        positions = kv.kv_plan(c, max_pos, st.layers)[2]
         cache_bytes = c.kv_heads * positions * c.head_dim * 2
         for key in ("kv_k", "kv_v"):
             plan.add((i, key), cache_bytes, procs, stream_stage=i if streamed_kv else None, writable=streamed_kv)
@@ -650,7 +711,6 @@ def plan_qwen3(
 
 
 def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
-    import decode_qwen3 as q
     from tilelang.hexagon.runtime.session import Session
 
     _validate_qwen3(c, header)
@@ -673,8 +733,6 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
             profile=profile,
         )
         if placement.profile_decode:
-            import decode_profile as prof
-
             size = max_tokens * q.gang_workers(c) * len(prof.PHASES) * len(prof.FIELDS) * 8
             for st in parts:
                 plan.add((st.index, "times"), size, [st.process])
@@ -738,8 +796,6 @@ def open_qwen3(
     placement: Placement,
 ):
     """Share identical stage kernels, including both ranks of a gang."""
-    import decode_qwen3 as q
-    from prefill_qwen3 import make_prefill
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
     from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -775,7 +831,7 @@ def open_qwen3(
             if batch_key not in batch_indices:
                 batch_indices[batch_key] = len(prefills)
                 slots = PREFILL_SLOTS if overlap else 1
-                fn = make_prefill(
+                fn = prefill_w8a8.make_prefill(
                     c,
                     shapes,
                     rows,

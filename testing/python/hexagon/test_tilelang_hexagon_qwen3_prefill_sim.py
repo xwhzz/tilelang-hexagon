@@ -13,8 +13,8 @@ from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout, pack_panel
 from test_tilelang_hexagon_qwen3_decode_sim import _simulate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
-import prefill_qwen3 as pp  # noqa: E402
-from w8a8 import backend_half_tables, quantize_rows, requantize_block  # noqa: E402
+from engine.kernels.qwen3 import prefill_w8a8 as pp  # noqa: E402
+from engine.weights.w8a8 import backend_half_tables, quantize_rows, requantize_block  # noqa: E402
 
 pytestmark = [
     pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator"),
@@ -207,7 +207,7 @@ def test_gate_and_six_slice_down(arch, tmp_path):
 
 
 def test_valid_tiled_append(arch, tmp_path):
-    from convert import crouton_weight
+    from engine.weights.panels import crouton_weight
 
     @T.prim_func
     def append(
@@ -234,7 +234,7 @@ def test_valid_tiled_append(arch, tmp_path):
 
 
 def test_flash_kv_dma(arch, tmp_path):
-    from convert import crouton_weight
+    from engine.weights.panels import crouton_weight
 
     split_v = pp.split_v_dma(4608, {"kind": "hexagon", "mcpu": "hexagon" + arch})
     work_bytes = pp.PRIVATE_BYTES - pp.V_BYTES if split_v else pp.PRIVATE_BYTES
@@ -270,7 +270,7 @@ def test_flash_kv_dma(arch, tmp_path):
 
 
 def test_mask_and_online_softmax(arch, tmp_path):
-    from convert import crouton_weight
+    from engine.weights.panels import crouton_weight
 
     @T.prim_func
     def softmax(
@@ -328,7 +328,7 @@ def test_mask_and_online_softmax(arch, tmp_path):
 
 
 def test_sliced_norm_rope_and_qkv_order(arch, tmp_path):
-    from convert import crouton_weight
+    from engine.weights.panels import crouton_weight
 
     @T.prim_func
     def heads(
@@ -382,7 +382,7 @@ def test_sliced_norm_rope_and_qkv_order(arch, tmp_path):
 
 def test_value_cache_rounding(arch, tmp_path, monkeypatch):
     """Two 512-row calls sharing tiled KV. Read back the prefix via flash DMA."""
-    from convert import crouton_weight, from_crouton_weight
+    from engine.weights.panels import crouton_weight, from_crouton_weight
 
     split_v = pp.split_v_dma(1024, {"kind": "hexagon", "mcpu": "hexagon" + arch})
     size = pp.PRIVATE_BYTES - (pp.V_BYTES if split_v else 0)

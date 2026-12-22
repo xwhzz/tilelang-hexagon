@@ -11,15 +11,13 @@ The checkpoint directory needs only the tokenizer's files.
 
 import argparse
 import math
-import os
-import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import bundle  # noqa: E402
-from decode import Decoder, add_placement_arguments, placement_options  # noqa: E402
-from text import Text  # noqa: E402
+from engine.weights import bundle
+from engine.runtime.decoder import Decoder
+from engine.runtime.cli import add_placement_arguments, placement_options
+from engine.model.text import Text
 
 
 def main():

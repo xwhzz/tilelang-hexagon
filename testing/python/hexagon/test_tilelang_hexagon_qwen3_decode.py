@@ -11,12 +11,12 @@ import torch
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
-import bundle  # noqa: E402
-import decode_fp16  # noqa: E402
-import decode_qwen3 as qwen  # noqa: E402
-import stages  # noqa: E402
-from decode import make_decode  # noqa: E402
-from quantize import StreamedBundleModel  # noqa: E402
+from engine.weights import bundle  # noqa: E402
+from engine.kernels.common import rope as rotary  # noqa: E402
+from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
+from engine.runtime import stages  # noqa: E402
+from engine.kernels import make_decode  # noqa: E402
+from engine.weights.evaluate import StreamedBundleModel  # noqa: E402
 from qwen3_test_utils import _header, _shapes, _wide, _write_model  # noqa: E402
 
 
@@ -49,7 +49,7 @@ def test_qwen3_resident_8b_plan(capacity, counts):
     parts, plan = stages.plan_qwen3(c, header, capacity, "auto", capacity)
     assert [len(st.layers) for st in parts] == counts and plan.processes == len(counts)
     assert [i for st in parts for i in st.layers] == list(range(36))
-    assert max(plan.check()) <= decode_fp16.PROCESS_BUDGET and plan.streamed_budget == 0
+    assert max(plan.check()) <= stages.PROCESS_BUDGET and plan.streamed_budget == 0
     assert plan.buffers["tokens"].processes == [0, len(counts) - 1]
     assert plan.buffers["embedding"].processes == [0] and plan.buffers["classifier"].processes == [len(counts) - 1]
     assert plan.buffers["xs"].processes is None
@@ -75,7 +75,7 @@ def test_qwen3_tensor_parallel_8b_plan():
     header = _header(c)
     parts, plan = stages.plan_qwen3(c, header, 4096, 2, 4096, domains=[3, 4], tensor_parallel=True)
     assert [(st.process, st.layers) for st in parts] == [(0, range(36)), (1, range(36))]
-    assert plan.streamed_budget == 0 and plan.check()[0] == plan.check()[1] <= decode_fp16.PROCESS_BUDGET
+    assert plan.streamed_budget == 0 and plan.check()[0] == plan.check()[1] <= stages.PROCESS_BUDGET
     assert plan.buffers["control"].nbytes == Session.control_bytes(1)
     for rank in range(2):
         for name in (*qwen.PROJECTIONS, "head"):
@@ -115,7 +115,7 @@ def test_qwen3_streamed_8b_plan():
     c = _wide(36)
     header = _header(c)
     parts, plan = stages.plan_qwen3(c, header, 4096, "auto", 4096, streamed=True, target={"kind": "hexagon", "mcpu": "hexagonv79"})
-    assert plan.budget == decode_fp16.PROCESS_BUDGET
+    assert plan.budget == stages.PROCESS_BUDGET
     assert [len(st.layers) for st in parts] == [9] * 4 and {st.process for st in parts} == {0}
     assert [k for k, b in plan.buffers.items() if b.streamed] == [(i, "weights") for i in range(4)]
     assert plan.streamed_budget == 2 * plan.buffers[0, "weights"].nbytes
@@ -301,7 +301,7 @@ def test_qwen3_decode_one_process(tmp_path, wide):
     func = make_decode(c, shapes, capacity, slots)
     with Session.of_lowered([qwen.lower_stage(func)]) as session:
         weights = bundle.load(session, path)
-        tables = decode_fp16.rope_tables(c, capacity)
+        tables = rotary.rope_tables(c, capacity)
         rope = [session.buffer(t.nbytes) for t in tables]
         for buf, table in zip(rope, tables, strict=True):
             buf.write(table)

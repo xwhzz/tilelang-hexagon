@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from ..model.config import Config
+
 # First binary16 input with sigmoid(x) >= 2**-14, just above -log(16383).
 SIGMOID_MIN_INPUT = -9.703125
 
@@ -19,8 +21,6 @@ def projection_kinds(value):
 
 def validate_q4(header, config=None):
     if config is None:
-        from model import Config
-
         config = Config.from_dict(header["config"])
     if config.model_type == "qwen3" and config.tied:
         raise ValueError("tied Qwen3 supports host decode evaluation only. W8A8 requires untied Qwen3")
@@ -85,7 +85,7 @@ def backend_half_tables(arch):
     if arch not in ("v73", "v75", "v79"):
         raise ValueError(f"unsupported Hexagon architecture {arch}")
     tools = Path(os.environ["HEXAGON_TOOLS_ROOT"]) / "Tools/bin"
-    src = Path(__file__).resolve().parents[3] / "src"
+    src = Path(__file__).resolve().parents[5] / "src"
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         driver = work / "half_math.cc"

@@ -1,5 +1,5 @@
 """Chat with LFM2, LFM3 or Qwen3 on the device. The tokenizer and the chat template
-run on the host (``text.py``); the prefill, the decode and the sampling run on
+run on the host (``engine/model/text.py``); the prefill, the decode and the sampling run on
 the device, and the reply shows as it comes, a decode call per 16 tokens.
 
     python generate.py <bundle> <bundle on the device> <checkpoint dir> --prompt "What is the capital of France?"
@@ -17,13 +17,12 @@ checkpoint directory needs only the tokenizer's files.
 """
 
 import argparse
-import os
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decode import Decoder, add_placement_arguments, add_prefill_arguments, placement_options, prefill_options  # noqa: E402
-from text import Detokenizer, Text  # noqa: E402
+from engine.runtime.decoder import Decoder
+from engine.runtime.cli import add_placement_arguments, add_prefill_arguments, placement_options, prefill_options
+from engine.model.text import Detokenizer, Text
 
 
 def reply(decoder: Decoder, text: Text, prompt: list, args, *, reuse: bool = False) -> str:

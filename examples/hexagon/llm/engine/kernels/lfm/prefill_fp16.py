@@ -1,7 +1,7 @@
 """The fp16 prefill on Hexagon: a prompt of LFM2 or LFM3 in chunks of R rows on
 HMX, from the fp16 bundle (convert.py): a chunk a kernel call, the Decoder
 running the calls as a pipeline (Session.pipeline), a kernel for each stage of
-the layers (decode_fp16.plan_stages).
+the layers (stages.plan_stages).
 
 The kernel shares the decode's bundle, KV cache and conv state
 (``decode_fp16``, ``Decoder``) and runs on its NW worker programs, which meet
@@ -40,8 +40,6 @@ the LM head (``Decoder.generate``).
 """
 
 import functools
-import os
-import sys
 from types import SimpleNamespace
 
 from tilelang.hexagon import language as T
@@ -49,12 +47,12 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from tilelang.hexagon.target import hexagon_arch
 from tvm.target import Target
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import decode_fp16  # noqa: E402
-from convert import TILE, qkv_group  # noqa: E402
-from decode_fp16 import NW, kv_layouts, slice_cols  # noqa: E402
-from model import SLIDING, Config  # noqa: E402
-from stream import Phase, Stream, Weights  # noqa: E402
+from ...model.config import SLIDING, Config
+from ...weights.panels import TILE, qkv_group
+from ..common.kv import EMPTY_ROWS, RING_PAD, kv_layouts, kv_plan, ring
+from ..common.rope import RopeLayout, rope_coefficient
+from ..common.stream import Phase, Stream, Weights
+from .decode_fp16 import NW, slice_cols
 
 DEPTH = 2  # blocks in flight per worker: a block multiplies longer than it streams
 RB = 4  # rows a worker's row phases (residual adds, norms) move at once
@@ -69,12 +67,12 @@ def kinds_table(c: Config, max_pos: int, layers: range | None = None) -> list:
     """Per layer of `layers` (all by default): whether it is attention, its
     index among the stage's layers of its kind, its RoPE table
     index, its window (0: none) and, for an attention layer, its
-    first row of the stage's KV cache (decode_fp16.kv_plan) in blocks of KEYS
+    first row of the stage's KV cache (kv_plan) in blocks of KEYS
     rows, which DMA moves whole tiles of."""
     layers = range(c.layers) if layers is None else layers
     attn = [int(c.is_attention(i)) for i in layers]
     tables = {k: i for i, k in enumerate(c.rope)}
-    kv_first = decode_fp16.kv_plan(c, max_pos, layers)[0]
+    kv_first = kv_plan(c, max_pos, layers)[0]
     rows = []
     for i, a in enumerate(attn):
         kind = c.layer_types[layers.start + i]
@@ -135,23 +133,23 @@ def make_prefill(
     FQ = slice_cols(F)  # hidden units of a part of the FFN
     PARTS = F // FQ
     FQW = FQ // NW  # a worker's of a part
-    layout = decode_fp16.RopeLayout(c)
+    layout = RopeLayout(c)
     spans = list(layout.spans.values())
     half = HD // 2
     assert R % ROWS == 0 and RW % (2 * RB) == 0 and max_pos % KEYS == 0 and FQW % TILE == 0
     # A chunk's write runs past a ring's end by at most its rows, into the pad
     # (store_kv); the ring holds a block of keys, a chunk and the window.
-    RING = decode_fp16.ring(c)
-    KV_ROWS = decode_fp16.kv_plan(c, max_pos, layers)[2]
+    RING = ring(c)
+    KV_ROWS = kv_plan(c, max_pos, layers)[2]
     # The extents of placeholders (decode_fp16.make_decode): of the layers of
     # a kind the stage has none of, and of the embedding away from the first.
     Lc1, La1 = max(Lc, 1), max(La, 1)
-    KV_ROWS, ROPE = (KV_ROWS, max_pos) if La else (decode_fp16.EMPTY_ROWS, decode_fp16.EMPTY_ROWS)
+    KV_ROWS, ROPE = (KV_ROWS, max_pos) if La else (EMPTY_ROWS, EMPTY_ROWS)
     if not has_embedding:
         EMBED = (1, TILE)
     else:
         EMBED = (c.vocab, D) if row_major_embedding else (c.vocab // TILE * D // 2, 2 * TILE)
-    assert R <= decode_fp16.RING_PAD and RING % KEYS == 0 and decode_fp16.RING_PAD % KEYS == 0
+    assert R <= RING_PAD and RING % KEYS == 0 and RING_PAD % KEYS == 0
     assert D <= 64 * TILE, "a slot of the ring holds a projection's whole K"
     eps = c.eps
     HID = max(D, FQ)
@@ -310,8 +308,8 @@ def make_prefill(
                 for i, d in T.Parallel(R, HD):
                     d2 = (d + half) % HD
                     sign = T.if_then_else(d < half, T.float32(-1), T.float32(1))
-                    cv = decode_fp16.rope_coefficient(bf.cos_rows, i, d % half, half, span, layout.width, 1.0)
-                    sv = decode_fp16.rope_coefficient(bf.sin_rows, i, d % half, half, span, layout.width, 0.0)
+                    cv = rope_coefficient(bf.cos_rows, i, d % half, half, span, layout.width, 1.0)
+                    sv = rope_coefficient(bf.sin_rows, i, d % half, half, span, layout.width, 0.0)
                     v = bf.hd[i, d] * weight(d) * cv + sign * bf.hd[i, d2] * weight(d2) * sv
                     bf.rot[i, d] = T.Cast("float16", v * bf.hss[i])
 
@@ -361,10 +359,10 @@ def make_prefill(
     @T.macro
     def store_kv(bf, cache, kvh, kv0, window, base, src):
         """src's R rows, positions base + i, into the layer's rows of the cache
-        from block kv0 (decode_fp16.kv_row). A ring's write that runs past its
+        from block kv0 (kv_row). A ring's write that runs past its
         end writes again RING rows back, which puts the rows past the end at
         its start: either copy leaves the rest in a pad no read sees."""
-        row = kv0 * KEYS + T.if_then_else(window > 0, decode_fp16.RING_PAD + base % RING, base)
+        row = kv0 * KEYS + T.if_then_else(window > 0, RING_PAD + base % RING, base)
         T.copy(src, cache[kvh, row : row + R, :])
         if window > 0 and base % RING + R > RING:
             T.copy(src, cache[kvh, row - RING : row - RING + R, :])
@@ -404,7 +402,7 @@ def make_prefill(
         they are: in blocks and clamped, so that the copies are provably whole
         tiles in the cache, as a block past it is never used. A ring's blocks
         do not wrap."""
-        blk = kv0 + T.if_then_else(window > 0, decode_fp16.RING_PAD // KEYS + kb % (RING // KEYS), T.max(T.min(kb, max_pos // KEYS - 1), 0))
+        blk = kv0 + T.if_then_else(window > 0, RING_PAD // KEYS + kb % (RING // KEYS), T.max(T.min(kb, max_pos // KEYS - 1), 0))
         at = T.max(T.min(blk, KV_ROWS // KEYS - 1), 0) * KEYS
         T.dma_copy(bf.kv_k[kvh, at : at + KEYS, :], bf.kblk[slot, :, :])
         T.dma_copy(bf.kv_v[kvh, at : at + KEYS, :], bf.vblk[slot, :, :])

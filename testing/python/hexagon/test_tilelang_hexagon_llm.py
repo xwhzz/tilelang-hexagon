@@ -21,20 +21,28 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.config import device_serial, domain_id, hlos, remote_dir
 from tilelang.hexagon.runtime.device import AdbConnection
 from tilelang.hexagon.runtime.linux_runtime import LinuxConnection
+from tilelang.hexagon.intrinsics.panel import unpack_panel
 from tilelang.hexagon.runtime.session import lower_kernels
 
 LFM = Path(__file__).resolve().parents[3] / "examples/hexagon/llm"
 sys.path.insert(0, str(LFM))
-import bundle  # noqa: E402
-import convert  # noqa: E402
-import decode_fp16  # noqa: E402
-import prefill_fp16  # noqa: E402
-import stages  # noqa: E402
-from decode import Decoder, add_gumbel, make_decode  # noqa: E402
-from model import CONV, FULL, SLIDING, Config, LazyWeights, Model, load_hf_weights, rope_angles  # noqa: E402
-from prefill import make_prefill  # noqa: E402
-from quantize import BundleModel, StreamedBundleModel, build_tensors, perplexity  # noqa: E402
-from tiny import random_weights, rtn, tiny, tiny_lfm3, tiny_qwen3  # noqa: E402
+from engine.weights import bundle  # noqa: E402
+from engine.weights import fp16 as convert, panels  # noqa: E402
+from engine.kernels.common import kv, rope as rotary  # noqa: E402
+from engine.kernels.lfm import decode_fp16  # noqa: E402
+from engine.kernels.lfm import prefill_fp16  # noqa: E402
+from engine.runtime import stages  # noqa: E402
+from engine.runtime.decoder import Decoder  # noqa: E402
+from engine.kernels.common.sampling import add_gumbel  # noqa: E402
+from engine.kernels import make_decode  # noqa: E402
+from engine.model.config import CONV, FULL, SLIDING, Config  # noqa: E402
+from engine.model.reference import LazyWeights, Model, load_hf_weights, rope_angles  # noqa: E402
+from engine.kernels.lfm.prefill_q4 import make_prefill  # noqa: E402
+from engine.weights.evaluate import BundleModel, StreamedBundleModel, perplexity  # noqa: E402
+from engine.weights.q4 import build_tensors  # noqa: E402
+from engine.model.tiny import random_weights, tiny_lfm3  # noqa: E402
+from engine.weights.rtn import rtn  # noqa: E402
+from engine.weights.tiny import tiny, tiny_qwen3  # noqa: E402
 
 DEVICE = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
 FP16_SOURCE_TARGET = {"kind": "hexagon", "mcpu": "hexagonv79"}
@@ -171,7 +179,7 @@ def test_qwen3_8b_bundle_shapes():
 
 @pytest.mark.parametrize("tied", [True, False])
 def test_qwen3_gptq(tmp_path, monkeypatch, tied):
-    import quantize
+    from engine.weights import gptq as quantize, q4
     from safetensors.torch import save_file
 
     # Like 0.6B, the attention output is wider than the residual stream.
@@ -181,7 +189,7 @@ def test_qwen3_gptq(tmp_path, monkeypatch, tied):
         del w["lm_head.weight"]
     save_file(w, tmp_path / "model.safetensors")
     monkeypatch.setattr(Config, "from_hf", lambda _: c)
-    monkeypatch.setattr(quantize, "SLICE", 128)
+    monkeypatch.setattr(q4, "SLICE", 128)
     ids = torch.randint(c.vocab, (2050,))
     monkeypatch.setattr(quantize, "_tokenize", lambda *_: ids)
 
@@ -238,7 +246,7 @@ def test_qwen3_gptq(tmp_path, monkeypatch, tied):
 
 
 def test_streamed_qwen3_bundle(tmp_path, monkeypatch):
-    import quantize
+    from engine.weights import q4 as quantize
     from safetensors.torch import save_file
 
     # Multiple slices for the projections, one scale over the whole head row.
@@ -252,7 +260,7 @@ def test_streamed_qwen3_bundle(tmp_path, monkeypatch):
     assert not any(name.startswith("conv") for name in header["tensors"])
     assert header["tensors"]["head"]["shape"] == [1, 1, 4096, c.dim]
     assert header["tensors"]["embed"]["shape"] == [c.vocab, c.dim]
-    head = quantize.unpack_panel(bundle.read_tensor(path, header, "head"), (4096, c.dim), 8, True)
+    head = unpack_panel(bundle.read_tensor(path, header, "head"), (4096, c.dim), 8, True)
     assert not head[c.vocab :].any()
     assert not bundle.read_tensor(path, header, "head.scale").flatten()[c.vocab :].any()
     eager, streamed = BundleModel(path), StreamedBundleModel(path)
@@ -342,7 +350,7 @@ def test_qwen3_config(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(config))
     c = Config.from_hf(tmp_path)
     assert c.model_type == "qwen3" and c.to_dict()["model_type"] == "qwen3"
-    from model import is_lfm2
+    from engine.model.config import is_lfm2
 
     assert not is_lfm2(c)
     with pytest.raises(ValueError, match="tied Qwen3 is host-only"):
@@ -383,7 +391,7 @@ def test_qwen3_config(tmp_path):
 
 
 def test_lfm2_legacy_header_and_placement(tiny_bundle, monkeypatch):
-    import decode
+    from engine.runtime import decoder as decode
     from tilelang.hexagon.runtime import session
 
     c, _, _, path = tiny_bundle
@@ -499,14 +507,14 @@ def test_reference_decodes_past_the_window():
 def test_fp16_rope_tables_match_reference_across_chunks(monkeypatch, fractions):
     c = Config(head_dim=128, rope={SLIDING: (1e4, fractions[0]), FULL: (1e6, fractions[1])})
     positions = torch.arange(4099)
-    layout = decode_fp16.RopeLayout(c)
+    layout = rotary.RopeLayout(c)
 
     def chunk_angles(rows, *args, **kwargs):
         assert len(rows) < len(positions)
         return rope_angles(rows, *args, **kwargs)
 
-    monkeypatch.setattr(decode_fp16, "rope_angles", chunk_angles)
-    cos, sin = decode_fp16.rope_tables(c, len(positions))
+    monkeypatch.setattr(rotary, "rope_angles", chunk_angles)
+    cos, sin = rotary.rope_tables(c, len(positions))
     assert cos.shape == sin.shape == layout.shape(len(positions))
     assert cos.numel() * cos.element_size() == layout.nbytes(len(positions))
     for kind, span in layout.spans.items():
@@ -527,8 +535,8 @@ def test_crouton_weight_is_the_hmx_weight_layout():
     layout = make_hmx_weight_layout((L, K, N))
     shape = [int(s) for s in layout.get_output_shape()]
     w = torch.arange(L * N * K, dtype=torch.float32).reshape(L, N, K)  # projections [N, K]
-    tiles = convert.crouton_weight(w).reshape(-1)
-    torch.testing.assert_close(convert.from_crouton_weight(tiles, (L, K, N)), w, rtol=0, atol=0)
+    tiles = panels.crouton_weight(w).reshape(-1)
+    torch.testing.assert_close(panels.from_crouton_weight(tiles, (L, K, N)), w, rtol=0, atol=0)
     for i, k, n in ((0, 0, 0), (0, 1, 0), (0, 0, 1), (0, 31, 31), (0, 32, 5), (1, 33, 40), (1, 2, 64), (1, 63, 95)):
         flat = 0
         for index, extent in zip(layout.map_forward_index([i, k, n]), shape):
@@ -546,7 +554,7 @@ def test_fp16_bundle_holds_the_weights(tiny_lfm3_bundle):
         torch.testing.assert_close(w2[name], want, rtol=0, atol=0, msg=name)
     head = bundle.read_tensor(path, bundle.read_header(path), "head")
     for token in (0, 1, 31, 32, 1234, c.vocab - 1):
-        assert torch.equal(convert.embedding(head, token, c.dim), w["model.embed_tokens.weight"][token].half())
+        assert torch.equal(panels.embedding(head, token, c.dim), w["model.embed_tokens.weight"][token].half())
 
 
 def test_fp16_projection_stream_matches_stacked_bundle(tmp_path):
@@ -558,7 +566,7 @@ def test_fp16_projection_stream_matches_stacked_bundle(tmp_path):
     streamed = tmp_path / "streamed.bundle"
     header = bundle.write(streamed, c.to_dict(), {"ffn.w2": projection, "final_norm": tail}, {})
 
-    packed = convert.crouton_weight(torch.stack([w[f"model.layers.{i}.feed_forward.w2.weight"].half() for i in range(c.layers)]))
+    packed = panels.crouton_weight(torch.stack([w[f"model.layers.{i}.feed_forward.w2.weight"].half() for i in range(c.layers)]))
     assert torch.equal(next(projection[0]()), packed[0])
     stacked = tmp_path / "stacked.bundle"
     bundle.write(stacked, c.to_dict(), {"ffn.w2": (packed, *projection[1:]), "final_norm": tail}, {})
@@ -980,7 +988,7 @@ def test_fp16_stage_plan_includes_placeholders_scratch_and_embedding_part(fp16_b
     assert b["cos"].processes == b["sin"].processes == [1]
     assert b["xs"].processes is b["x"].processes is None
     assert b[0, "head"].nbytes == 4096 and b[1, "embed"].nbytes == 64
-    assert b[0, "kv_k"].nbytes == c.kv_heads * decode_fp16.EMPTY_ROWS * c.head_dim * 2
+    assert b[0, "kv_k"].nbytes == c.kv_heads * kv.EMPTY_ROWS * c.head_dim * 2
     assert b[1, "qs"].nbytes == 128 * c.heads * c.head_dim * 2
     assert b[1, "conv"].fill is None and b[0, "conv"].fill is not None
     assert b[1, "conv"].nbytes == bundle.part_nbytes(header, "conv", 1)
@@ -1018,19 +1026,19 @@ def test_fp16_planning_falls_back_before_opening_a_session(fp16_bundle, monkeypa
     _, plan, row_major = stages.plan_fp16(c, header, 512, 1, 64, 128)
     assert row_major
     # A process can drop the copy, then split only if the tiled head also fails.
-    minimum = plan.check()[0] - decode_fp16.embedding_nbytes(c)
-    assert minimum > decode_fp16.stage_bytes(c, header, 512, range(c.layers))
-    monkeypatch.setattr(decode_fp16, "PROCESS_BUDGET", minimum)
+    minimum = plan.check()[0] - stages.embedding_nbytes(c)
+    assert minimum > stages.stage_bytes(c, header, 512, range(c.layers))
+    monkeypatch.setattr(stages, "PROCESS_BUDGET", minimum)
     parts, plan, row_major = stages.plan_fp16(c, header, 512, "auto", 64, 128)
     assert len(parts) == 1 and not row_major and "embed" not in plan.buffers
-    monkeypatch.setattr(decode_fp16, "PROCESS_BUDGET", minimum - 1)
+    monkeypatch.setattr(stages, "PROCESS_BUDGET", minimum - 1)
     assert len(stages.plan_fp16(c, header, 512, "auto", 64, 128)[0]) == 2
 
     def unexpected(*args, **kwargs):
         pytest.fail("over-budget placement reached session startup or table creation")
 
     monkeypatch.setattr(Session, "__init__", unexpected)
-    monkeypatch.setattr(decode_fp16, "rope_tables", unexpected)
+    monkeypatch.setattr(rotary, "rope_tables", unexpected)
     with pytest.raises(ValueError, match="process 0 needs .* including scratch"):
         Decoder(path, max_pos=512, max_tokens=64, prefill_rows=128, processes=1)
 
@@ -1072,14 +1080,14 @@ def test_fp16_embeds_row_major_where_it_takes_no_process_more(fp16_bundle, monke
     c = Config.from_dict(header["config"])
     one, two = [range(4)], [range(2), range(2, 4)]
     head = header["tensors"]["head"]["nbytes"]
-    alone = decode_fp16.stage_bytes(c, header, 256, range(4))
-    assert decode_fp16.stage_bytes(c, header, 256, range(4), True) == alone + decode_fp16.embedding_nbytes(c)
-    assert decode_fp16.stage_bytes(c, header, 256, range(2)) == decode_fp16.stage_bytes(c, header, 256, range(2), True)
-    assert decode_fp16.embedding_nbytes(c) == head
+    alone = stages.stage_bytes(c, header, 256, range(4))
+    assert stages.stage_bytes(c, header, 256, range(4), True) == alone + stages.embedding_nbytes(c)
+    assert stages.stage_bytes(c, header, 256, range(2)) == stages.stage_bytes(c, header, 256, range(2), True)
+    assert stages.embedding_nbytes(c) == head
     for budget, rows in ((alone + head, True), (alone + head - 1, False)):
-        monkeypatch.setattr(decode_fp16, "PROCESS_BUDGET", budget)
-        assert decode_fp16.row_major_embedding(c, header, 256, one) is rows
-        assert decode_fp16.row_major_embedding(c, header, 256, two)
+        monkeypatch.setattr(stages, "PROCESS_BUDGET", budget)
+        assert stages.row_major_embedding(c, header, 256, one) is rows
+        assert stages.row_major_embedding(c, header, 256, two)
 
 
 @pytest.mark.parametrize("cooperative", [False, True])
@@ -1090,9 +1098,9 @@ def test_fp16_stages_split_the_layers(cooperative, fp16_bundle):
     path = fp16_bundle("lfm3")
     header = bundle.read_header(path)
     c = Config.from_dict(header["config"])
-    assert decode_fp16.plan_stages(c, header, 256) == [range(4)]
-    assert decode_fp16.plan_stages(c, header, 256, 2) == [range(2), range(2, 4)]
-    assert decode_fp16.plan_stages(c, header, 256, 4) == [range(i, i + 1) for i in range(4)]
+    assert stages.plan_stages(c, header, 256) == [range(4)]
+    assert stages.plan_stages(c, header, 256, 2) == [range(2), range(2, 4)]
+    assert stages.plan_stages(c, header, 256, 4) == [range(i, i + 1) for i in range(4)]
     target = determine_target(FP16_SOURCE_TARGET, return_object=True)
     options = {} if cooperative else {"cooperative": False}
     for layers in (range(2), range(1, 3), range(2, 4), range(1), range(1, 2), range(3, 4)):
@@ -1134,7 +1142,7 @@ STAGES = [
 def test_fp16_decode_matches_the_reference(model, processes, fp16_bundle):
     path = fp16_bundle(model)
     c, w = convert.read_weights(path)
-    ref = decode_fp16.DeviceModel(c, w)
+    ref = convert.DeviceModel(c, w)
     torch.manual_seed(2)
     # Past the tiny LFM3's sliding window of 48 positions.
     prompt = torch.randint(0, c.vocab, (60,)).tolist()
@@ -1274,7 +1282,7 @@ def prefill_decoder(request, fp16_bundle):
     model, processes, row_major = request.param
     path = fp16_bundle(model)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(decode_fp16, "row_major_embedding", lambda *args: row_major)
+        patch.setattr(stages, "row_major_embedding", lambda *args: row_major)
         decoder = Decoder(path, max_pos=512, max_tokens=512, prefill_rows=128, processes=processes)
     assert decoder.row_major_embedding is row_major
     try:
@@ -1288,10 +1296,10 @@ def prefill_decoder(request, fp16_bundle):
 def test_fp16_prefill_matches_the_reference(prefill_decoder):
     """The prefill, then the decode, against the reference: the first stage
     embeds from the row-major copy, or from the head's tiles where the copy
-    would take a process more (decode_fp16.row_major_embedding)."""
+    would take a process more (stages.row_major_embedding)."""
     decoder, model, path = prefill_decoder.decoder, prefill_decoder.model, prefill_decoder.path
     c, w = convert.read_weights(path)
-    ref = decode_fp16.DeviceModel(c, w)
+    ref = convert.DeviceModel(c, w)
     torch.manual_seed(1)
     # The tiny LFM2 ends in a convolution. A final chunk of one token keeps
     # one token from its previous state. The LFM3 runs past its sliding window.
@@ -1392,7 +1400,7 @@ def test_chat_checkpoint_cannot_restore_overwritten_sliding_keys():
 
     d = Decoder.__new__(Decoder)
     d.fp16, d.c = True, SimpleNamespace(window=48)
-    limit = decode_fp16.ring(d.c) - d.c.window
+    limit = kv.ring(d.c) - d.c.window
     saved = 2200
     called = []
     d._chat_saved_pos = saved
@@ -1482,7 +1490,7 @@ def test_fp16_prefill_only_decodes_chunks_that_cross_the_cache_end(pos0, n, capa
 def test_fp16_incremental_prefill_at_context_end(fp16_bundle):
     path = fp16_bundle("lfm3")
     c, w = convert.read_weights(path)
-    ref = decode_fp16.DeviceModel(c, w)
+    ref = convert.DeviceModel(c, w)
     seq = torch.randint(c.vocab, (256,), generator=torch.Generator().manual_seed(3))
     # The suffix ends inside the cache but its last physical 128-row chunk
     # would extend beyond it. The final decode consumes the last legal slot.
@@ -1517,9 +1525,9 @@ def test_fp16_prefill_after_decode_steps(prefill_decoder):
     c, w = convert.read_weights(path)
     header = bundle.read_header(path)
     # The configuration a Decoder chooses itself.
-    ranges = decode_fp16.plan_stages(c, header, decoder.max_pos, prefill_decoder.processes)
-    assert decode_fp16.row_major_embedding(c, header, decoder.max_pos, ranges) is decoder.row_major_embedding
-    ref = decode_fp16.DeviceModel(c, w)
+    ranges = stages.plan_stages(c, header, decoder.max_pos, prefill_decoder.processes)
+    assert stages.row_major_embedding(c, header, decoder.max_pos, ranges) is decoder.row_major_embedding
+    ref = convert.DeviceModel(c, w)
     torch.manual_seed(3)
     seq = torch.randint(0, c.vocab, (150,))
     first, steps = 60, 20
@@ -1582,12 +1590,12 @@ def test_fp16_stages_compute_what_one_process_does(fp16_bundle):
 @DEVICE
 def test_fp16_prefill_and_decode_run_past_the_ring(fp16_bundle):
     """The sliding-window layers' caches are rings of 1024 positions
-    (decode_fp16.ring): a prompt past one, and decode steps after it, read
+    (kv.ring): a prompt past one, and decode steps after it, read
     the window from the ring."""
     path = fp16_bundle("lfm3")
     c, w = convert.read_weights(path)
-    ref = decode_fp16.DeviceModel(c, w)
-    assert decode_fp16.ring(c) == 1024
+    ref = convert.DeviceModel(c, w)
+    assert kv.ring(c) == 1024
     torch.manual_seed(5)
     n, max_pos = 1300, 2048
     prompt = torch.randint(0, c.vocab, (n,))
@@ -1618,11 +1626,11 @@ def test_fp16_prefill_from_decode_steps_wraps_the_ring(fp16_bundle):
     write goes again from the ring's start (prefill_fp16.store_kv)."""
     path = fp16_bundle("lfm3")
     c, w = convert.read_weights(path)
-    ref = decode_fp16.DeviceModel(c, w)
+    ref = convert.DeviceModel(c, w)
     torch.manual_seed(6)
     seq = torch.randint(0, c.vocab, (1310,))
     first, steps, max_pos = 1000, 10, 2048
-    assert (first + steps) % decode_fp16.ring(c) + 128 > decode_fp16.ring(c)
+    assert (first + steps) % kv.ring(c) + 128 > kv.ring(c)
     decoder = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=128)
     try:
         decoder.reset()
@@ -1721,7 +1729,7 @@ def test_prefill_normalization_uses_explicit_target_and_qualified_width(fp16, ar
 @pytest.mark.parametrize("fp16", [False, True])
 @pytest.mark.parametrize("arch", [73, 79])
 def test_decoder_passes_one_resolved_target_to_factory_and_session(fp16, arch, monkeypatch, fp16_bundle):
-    import decode
+    from engine.runtime import decoder as decode
     import tilelang.backend.target as target_module
     import tilelang.hexagon.runtime.session as session_module
 
@@ -1800,21 +1808,21 @@ def test_compact_rope_coefficients_stay_inside_each_row():
     # A short final kind wraps speculative vector lanes within the row. The
     # identity still applies to each pair beyond that kind's active span.
     c = Config(head_dim=128, rope={SLIDING: (1e4, 0.125), FULL: (1e6, 0.34375)})
-    layout = decode_fp16.RopeLayout(c)
+    layout = rotary.RopeLayout(c)
     values = {(0, i): tvm.tirx.FloatImm("float32", i + 2) for i in range(layout.width)}
     analyzer = tvm.arith.Analyzer()
     for span in layout.spans.values():
         for lane in range(c.head_dim // 2):
             for identity in (0.0, 1.0):
-                coeff = decode_fp16.rope_coefficient(values, 0, lane, c.head_dim // 2, span, layout.width, identity)
+                coeff = rotary.rope_coefficient(values, 0, lane, c.head_dim // 2, span, layout.width, identity)
                 expected = span.start + lane + 2 if lane < len(span) else identity
                 assert analyzer.simplify(coeff).value == expected
 
 
 def test_token_batch_projection_integer_rounding():
     import numpy as np
-    from quantize import PrefillProjection
-    from w8a8 import quantize_rows
+    from engine.weights.evaluate import PrefillProjection
+    from engine.weights.w8a8 import quantize_rows
 
     # Positive and negative half-ties, a zero row and a different scale in part two.
     a = torch.tensor([[127.0, 0.5, -0.5, -127.0], [0.0] * 4])
@@ -1883,8 +1891,8 @@ static unsigned tl_vtcm_shared_high_water;
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_token_batch_quant_multipliers_on_simulator(tmp_path, arch):
     import numpy as np
-    from prefill_int8 import quant_multipliers
-    from w8a8 import quant_multiplier
+    from engine.kernels.common.w8a8 import quant_multipliers
+    from engine.weights.w8a8 import quant_multiplier
 
     @T.prim_func
     def reciprocal(X: T.Tensor((64,), "float32"), Rows: T.Tensor((64,), "float32"), Weights: T.Tensor((64,), "float32")):
@@ -1925,8 +1933,8 @@ int main(int argc, char **argv) {
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_token_batch_hidden_codes_on_simulator(tmp_path, arch):
     import numpy as np
-    from prefill_int8 import quantize_hidden
-    from w8a8 import quant_multiplier, quantize_rows
+    from engine.kernels.common.w8a8 import quantize_hidden
+    from engine.weights.w8a8 import quant_multiplier, quantize_rows
 
     @T.prim_func
     def codes(X: T.Tensor((1, 8, 256), "float16"), R: T.Tensor((8,), "float32"), Q: T.Tensor((8, 256), "uint8")):
@@ -1962,8 +1970,9 @@ int main(int argc, char **argv) {
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_token_batch_gate_scale_guard_on_simulator(arch, tmp_path):
     import numpy as np
-    from prefill_int8 import COUNTERS, FALLBACK_CHUNKS, FAST_CHUNKS, gate_epilogue, gate_scales, swiglu
-    from w8a8 import backend_half_tables
+    from engine.kernels.common.profile import COUNTERS, FALLBACK_CHUNKS, FAST_CHUNKS
+    from engine.kernels.lfm.prefill_w8a8 import gate_epilogue, gate_scales, swiglu
+    from engine.weights.w8a8 import backend_half_tables
 
     @T.prim_func
     def gate(
@@ -2061,8 +2070,8 @@ int main(int argc, char **argv) {
 def test_token_batch_schedule_selection(tiny_bundle, monkeypatch, rows, capacity, max_tokens, error, attempts):
     from types import SimpleNamespace
 
-    import decode
-    import prefill_int8
+    from engine.runtime import decoder as decode
+    from engine import kernels as prefill_int8
     import tilelang.backend.target as targets
     import tilelang.hexagon.runtime.session as sessions
     from tvm.error import InternalError
@@ -2128,7 +2137,7 @@ def _header_of(kind, tiny_bundle):
     ],
 )
 def test_w8a8_prefill_is_the_default_where_the_bundle_supports_it(tiny_bundle, kind, rows, w8a8, expected):
-    from decode import select_w8a8
+    from engine.runtime.placement import select_w8a8
 
     header = _header_of(kind, tiny_bundle)
     if isinstance(expected, str):
@@ -2143,7 +2152,7 @@ def test_w8a8_prefill_is_the_default_where_the_bundle_supports_it(tiny_bundle, k
     [(None, 6, 6), (None, 4, 4), (None, 1, 1), (4, 6, 4), (4, 4, 4), (1, 4, 1), (6, 4, "1 to 4 workers"), (0, 6, "1 to 6 workers")],
 )
 def test_w8a8_prefill_workers_default_to_the_dsp_capacity(requested, capacity, expected):
-    from decode import prefill_worker_count
+    from engine.runtime.placement import prefill_worker_count
 
     if isinstance(expected, str):
         with pytest.raises(ValueError, match=expected):
@@ -2154,8 +2163,8 @@ def test_w8a8_prefill_workers_default_to_the_dsp_capacity(requested, capacity, e
 
 @pytest.mark.parametrize("requested,capacity", [(None, 6), (None, 4), (3, 4), (6, 4)])
 def test_decoder_builds_the_w8a8_prefill_for_the_device_workers(tiny_bundle, monkeypatch, requested, capacity):
-    import decode
-    import prefill_int8
+    from engine.runtime import decoder as decode
+    from engine import kernels as prefill_int8
     import tilelang.hexagon.runtime.session as sessions
 
     built, asked = [], []
@@ -2286,7 +2295,7 @@ def test_bench_reports_the_prefill_it_runs(w8a8, fp16, rows, workers, expected):
 def test_token_batch_adaptive_profile(n, count):
     from types import SimpleNamespace
 
-    from prefill_int8 import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
+    from engine.kernels.common.profile import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
 
     decoder = Decoder.__new__(Decoder)
     decoder.adaptive_prefill = decoder.profile_prefill = True
@@ -2316,7 +2325,7 @@ def _inline_outlined(src):
 
 @pytest.mark.parametrize("rows,workers,profile", [(128, 6, False), (128, 6, True), (1024, 1, True)])
 def test_token_batch_prefill_lowering(tiny_bundle, rows, workers, profile):
-    from prefill_int8 import make_prefill as token_batch
+    from engine.kernels import make_prefill as token_batch
 
     c, _, _, path = tiny_bundle
     header = bundle.read_header(path)
@@ -2373,8 +2382,8 @@ def test_token_batch_prefill_lowering(tiny_bundle, rows, workers, profile):
 @DEVICE
 @pytest.mark.parametrize("rows", [128, 1024])
 def test_token_batch_prefill_state_and_continuation(tiny_bundle, rows, tmp_path, monkeypatch):
-    import quantize
-    from prefill_int8 import COUNTERS, PHASES
+    from engine.weights import q4 as quantize
+    from engine.kernels.common.profile import COUNTERS, PHASES
     from tilelang.hexagon.target import hexagon_arch
 
     c, weights, codes, path = tiny_bundle

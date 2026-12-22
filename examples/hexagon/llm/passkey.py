@@ -13,16 +13,13 @@ only the tokenizer's files.
 """
 
 import argparse
-import os
 import random
-import sys
 import time
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decode import Decoder  # noqa: E402
-from text import Text  # noqa: E402
+from engine.runtime.decoder import Decoder
+from engine.model.text import Text
 
 TASK = "There is an important info hidden inside a lot of irrelevant text. Find it and memorize it. I will quiz you about the important information there.\n\n"
 FILLER = "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again. "

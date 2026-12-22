@@ -19,21 +19,21 @@ Use four workers for 1024 rows or `--no-w8a8` for forced decode.
 A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
-auto`), its layers split among them (decode_fp16.plan_stages).
+auto`), its layers split among them (stages.plan_stages).
 """
 
 import argparse
-import os
 import statistics
-import sys
 import time
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import bundle  # noqa: E402
-from decode import Decoder, add_placement_arguments, add_prefill_arguments, placement_options, prefill_options  # noqa: E402
-from model import Config  # noqa: E402
+from engine.kernels.common import decode_profile as prof
+from engine.kernels.common.profile import COUNTERS, PHASES
+from engine.weights import bundle
+from engine.runtime.decoder import Decoder
+from engine.runtime.cli import add_placement_arguments, add_prefill_arguments, placement_options, prefill_options
+from engine.model.config import Config
 
 
 def prefill_name(decoder) -> str:
@@ -47,8 +47,6 @@ def prefill_name(decoder) -> str:
 
 def print_qwen3_prefill_profile(stages, rows, n, seconds, workers, counters):
     """Sum layer work across batches, then average concurrent workers."""
-    from prefill_int8 import COUNTERS, PHASES
-
     print(f"Qwen3 pp{n} last run {seconds * 1000:.3f} ms including embedding, handoffs and RPC")
     print("Layer intervals in Mcycles per worker, including barriers. Embedding and RPC are outside the marks.")
     cycles = workers.double() / 1e6
@@ -81,8 +79,6 @@ def print_qwen3_prefill_profile(stages, rows, n, seconds, workers, counters):
 
 def print_decode_profile(decoder, n):
     """Use each rank's leader for an additive timeline. Keep worker skew visible."""
-    import decode_profile as prof
-
     cycles = decoder.decode_profile(n).double().mean(dim=1)
     print(f"Last run, mean pcycles per token over {n} steps, summed over layers")
     print("Worker 0 per rank. Barrier includes arrival skew. DMA includes pending transfers drained at exchange.")
@@ -197,8 +193,6 @@ def _run(decoder, args, seconds):
         s, last = measure(lambda n=n: prefill(prompt[depth : depth + n], depth))
         print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
         if args.profile_prefill:
-            from prefill_int8 import COUNTERS, PHASES
-
             workers, counters = decoder.prefill_profile(n, details=True)
             if decoder.qwen3:
                 print_qwen3_prefill_profile(decoder.stages, decoder.prefill_rows, n, last, workers, counters)

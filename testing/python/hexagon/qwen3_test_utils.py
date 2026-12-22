@@ -5,10 +5,11 @@ from dataclasses import replace
 
 import torch
 
-import bundle
-from model import FULL, Config
-from quantize import build_tensors
-from tiny import random_weights, tiny_qwen3
+from engine.weights import bundle
+from engine.model.config import FULL, Config
+from engine.weights.q4 import build_tensors
+from engine.model.tiny import random_weights
+from engine.weights.tiny import tiny_qwen3
 
 
 def _header(c):
