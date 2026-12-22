@@ -163,6 +163,30 @@ position, token) that a decode call computes in rounds of add, rotate and xor
 nothing). And for every forced token it writes the log-probability the step
 gives it, the scores of `Decoder.score`.
 
+### Streaming from the Q4 token loop
+
+The low-level [LFM2 Q4 helper](../engine/runtime/lfm_q4.py) supports
+`open_q4(..., stream=True)`. The default keeps the direct decode call.
+For streaming, write the forced IDs to `bufs["tokens"]` and the inverse
+temperature (zero for greedy) and seed to `bufs["sampling"]` as usual.
+Then call
+
+    ids, consumed, result = lfm_q4.run_stream(session, bufs, pos0, n, n_forced, stops=[c.eos], on_token=callback)
+
+The helper binds up to eight stop IDs, padded with `-1`, between `sampling`
+and `pos0`. One dynamic pipeline step on process 0 runs up to `n` decode
+steps. Worker zero emits each sampled ID with tag 0, including a matching
+stop. Forced IDs produce scores and never trigger a stop. A truthy
+`callback(id)` requests cancellation. Tokens sampled before the DSP sees
+the request still reach the callback and count toward the result.
+
+Use `consumed = n_forced - 1 + len(ids)` to advance the KV and convolution
+state position. The final sampled ID has been emitted and has yet to be
+consumed. `result.steps` counts the single pipeline step. The workers agree
+on the exit at a grid checkpoint and drain the speculative weight transfers
+before returning. The cooperative variant moves its sampling checkpoint
+to this decision, keeping the checkpoint count unchanged.
+
 ## Prefill
 
 With a group-64 Q4 bundle, `Decoder` defaults to the

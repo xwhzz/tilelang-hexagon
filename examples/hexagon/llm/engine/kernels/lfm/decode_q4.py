@@ -35,6 +35,7 @@ from ..common.sampling import add_gumbel
 from ..common.stream import Phase, Projection, Stream, gemv_block, quantize
 
 POS_BLOCK = 64  # KV positions per attention step
+MAX_STOPS = 8
 
 
 @T.macro
@@ -140,10 +141,14 @@ def attend(qkv, q0, kv_k, kv_v, ai, kvh, pos, mix, out0, group: int, qg, kb, vb,
         mix[0, out0 + g * 64 + d] = o[g, d] / l[g]
 
 
-def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True):
+def make_decode(
+    c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True, stream: bool = False
+):
     """The Q4 decode kernel for config c and the bundle's tensor shapes.
     Cooperative checkpoints preserve VTCM across resource yields, including
     inside long attention scans and between completed LM-head block batches.
+    With stream=True, pass eight int32 stop IDs (padded with -1) between
+    sampling and pos0. Worker zero emits each sampled ID, including EOS.
     """
     if layers is not None:
         raise ValueError("the LFM2 Q4 decode runs all layers together")
@@ -196,6 +201,7 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
         logits: T.Tensor((1, V), "float32"),
         scores: T.Tensor((max_tokens,), "float32"),
         sampling: T.Tensor((2,), "float32"),
+        stops: T.Tensor((MAX_STOPS,), "int32"),
         pos0: T.int32,
         n: T.int32,
         n_forced: T.int32,
@@ -376,7 +382,8 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                 if sampling[0] > T.float32(0):
                     add_gumbel(logit, sampling[0], T.Cast("int32", sampling[1]), pos, w * VW, hx, hy)
                     T.reduce_max(logit, best, dim=1)
-                if cooperative:
+                # Streaming moves this checkpoint past the stop decision.
+                if cooperative and not stream:
                     T.sync_grid()
                 for i, j in T.Parallel(1, VW):
                     idx[i, j] = T.if_then_else(logit[i, j] == best[0], T.Cast("float32", j), T.float32(3.0e38))
@@ -394,6 +401,14 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                 nxt[0] = T.Cast("int32", besti[0])
                 if w == 0 and t + 1 >= n_forced and t + 1 < max_tokens:
                     tokens[t + 1] = nxt[0]
+                    if stream:
+                        T.evaluate(T.call_extern("int32", "tl_sched_emit", 0, nxt[0]))
+                        # Only forced scores need the unperturbed maximum.
+                        # Reuse its shared slot for this sampled step's decision.
+                        cand[0, 2] = T.Cast("float32", T.call_extern("int32", "tl_sched_cancelled"))
+                        for i in list(range(MAX_STOPS)):
+                            if nxt[0] == stops[i]:
+                                cand[0, 2] = T.float32(1)
                 # The log-probability of a forced next token.
                 if w == 0 and t + 1 < n_forced:
                     top = cand[0, 2]
@@ -403,8 +418,22 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                     for v in list(range(1, NW)):
                         total = total + cand[v, 3] * T.exp(cand[v, 2] - top)
                     scores[t] = logits[0, tokens[t + 1]] - top - T.log(total)
+                if stream:
+                    T.sync_grid()
+                    if t + 1 >= n_forced and t + 1 < max_tokens and cand[0, 2] != T.float32(0):
+                        break
+            if stream:
+                # The head has already submitted the next round's DEPTH
+                # blocks. Drain each worker's queue on both exits.
+                T.dma_wait(0)
 
-    return decode
+    if stream:
+        return decode
+    # Erase the unused table from the ordinary decode ABI.
+    params = list(decode.params)
+    table = params.pop(-4)
+    buffers = {k: v for k, v in decode.buffer_map.items() if not k.same_as(table)}
+    return type(decode)(params, decode.body, decode.ret_type, buffers, decode.attrs)
 
 
 def rope_tables(c: Config, max_pos: int) -> tuple:

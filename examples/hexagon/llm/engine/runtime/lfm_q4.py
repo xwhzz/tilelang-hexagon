@@ -9,7 +9,7 @@ from .. import kernels
 from ..kernels import make_decode
 from ..kernels.common.profile_prefill import PROFILE_WORDS, profile_batches
 from ..kernels.common.q4 import NW
-from ..kernels.lfm.decode_q4 import rope_tables
+from ..kernels.lfm import decode_q4
 from ..kernels.lfm.prefill_q4 import make_prefill
 from ..weights import bundle
 from ..weights.q4_layout import LFM_PROJECTIONS, projection_args
@@ -22,7 +22,7 @@ DECODE = (*PROJECTIONS, "head", "head.scale", *COMMON, "final_norm")
 PREFILL = (*PROJECTIONS, *COMMON)
 
 
-def _compile(c, header, path, max_pos, max_tokens, placement: Placement):
+def _compile(c, header, path, max_pos, max_tokens, placement: Placement, *, stream=False):
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.runtime.session import Session, device_worker_capacity
 
@@ -31,7 +31,11 @@ def _compile(c, header, path, max_pos, max_tokens, placement: Placement):
     if placement.w8a8:
         # Ask the DSP for the grid size before compiling either kernel.
         workers = prefill_worker_count(placement.workers, device_worker_capacity(target))
-    decode = (make_decode(c, shapes, max_pos, max_tokens), [])
+    if stream:
+        c.require_device_model(fp16=False)
+        decode = (decode_q4.make_decode(c, shapes, max_pos, max_tokens, stream=True), [])
+    else:
+        decode = (make_decode(c, shapes, max_pos, max_tokens), [])
     if not placement.w8a8:
         entries = [decode]
         if placement.rows:
@@ -58,7 +62,7 @@ def _compile(c, header, path, max_pos, max_tokens, placement: Placement):
                 raise
 
 
-def _bind(session, weights, c, max_pos, max_tokens, placement):
+def _bind(session, weights, c, max_pos, max_tokens, placement, *, stream=False):
     """Allocate once, in kernel argument order. Session buffers start zeroed."""
     D, F, HD = c.dim, c.ff, c.head_dim
     La = len(c.attention_layers)
@@ -71,7 +75,7 @@ def _bind(session, weights, c, max_pos, max_tokens, placement):
 
     kv = La * c.kv_heads * max_pos * HD * 4
     bufs = {"conv_state": alloc((c.layers - La) * 2 * D * 4)}
-    rope = [upload(table) for table in rope_tables(c, max_pos)]
+    rope = [upload(table) for table in decode_q4.rope_tables(c, max_pos)]
     bufs["kv_k"], bufs["kv_v"] = alloc(kv), alloc(kv)
     state = [*rope, bufs["kv_k"], bufs["kv_v"], bufs["conv_state"]]
     scratch = [alloc(n) for n in (D * 4, D * 4, F * 4, NW * 4 * 4)]
@@ -89,16 +93,51 @@ def _bind(session, weights, c, max_pos, max_tokens, placement):
     bufs["scores"] = alloc(max_tokens * 4)
     bufs["sampling"] = alloc(8)
     bufs["decode"] = [*(weights[n] for n in DECODE), *state, *scratch, bufs["tokens"], bufs["logits"], bufs["scores"], bufs["sampling"]]
+    if stream:
+        bufs["max_pos"] = max_pos
+        bufs["stops"] = alloc(decode_q4.MAX_STOPS * 4)
+        bufs["decode"].append(bufs["stops"])
     bufs["prefill"] = [*(weights[n] for n in PREFILL), *state, kinds, *batch, bufs["tokens"]]
     return bufs
 
 
-def open_q4(c, header, path, device_path, max_pos, max_tokens, placement):
-    session, placement = _compile(c, header, path, max_pos, max_tokens, placement)
+def open_q4(c, header, path, device_path, max_pos, max_tokens, placement, *, stream=False):
+    """Open one LFM2 Q4 session. With stream=True, use run_stream for decode."""
+    session, placement = _compile(c, header, path, max_pos, max_tokens, placement, stream=stream)
     try:
         weights = bundle.load(session, path, device_path)
-        bufs = _bind(session, weights, c, max_pos, max_tokens, placement)
+        bufs = _bind(session, weights, c, max_pos, max_tokens, placement, stream=stream)
     except BaseException:
         session.close()
         raise
     return session, placement, bufs
+
+
+def run_stream(session, bufs, pos0: int, n: int, n_forced: int, *, stops=(), on_token=None):
+    """Decode up to n steps with the tokens and sampling settings already written.
+
+    Return (sampled IDs including any stop, consumed input count, PipelineResult).
+    The pipeline has one step. on_token(id) may request cancellation with a
+    truthy return. Later in-flight IDs are still delivered and counted.
+    """
+    if "stops" not in bufs:
+        raise ValueError("run_stream requires open_q4(..., stream=True)")
+    if on_token is not None and not callable(on_token):
+        raise TypeError("on_token must be callable")
+    if pos0 < 0 or pos0 + n > bufs["max_pos"] or not 1 <= n_forced <= n + 1 <= bufs["tokens"].nbytes // 4:
+        raise ValueError("decode exceeds the context or token capacity")
+    stops = list(stops)
+    capacity = decode_q4.MAX_STOPS
+    if len(stops) > capacity or any(type(token) is not int or not 0 <= token < bufs["logits"].nbytes // 4 for token in stops):
+        raise ValueError(f"expected at most {capacity} valid stop token IDs")
+    bufs["stops"].write(torch.tensor(stops + [-1] * (capacity - len(stops)), dtype=torch.int32))
+    generated = []
+
+    def emit(event):
+        generated.append(event.value)
+        if on_token is not None:
+            return on_token(event.value)
+
+    args = [*bufs["decode"], pos0, n, n_forced]
+    result = session.pipeline([(session.kernels[0], 0, args)], 1, on_event=emit)
+    return generated, n_forced - 1 + len(generated), result
