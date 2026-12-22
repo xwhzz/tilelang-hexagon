@@ -244,7 +244,7 @@ cDSP that compiled kernels and sessions use by default. For a pipeline
 across both, use `Session(kernels, processes=2, domains=[3, 4])`.
 Independent callers can open separate Sessions with `domain=3` and
 `domain=4`. See [Sessions](hexagon_backend.md#sessions) and the
-[Qwen3-8B board commands](../examples/hexagon/llm/README.md#board-commands-sa8650-linux-v73).
+[Qwen3-8B board commands](../examples/hexagon/llm/docs/qwen3.md#board-commands-sa8650-linux-v73).
 
 For a local environment, set the captured runtime directory as well.
 

@@ -1,10 +1,11 @@
 # How LFM2 and LFM3 got fast on Hexagon
 
-This is the record of the optimization work on the LFM2-1.2B example, and then
-on LFM3-1.7B in fp16 ([below](#lfm3-17b-in-fp16)): what each step bought,
-measured on the device; what was tried and did not help; where the time goes
-now; and what is left. The [README](README.md) describes the kernels as they
-are.
+[LLM examples](../README.md) · [LFM2](lfm2.md) · [LFM3](lfm3.md)
+
+This record covers the optimization of LFM2-1.2B and then
+[LFM3-1.7B in fp16](#lfm3-17b-in-fp16). It gives the device measurements
+for each change, the experiments that did not help, the time spent in
+each phase and the remaining work.
 
 Unless noted otherwise, numbers are from the v79 cDSP of a Snapdragon 8 Elite
 (SM8750) phone, batch 1, with the bundle of #106 (4-bit projections with an
@@ -29,7 +30,7 @@ close to the HMX limit; most of what remains is HVX work that HMX waits for.
 The prefill in this record is the 4-bit one (`engine/kernels/lfm/prefill_q4.py`, w4a16). The
 example's default prefill of a group-64 Q4 bundle is now the token-batch
 W8A8 kernel (`engine/kernels/lfm/prefill_w8a8.py`, pp1024 13897-13952 t/s on this phone, see
-the [README](README.md#token-batch-w8a8-prefill)); `--no-w8a8` runs the
+the [LFM2 guide](lfm2.md#token-batch-w8a8-prefill)). `--no-w8a8` runs the
 4-bit prefill measured here.
 
 The model card measures NexaML on a ROG Phone 9 Pro, which has the same chip,

@@ -180,9 +180,11 @@ maps, and compound expressions retain their existing schedule.
 
 You can run it three ways: `tilelang.lower(fn, target="hexagon")` (inspect the C),
 `tilelang.compile(...)` / `@tilelang.jit(target="hexagon")` (build+deploy+run),
-or the direct `HexagonKernelAdapter`. Runnable operator examples (GEMM, flash
-attention, FFN, RMSNorm, a w4a16 GEMV) and the LFM2-1.2B and LFM3-1.7B models end to end live in
-[`examples/hexagon/`](../examples/hexagon/).
+or the direct `HexagonKernelAdapter`. [`examples/hexagon/`](../examples/hexagon/)
+has runnable operator examples (GEMM, flash attention, FFN, RMSNorm and a
+w4a16 GEMV). The [LLM examples](../examples/hexagon/llm/README.md) run
+LFM2, LFM3 and Qwen3 end to end. Their [`engine/kernels/`](../examples/hexagon/llm/engine/kernels/)
+package has common building blocks and separate LFM and Qwen3 kernels.
 
 ---
 
@@ -585,7 +587,8 @@ state and confirm recovery before further work.
 execution. For a pipeline this includes launching and joining the callers,
 their concurrent FastRPCs and any IOVA service. It excludes the host round
 trip and setup such as initializing the turn page. The
-[Qwen3 runner](../examples/hexagon/llm/README.md#kernel-invocations-pipeline-steps-and-agent-calls)
+[Qwen3 runner](../examples/hexagon/llm/docs/placements.md#kernel-invocations-pipeline-steps-and-agent-calls)
+in [`engine/runtime/stages.py`](../examples/hexagon/llm/engine/runtime/stages.py)
 sums those times when it splits a long run across calls. For scale, an
 ordinary phone call with resident arguments took about 2.4 ms from the
 host, including 0.25–0.4 ms in FastRPC.
@@ -685,8 +688,9 @@ An fd shared across PDs counts in each. A grant remains charged until
 `fastrpc_munmap` succeeds. A grant still held after the service thread
 joins causes quarantine. The agent does not retry an unconfirmed release.
 
-The [LLM planner](../examples/hexagon/llm/README.md#context-and-mapping-limits)
-checks a separate 3584 MiB total per FastRPC session on v73, including
+The [LLM planner](../examples/hexagon/llm/docs/placements.md#mapping-budgets)
+uses the limits in [`engine/runtime/placement.py`](../examples/hexagon/llm/engine/runtime/placement.py).
+It checks a separate 3584 MiB total per FastRPC session on v73, including
 resident mappings, alongside the 3960 MiB process VA limit.
 
 For a single PD with 44 stages streaming one 104 MiB allocation per
@@ -832,21 +836,23 @@ live in [`testing/python/hexagon/`](../testing/python/hexagon/) under
   together.
 - Sessions with resident and streamed buffers, strict pipelines, and on the
   dual-cDSP board, gang stages and overlapped steps. See the
-  [Qwen3-8B commands and measurements](../examples/hexagon/llm/README.md#qwen3-8b).
+  [Qwen3-8B commands and measurements](../examples/hexagon/llm/docs/qwen3.md).
 
 Unrecoverable device conditions (a VTCM grant too small, a DMA error, too few workers for
 a grid) reach the host as an error naming the kernel's status, not as silent wrong
-output. LFM2-1.2B ([`examples/hexagon/llm`](../examples/hexagon/llm/)) decodes at
+output. [LFM2-1.2B](../examples/hexagon/llm/docs/lfm2.md) decodes at
 80-81 t/s on v79 in one kernel call per generation, 96-98% of the DMA roofline, and prefills a
-1024-token prompt in 176 ms (5813 t/s) on HMX, in one kernel call too (how they got there:
-[`OPTIMIZATION.md`](../examples/hexagon/llm/OPTIMIZATION.md)). It chats from text
+1024-token prompt in 176 ms (5813 t/s) on HMX with the 4-bit prefill kernel
+([optimization record](../examples/hexagon/llm/docs/optimization.md)).
+The [default W8A8 prefill](../examples/hexagon/llm/docs/lfm2.md#token-batch-w8a8-prefill)
+has separate measurements. LFM2 chats from text
 to text (`generate.py`), sampling on the device, and its WikiText-2 perplexity on the
 device (16.684) is that of the host reference with the device's arithmetic (16.683).
-LFM3-1.7B, unquantized in fp16, decodes at 16.6 t/s, the DMA's rate for its 3.46 GB a
+[LFM3-1.7B](../examples/hexagon/llm/docs/lfm3.md), unquantized in fp16, decodes at 16.6 t/s, the DMA's rate for its 3.46 GB a
 token. (These figures predate the cooperative resource checkpoints that the LFM kernels
 now enable by default; see the LFM example.) It runs to its checkpoint's 262144 positions over two DSP processes, which a
 model past one process's 4 GB of addresses splits its layers over. The
-[LFM example](../examples/hexagon/llm/README.md#lfm3s-long-contexts) gives the
+[LFM3 guide](../examples/hexagon/llm/docs/lfm3.md#long-contexts) gives the
 long-context prefill and decode measurements.
 
 **Not yet:** autotuning (`num_workers` and tile sizes as knobs).

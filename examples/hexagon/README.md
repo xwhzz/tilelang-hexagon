@@ -14,8 +14,8 @@ for what makes a kernel fast.
 | `example_ffn.py` | a gated FFN: three HMX gemms and an HVX `silu(h1) * h3` gate on Crouton tiles |
 | `example_rmsnorm.py` | HVX `map` + `reduce` (square, rowsum, rsqrt, normalize) |
 | `example_gemv_w4a16.py` | a w4a16 decode GEMV: `T.gemm_blockscaled` of int16 activations by 4-bit panel-layout weights on HVX, streamed by DMA across `num_workers` workers |
-| [Qwen3-8B](llm/README.md#qwen3-8b) | Pack RTN weights, run W8A8 prefill and Q4 decode, stream KV on the phone or split work across both SA8650 cDSPs. Includes commands and measurements for each placement. |
-| [LFM2 and LFM3](llm/README.md) | LFM2-1.2B with GPTQ weights and single-kernel generation, and fp16 LFM2 and LFM3-1.7B with multiple DSP processes for long contexts. |
+| [Qwen3-8B](llm/docs/qwen3.md) | Pack RTN or GPTQ weights, run W8A8 prefill and Q4 decode, stream KV on the phone or split work across both SA8650 cDSPs. Includes commands and measurements for each placement. |
+| [LFM2](llm/docs/lfm2.md) and [LFM3](llm/docs/lfm3.md) | LFM2-1.2B with GPTQ weights and single-kernel generation, and fp16 LFM2 and LFM3-1.7B with multiple DSP processes for long contexts. |
 
 ## Prerequisites
 
@@ -47,7 +47,7 @@ python example_gemv_w4a16.py --k 2048 --n 8192
 ```
 
 Each operator example prints its error against a torch reference and `PASS` or `FAIL`. The language-model
-examples have their own [README](llm/README.md).
+examples have their own [quick starts](llm/README.md#quick-start) and [placement guide](llm/docs/placements.md).
 
 ## Device tests
 
@@ -64,10 +64,10 @@ TL_HEXAGON_DEVICE_TEST=1 TILELANG_HEXAGON_DEVICE_LOCK=/tmp/tl_hexagon_device.loc
 ```
 
 The regular device suite includes `test_three_process_prefill_device`
-in `test_tilelang_hexagon_llm_qwen3_prefill.py`. It compares two and three
-prefill batches in a single pipeline call against separate calls on
-three processes on the same cDSP. It checks the residual, KV, logits
-and greedy continuation.
+in [`test_tilelang_hexagon_llm_qwen3_prefill.py`](../../testing/python/hexagon/test_tilelang_hexagon_llm_qwen3_prefill.py).
+It compares two and three prefill batches in a single pipeline call
+against separate calls on three processes on the same cDSP. It checks
+the residual, KV, logits and greedy continuation.
 
 Use `TL_HEXAGON_HEAVY_TEST=1` for the large mapped-buffer test, streamed
 stress and timing tests, and the board probes marked below. Set the flag
