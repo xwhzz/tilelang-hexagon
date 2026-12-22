@@ -169,6 +169,74 @@ def test_qwen3_8b_bundle_shapes():
     assert tensors["embed.scale"][1:] == ("float32", (151936,), "row_major")
 
 
+@pytest.mark.parametrize("tied", [True, False])
+def test_qwen3_gptq(tmp_path, monkeypatch, tied):
+    import quantize
+    from safetensors.torch import save_file
+
+    # Like 0.6B, the attention output is wider than the residual stream.
+    c = Config(vocab=384 if tied else 397, dim=128, ff=384, heads=4, kv_heads=2, head_dim=64, layer_types=(FULL,) * 2, bos=None, tied=tied)
+    w = random_weights(c)
+    if tied:
+        del w["lm_head.weight"]
+    save_file(w, tmp_path / "model.safetensors")
+    monkeypatch.setattr(Config, "from_hf", lambda _: c)
+    monkeypatch.setattr(quantize, "SLICE", 128)
+    ids = torch.randint(c.vocab, (2050,))
+    monkeypatch.setattr(quantize, "_tokenize", lambda *_: ids)
+
+    # One factorization per distinct input. Capture the Hessians before
+    # factorization consumes them to check the second layer's calibration.
+    inputs = []
+    factor = quantize._gptq_factor
+
+    def record(h):
+        inputs.append(h.clone())
+        return factor(h)
+
+    monkeypatch.setattr(quantize, "_gptq_factor", record)
+    q = quantize.calibrate(tmp_path, "train", 2, 4, 64, 8, "cpu")
+    weights = LazyWeights(tmp_path)
+    path, base = tmp_path / "gptq.bundle", tmp_path / "rtn.bundle"
+    try:
+        assert [len(h) for h in inputs] == [128, 256, 128, 384] * 2
+        monkeypatch.setattr(quantize, "_gptq_factor", factor)
+        header = bundle.write(path, c.to_dict(), *build_tensors(c, weights, q))
+    finally:
+        q.close()
+    ref = bundle.write(base, c.to_dict(), *build_tensors(c, weights))
+    for name in ("head", "head.scale", "embed", "embed.scale"):
+        assert torch.equal(bundle.read_tensor(path, header, name), bundle.read_tensor(base, ref, name))
+    for name in ("attn.qkv", "out_proj", "ffn.w13", "ffn.w2"):
+        assert not torch.equal(bundle.read_tensor(path, header, name), bundle.read_tensor(base, ref, name))
+
+    model = StreamedBundleModel(path)
+    layer = quantize._CalibrationLayer(c, model._for_layer(0).w)
+    # Check the shared factors against independently quantized matrices.
+    groups = [
+        ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+        ("self_attn.out_proj",),
+        ("feed_forward.w1", "feed_forward.w3"),
+        ("feed_forward.w2",),
+    ]
+    for h, parts in zip(inputs, groups):
+        for part in parts:
+            key = f"model.layers.0.{part}.weight"
+            codes, scales = quantize.gptq(w[key], h, 4, 64)
+            ref = (codes.float() - 8) * scales.half().float().repeat_interleave(64, 1)
+            torch.testing.assert_close(layer.w[key], ref, rtol=0, atol=0)
+
+    # Replay the first layer with the weights read back from the actual
+    # bundle, then independently form the next Q/K/V input Hessian.
+    expected = torch.zeros(c.dim, c.dim)
+    for window in ids[:2048].view(2, 1024):
+        x = model.embed(window).bfloat16().float()
+        y = layer._layer(0, x, layer.new_state(0), 0).bfloat16().float()
+        a = layer.normalize(y, w["model.layers.1.operator_norm.weight"], c.eps)
+        expected.addmm_(a.t(), a)
+    torch.testing.assert_close(inputs[4], expected * (2 / 2048), rtol=0, atol=0)
+
+
 def test_streamed_qwen3_bundle(tmp_path, monkeypatch):
     import quantize
     from safetensors.torch import save_file

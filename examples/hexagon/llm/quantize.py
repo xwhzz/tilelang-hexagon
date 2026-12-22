@@ -1,6 +1,7 @@
-"""Quantize a checkpoint with round to nearest (RTN) or LFM2 with GPTQ.
+"""Quantize a checkpoint with round to nearest (RTN) or GPTQ.
 
     python quantize.py --model Qwen3-8B-dir --rtn --out qwen3.bundle
+    python quantize.py --model Qwen3-8B-dir --calib train.txt --samples 32 --out qwen3-gptq.bundle
     python quantize.py --model LiquidAI-LFM2-1.2B-dir --out lfm2.bundle
     python quantize.py --model ... --eval lfm2.bundle --text wikitext2_test.txt
 
@@ -8,6 +9,10 @@ RTN reads one layer at a time, with symmetric 4-bit codes and one fp16
 scale per 64 columns. Qwen3's embedding and head each have 8-bit rows.
 For an untied head the panel has zero rows up to the next multiple of 512.
 The reference scores just the vocabulary in the config.
+
+Qwen3 GPTQ calibrates the projections layer by layer, keeping the same
+8-bit RTN embedding and head. Use a disk-backed TMPDIR for the packed
+projection codes (about 3.7 GB of scratch space for Qwen3-8B).
 
 LFM2 also supports GPTQ, layer by layer. Its tied embedding / LM head is 8-bit, one
 scale per row: 4 bits there cost about 1.4 % perplexity, 8 bits 69 MB per
@@ -32,6 +37,7 @@ from copy import copy
 import math
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -69,14 +75,25 @@ def _scale_zero(w: torch.Tensor, bits: int):
 def gptq(W: torch.Tensor, H: torch.Tensor, bits: int, group: int | None, blocksize: int = 128, percdamp: float = 0.01):
     """Codes [N, K] (uint8, u = q + zero) and scales [N, K / group] of W [N, K]
     for the input Hessian H [K, K]."""
-    W = W.clone()
-    N, K = W.shape
-    H = H.clone()
-    dead = torch.diag(H) == 0
+    return _gptq_codes(W.clone(), _gptq_factor(H.clone(), percdamp), bits, group, blocksize)
+
+
+def _gptq_factor(H, percdamp=0.01):
+    """Consume one input Hessian. Share the inverse factor across its projections."""
+    dead = H.diagonal() == 0
     H[dead, dead] = 1
+    # Reduce a contiguous diagonal as in LFM2, without allocating a K x K identity.
+    H.diagonal().add_(percdamp * torch.diag(H).mean())
+    H = torch.linalg.cholesky(H)
+    H = torch.cholesky_inverse(H)
+    return torch.linalg.cholesky(H, upper=True), dead
+
+
+def _gptq_codes(W, factor, bits, group, blocksize=128):
+    """Use W as the workspace for the block updates."""
+    Hinv, dead = factor
+    N, K = W.shape
     W[:, dead] = 0
-    H += percdamp * torch.mean(torch.diag(H)) * torch.eye(K)
-    Hinv = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True)
     g = K if group is None else group
     maxq = 2**bits - 1
     codes = torch.zeros(N, K, dtype=torch.uint8)
@@ -111,15 +128,48 @@ def _tokenize(model_dir, text):
     return torch.tensor(tok.encode(Path(text).read_text(), add_special_tokens=False).ids)
 
 
+class _Q4Store:
+    """Calibration produces layers, the bundle consumes projections. Spool
+    two codes per byte and the fp16 scales. Keep only the index resident."""
+
+    def __init__(self):
+        self.file = tempfile.TemporaryFile()
+        self.index = {}
+
+    def close(self):
+        self.file.close()
+
+    def put(self, name, codes, scales):
+        packed = codes[:, ::2] | (codes[:, 1::2] << 4)
+        self.index[name] = self.file.tell(), codes.shape
+        self.file.write(memoryview(packed.numpy()))
+        self.file.write(memoryview(scales.view(torch.uint8).numpy()))
+
+    def __getitem__(self, name):
+        offset, (rows, cols) = self.index[name]
+        self.file.seek(offset)
+        packed = torch.empty(rows, cols // 2, dtype=torch.uint8)
+        scales = torch.empty(rows, cols // 64, dtype=torch.float16)
+        for tensor in (packed, scales):
+            if self.file.readinto(memoryview(tensor.view(torch.uint8).numpy())) != tensor.nbytes:
+                raise EOFError(f"incomplete GPTQ data for {name}")
+        codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1)
+        return codes, scales, 4, 64
+
+
 class _CalibrationLayer(Model):
-    """Collect GPTQ input Hessians on the first pass through an LFM2 layer.
-    Keep calibration's conv1d, fp32 angles and causal SDPA rounding."""
+    """Collect input Hessians on the first pass. Keep calibration's conv1d,
+    fp32 angles and causal SDPA rounding."""
 
     hessians = None
 
     def linear(self, name, x):
-        if self.hessians is not None:
-            self.hessians[name] = self.hessians.get(name, 0) + (x.t() @ x).cpu()
+        if self.hessians is not None and name in self.hessians:
+            if self.c.model_type == "qwen3":
+                a = x.float().cpu()
+                self.hessians[name].addmm_(a.t(), a)
+            else:
+                self.hessians[name].add_((x.t() @ x).cpu())
         return super().linear(name, x)
 
     def _conv(self, layer, x, state):
@@ -144,34 +194,92 @@ class _CalibrationLayer(Model):
         return self.linear(p + "out_proj.weight", y[0].transpose(0, 1).reshape(len(x), -1)), k_cache, v_cache
 
 
+def _projection_groups(c, i):
+    """Weights with identical input activations, in execution order."""
+    if c.is_attention(i):
+        groups = (("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"), ("self_attn.out_proj",))
+    else:
+        groups = (("conv.in_proj",), ("conv.out_proj",))
+    groups += (("feed_forward.w1", "feed_forward.w3"), ("feed_forward.w2",))
+    return [[f"model.layers.{i}.{part}.weight" for part in parts] for parts in groups]
+
+
+def _quantize_layer(layer, groups, count, bits, group, out, device):
+    for names in groups:
+        # Pop each Hessian before factorizing it. The 8B down projection's
+        # 12288 x 12288 fp32 matrix alone takes 576 MiB.
+        factor = _gptq_factor(layer.hessians.pop(names[0]).mul_(2).div_(count))
+        for name in names:
+            codes, scales = _gptq_codes(layer.w.pop(name).cpu(), factor, bits, group)
+            if isinstance(out, _Q4Store):
+                scales = scales.half()  # propagate the bundle's scales
+                out.put(name, codes, scales)
+            else:
+                out[name] = (codes, scales, bits, group)
+            levels = codes.float().sub_(2 ** (bits - 1))
+            levels.view(*scales.shape, group).mul_(scales.unsqueeze(-1))
+            layer.w[name] = levels.to(device)
+        del factor
+
+
+def _calibration_inputs(c, weights, model_dir, text, nsamples, device):
+    ids = _tokenize(model_dir, text)
+    step = 1024 if c.bos is None else 1023
+    samples = min(nsamples, len(ids) // step)
+    if samples <= 0:
+        raise ValueError(f"calibration needs at least one window of {step} text tokens")
+    model = Model(c, weights)
+    hs = []
+    qwen = c.model_type == "qwen3"
+    for x in ids[: samples * step].view(samples, step):
+        if c.bos is not None:
+            x = torch.cat([torch.tensor([c.bos]), x])
+        h = model.embed(x)
+        if qwen:
+            # Look up only the sampled rows, with the same RTN as the bundle.
+            codes, scale, _, _ = rtn(h, 8, None)
+            h = (codes.float() - 128) * scale
+        hs.append(h.bfloat16() if qwen else h.to(device))
+    return hs
+
+
 @torch.no_grad()
 def calibrate(model_dir: str, text: str, nsamples: int, bits: int, group: int, head_bits: int, device: str):
-    """GPTQ each LFM2 layer against the outputs of the quantized layers before it."""
+    """GPTQ each layer against the outputs of the quantized layers before it.
+    Close the disk-backed Qwen3 result after bundle.write consumes it.
+    """
     c = Config.from_hf(model_dir)
+    qwen = c.model_type == "qwen3"
+    if qwen and (bits, group, head_bits) != (4, 64, 8):
+        raise ValueError("Qwen3 GPTQ uses --bits 4 --group 64 --head-bits 8")
     weights = LazyWeights(model_dir)
-    ids = _tokenize(model_dir, text)
-    step = 1023
-    wins = [torch.cat([torch.tensor([c.bos]), ids[i * step : (i + 1) * step]]) for i in range(min(nsamples, len(ids) // step))]
-    model = Model(c, weights)
-    hs = [model.embed(x).to(device) for x in wins]
-    count = sum(len(x) for x in wins)
-    out = {}
+    hs = _calibration_inputs(c, weights, model_dir, text, nsamples, device)
+    count = sum(len(h) for h in hs)
+    print(f"calibrating {c.layers} layers with {len(hs)} windows ({count} tokens)", flush=True)
+    out = _Q4Store() if qwen else {}
     t0 = time.time()
     for i in range(c.layers):
         prefix = f"model.layers.{i}."
         layer = _CalibrationLayer(c, {name: weights[name].to(device) for name in weights if name.startswith(prefix)})
+        groups = _projection_groups(c, i)
         layer.hessians = {}
+        for name, *_ in groups:
+            width = layer.w[name].shape[1]
+            layer.hessians[name] = torch.zeros(width, width, dtype=torch.float32)
         for h in hs:
-            layer._layer(i, h, layer.new_state(i), 0)
-        for name, H in layer.hessians.items():
-            codes, scales = gptq(layer.w[name].cpu(), 2 * H / count, bits, group)
-            out[name] = (codes, scales, bits, group)
-            levels = codes.float() - 2 ** (bits - 1)
-            layer.w[name] = (levels * scales.repeat_interleave(group, 1)).to(device)
+            layer._layer(i, h.to(device, torch.float32), layer.new_state(i), 0)
+        _quantize_layer(layer, groups, count, bits, group, out, device)
         layer.hessians = None
-        hs = [layer._layer(i, h, layer.new_state(i), 0) for h in hs]
+        # Replace each window in place, returning it to its storage dtype
+        # (CPU bf16 for Qwen3). The RTN head needs no calibration inputs.
+        if not qwen or i + 1 < c.layers:
+            for j, h in enumerate(hs):
+                hs[j] = layer._layer(i, h.to(device, torch.float32), layer.new_state(i), 0).to(h)
         del layer
         print(f"layer {i} quantized ({time.time() - t0:.0f} s)", flush=True)
+
+    if qwen:
+        return out
 
     norm = weights["model.embedding_norm.weight"].to(device)
     H = 0
@@ -188,25 +296,28 @@ def calibrate(model_dir: str, text: str, nsamples: int, bits: int, group: int, h
 # ---------------------------------------------------------------------------
 
 
-def build_tensors(c: Config, weights, q: dict | None = None):
+def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
     """Pack GPTQ results `q`, or round the checkpoint to nearest as it is read.
     Only the current projection's fp16 scales wait for the codes to be written."""
     D, F, V = c.dim, c.ff, c.vocab
     conv = [i for i in range(c.layers) if not c.is_attention(i)]
     attn = list(c.attention_layers)
     tensors, quant = {}, {}
+    # The disk-backed Qwen3 projections use the same format as RTN. Their
+    # scales are classified during packing and both vocabulary matrices use RTN.
+    eager = q is not None and not isinstance(q, _Q4Store)
 
     def projection(name, layers, parts, rows, cols):
         """One layer at a time, with the rows of its parts concatenated."""
         keys = [[f"model.layers.{i}.{part}.weight" for part in parts(i)] for i in layers]
-        bits, group = (4, 64) if q is None else q[keys[0][0]][2:]
+        bits, group = q[keys[0][0]][2:] if eager else (4, 64)
         width = min(cols, SLICE)
         if cols % width:  # Host reference only, e.g. Qwen3-0.6B's 3072 columns.
             width = math.gcd(cols, width)
         slices = cols // width
         shape = (len(layers), slices, rows, width)
         scale_shape = (len(layers), slices, rows // BLOCK, width // group, BLOCK)
-        normal = q is not None and all(bundle.scales_are_normal(q[k][1].half()) for layer in keys for k in layer)
+        normal = eager and all(bundle.scales_are_normal(q[k][1].half()) for layer in keys for k in layer)
         quant[name] = {"bits": bits, "group": group, "block": BLOCK, "normal_scales": normal}
         scales = []
 
@@ -254,16 +365,16 @@ def build_tensors(c: Config, weights, q: dict | None = None):
     # A head row has one scale over all D columns, including when D > SLICE.
     # Only the panel head is padded. Lookups address the original V rows.
     padded = V if c.tied else math.ceil(V / 512) * 512
-    hb = 8 if q is None else q["lm_head.weight"][2]
+    hb = q["lm_head.weight"][2] if eager else 8
     head_scale = torch.zeros(padded, dtype=torch.float16)
     embed_scale = torch.empty(V, dtype=torch.float32)
 
     def rows(key, bits, scale):
-        if q is None:
+        if not eager:
             w = weights.stored(key) if isinstance(weights, LazyWeights) else weights[key]
         for first in range(0, V, 1024):
             span = slice(first, min(first + 1024, V))
-            if q is None:
+            if not eager:
                 codes, sc, _, _ = rtn(w[span].float(), bits, None)
             else:
                 codes, sc = q[key][0][span], q[key][1][span]
@@ -277,7 +388,7 @@ def build_tensors(c: Config, weights, q: dict | None = None):
             yield pack_panel(levels, hb)
         quant["head"]["normal_scales"] = bundle.scales_are_normal(head_scale)
 
-    normal = q is not None and padded == V and bundle.scales_are_normal(q["lm_head.weight"][1].half())
+    normal = eager and padded == V and bundle.scales_are_normal(q["lm_head.weight"][1].half())
     tensors["head"] = (head, f"int{hb}", (1, 1, padded, D), "panel")
     tensors["head.scale"] = (head_scale, "float16", (1, 1, padded // HEAD_BLOCK, 1, HEAD_BLOCK), "row_major")
     quant["head"] = {"bits": hb, "group": D, "block": HEAD_BLOCK, "normal_scales": normal}
@@ -725,11 +836,15 @@ def main():
         c = Config.from_hf(args.model)
         q = None
         if not args.rtn:
-            if c.model_type != "lfm2":
-                p.error("GPTQ is for LFM2. Use --rtn for this checkpoint.")
+            if c.model_type not in ("lfm2", "qwen3"):
+                p.error("GPTQ is for LFM2 and Qwen3. Use --rtn for this checkpoint.")
             q = calibrate(args.model, args.calib or _wikitext("train"), args.samples, args.bits, args.group, args.head_bits, args.device)
-        tensors, quant = build_tensors(c, LazyWeights(args.model), q)
-        bundle.write(args.out, c.to_dict(), tensors, quant)
+        try:
+            tensors, quant = build_tensors(c, LazyWeights(args.model), q)
+            bundle.write(args.out, c.to_dict(), tensors, quant)
+        finally:
+            if isinstance(q, _Q4Store):
+                q.close()
         print(f"wrote {args.out}: {os.path.getsize(args.out) / 1e6:.0f} MB")
     if args.eval:
         ids = _tokenize(args.model, args.text or _wikitext("test"))
