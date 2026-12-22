@@ -13,6 +13,7 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
 from ...model.config import is_lfm2
+from ...weights.q4_layout import BLOCK, LFM_PROJECTIONS, scale_shape
 from ..common.attention import KEYS, LOG2E, flash_kv_head, flash_stamp, normalize_flash_head
 from ..common.profile_prefill import (
     COUNTERS,
@@ -31,7 +32,6 @@ from ..common.profile_prefill import (
     start,
     wait,
 )
-from ..common.q4 import BLOCK
 from ..common.w8a8 import (
     ATT,
     B,
@@ -590,8 +590,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
         raise ValueError("batch and KV capacity must be positive multiples of 128, with at least one worker")
     D, F, H, KVH, L = c.dim, c.ff, c.heads, c.kv_heads, c.layers
     La, Lc = len(c.attention_layers), L - len(c.attention_layers)
-    projections = ("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2")
-    s_in, s_qkv, s_out, s_13, s_2 = (shapes[n] for n in projections)
+    s_in, s_qkv, s_out, s_13, s_2 = (shapes[n] for n in LFM_PROJECTIONS)
     parts, fq = s_2[1], s_2[-1]
     if parts * fq != F or D % BLOCK or fq % BLOCK or any(s[1] != 1 or s[-1] != D for s in (s_in, s_qkv, s_out, s_13)):
         raise ValueError("unsupported Q4 projection slices")
@@ -618,10 +617,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     # One private buffer serves the four-row ping-pong ring and the down accumulator.
     column_bytes = max(slab * B * 4, 2 * DOWN_ROWS * F * 2)
 
-    def scale_shape(s):
-        return (*s[:2], s[2] // BLOCK, s[3] // 64, BLOCK)
-
-    for name in projections:
+    for name in LFM_PROJECTIONS:
         if tuple(shapes[name + ".scale"]) != scale_shape(shapes[name]):
             raise ValueError(f"{name} requires group-64 scales in 128-channel blocks")
 

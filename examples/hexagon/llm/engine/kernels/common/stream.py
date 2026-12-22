@@ -28,6 +28,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
+from ...weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, scale_block
 from . import profile_decode as prof
 
 
@@ -40,11 +41,15 @@ class Projection:
 
     w: object
     s: object
-    group: int
-    block: int
+    group: int = GROUP
+    block: int = BLOCK
     bits: int = 4
     # DMA groups a block takes.
     groups = 2
+
+    @classmethod
+    def head(cls, w, s):
+        return cls(w, s, int(w.shape[3]), HEAD_BLOCK, bits=8)
 
     @property
     def cols(self) -> int:
@@ -60,7 +65,7 @@ class Projection:
     def rings(self, depth: int) -> tuple:
         return (
             T.alloc_shared((depth, self.block, self.cols), f"int{self.bits}"),
-            T.alloc_shared((depth, self.cols // self.group, self.block), "float16"),
+            T.alloc_shared((depth, *scale_block(self.cols, self.block, self.group)), "float16"),
         )
 
     def layouts(self, rings) -> dict:
@@ -260,13 +265,26 @@ class Stream:
 
 
 @T.macro
-def quantize(src, xq, sa, amax, K: int):
-    """xq = round(src / sa[0]) as int16, with sa[0] = max|src| / 32767 (amax[0]
-    holds max|src|)."""
+def _quantize_element(src, xq, amax, i, k):
+    # Divide in this order and round halves away from zero on both schedules.
+    v = src[i, k] * (T.float32(32767) / T.max(amax[0], T.float32(1e-30)))
+    xq[i, k] = T.Cast("int16", v + T.if_then_else(v >= T.float32(0), T.float32(0.5), T.float32(-0.5)))
+
+
+@T.macro
+def quantize(src, xq, sa, amax, K: int, grouped: bool = False):
+    """Quantize a row to int16 with a single fp32 scale. The grouped
+    schedule keeps four 64-lane casts together in the Qwen3 layer loop."""
     T.reduce_absmax(src, amax, dim=1)
-    for i, k in T.Parallel(1, K):
-        v = src[i, k] * (T.float32(32767) / T.max(amax[0], T.float32(1e-30)))
-        xq[i, k] = T.Cast("int16", v + T.if_then_else(v >= T.float32(0), T.float32(0.5), T.float32(-0.5)))
+    if grouped:
+        for block in T.serial(K // 256):
+            for group in list(range(4)):
+                for j in T.Parallel(64):
+                    k = block * 256 + group * 64 + j
+                    _quantize_element(src, xq, amax, 0, k)
+    else:
+        for i, k in T.Parallel(1, K):
+            _quantize_element(src, xq, amax, i, k)
     sa[0] = T.max(amax[0], T.float32(1e-30)) / T.float32(32767)
 
 

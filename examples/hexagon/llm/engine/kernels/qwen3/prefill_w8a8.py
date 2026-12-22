@@ -16,6 +16,7 @@ from tilelang.hexagon.target import hexagon_arch
 
 from ...model.config import FULL
 from ...weights.panels import TILE
+from ...weights.q4_layout import PROJECTIONS, SLICE
 from ...weights.w8a8 import SIGMOID_MIN_INPUT
 from ..common.attention import KEYS, LOG2E, flash_softmax, flash_stamp, normalize_flash_head
 from ..common.gang import gang_barrier
@@ -84,11 +85,11 @@ def schedule(c, shapes, tb, workers):
         )
     if c.heads > 4 * c.kv_heads:
         raise ValueError("Qwen3 prefill supports up to four query heads per KV head")
-    d, f = min(c.dim, 2048), min(c.ff, 2048)
+    d, f = min(c.dim, SLICE), min(c.ff, SLICE)
     parts, down = c.dim // d, c.ff // f
     if parts * d != c.dim or down * f != c.ff or parts not in (1, 2) or down not in (1, 2, 4, 6):
         raise ValueError("expected one or two D slices and one or paired down slices up to six")
-    for key in ("attn.qkv", "out_proj", "ffn.w13", "ffn.w2"):
+    for key in PROJECTIONS:
         if shapes[key][-1] != (f if key == "ffn.w2" else d):
             raise ValueError(f"unexpected slice width for {key}")
     return SimpleNamespace(tb=tb, workers=workers, d=d, f=f, parts=parts, pair=min(2, down), passes=max(1, down // 2))

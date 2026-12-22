@@ -9,6 +9,7 @@ share 8 KV heads, so each of 4 workers owns two whole KV heads.
 
 from ..model.config import CONV, FULL, Config
 from ..model.tiny import random_weights
+from .q4_layout import GROUP
 from .rtn import rtn
 
 
@@ -37,7 +38,7 @@ def tiny_qwen3(seed: int = 0, vocab: int = 4096, layers: int = 2) -> tuple:
 
 def _quantized(c, seed):
     w = random_weights(c, seed)
-    q = {name: rtn(t, 4, 64) for name, t in w.items() if name.endswith("_proj.weight") or ".feed_forward." in name}
+    q = {name: rtn(t, 4, GROUP) for name, t in w.items() if name.endswith("_proj.weight") or ".feed_forward." in name}
     q["lm_head.weight"] = rtn(w["lm_head.weight"], 8, None)
     if not c.tied:
         q["model.embed_tokens.weight"] = rtn(w["model.embed_tokens.weight"], 8, None)

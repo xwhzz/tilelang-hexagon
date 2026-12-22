@@ -44,6 +44,12 @@ def test_reference_matches_transformers(checkpoint):
         assert ref.generate(ids, 12) == greedy[0, len(ids) :].tolist()
 
 
+def test_stage_layer_indices():
+    c = Config(layer_types=(CONV, FULL, SLIDING, CONV, FULL, CONV))
+    assert c.layer_indices(range(c.layers)) == [(0, 0), (1, 0), (1, 1), (0, 1), (1, 2), (0, 2)]
+    assert c.layer_indices(range(2, 6)) == [(1, 0), (0, 0), (1, 1), (0, 1)]
+
+
 def test_qwen3_config(tmp_path):
     # The 0.6B has twice as many query channels as hidden channels.
     config = dict(
@@ -135,6 +141,24 @@ def test_qwen3_layer_major(tmp_path):
     for ids, h in zip(windows, model.layer_major(windows), strict=True):
         logits, _ = ref.prefill(ids)
         torch.testing.assert_close(model.logits(h[-1]), logits, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("bos", [None, 0, 1])
+def test_token_windows(bos):
+    from engine.model.windows import token_windows
+
+    prefix = [] if bos is None else [bos]
+    step = 1024 - len(prefix)
+    ids = list(range(3, 3 + 3 * step - 1))
+    expected = [prefix + ids[:step], prefix + ids[step : 2 * step]]
+    assert list(token_windows(ids, bos, 3)) == expected
+    assert [x.tolist() for x in token_windows(torch.tensor(ids), bos, 3)] == expected
+    assert list(token_windows(ids, bos, 1)) == expected[:1]
+    assert list(token_windows(ids[:step], bos, 1)) == expected[:1]
+    with pytest.raises(ValueError, match=f"calibration needs at least one window of {step} text tokens"):
+        list(token_windows(ids[: step - 1], bos, 1, purpose="calibration"))
+    with pytest.raises(ValueError, match=f"perplexity needs at least one window of {step} text tokens"):
+        list(token_windows(ids, bos, 0))
 
 
 @pytest.mark.parametrize("bos", [None, 1])

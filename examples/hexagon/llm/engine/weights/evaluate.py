@@ -10,7 +10,9 @@ from tilelang.hexagon.intrinsics.panel import unpack_panel
 
 from ..model.config import Config
 from ..model.reference import Model, rms_norm
+from ..model.windows import token_windows
 from . import bundle
+from .q4_layout import row_scales
 from .w8a8 import SIGMOID_MIN_INPUT, backend_half_tables, projection_kinds, quantize_rows, requantize_block, validate_q4
 
 
@@ -74,14 +76,14 @@ def _prefill_weights(path, header, name, integer, narrow=False, layer=None):
     """Unpack a bounded number of rows at a time, including the large tied head."""
     info = header["quant"][name]
     layers, slices, rows, width = header["tensors"][name]["shape"]
-    bits, group = info["bits"], info["group"]
+    bits = info["bits"]
     # Select a layer before transposing group scales or expanding any codes.
     raw = bundle.map_tensor(path, header, name).reshape(layers, slices, rows, -1)
     scales = bundle.map_tensor(path, header, name + ".scale")
     if layer is not None:
         raw, scales = raw[layer : layer + 1], scales[layer : layer + 1]
         layers = 1
-    scales = scales.transpose(3, 4).reshape(layers, slices, rows, width // group)
+    scales = row_scales(scales)
     result = []
     for l in range(layers):
         codes = torch.empty((slices, rows, width), dtype=torch.int8)
@@ -168,7 +170,7 @@ class StreamedBundleModel(_DecodeModel):
         bits, group = info["bits"], info["group"]
         layers, slices, n, width = self.header["tensors"][name]["shape"]
         raw = self._tensor(name).view(torch.int8).view(layers, slices, n, -1)[layer]
-        scales = self._tensor(name + ".scale")[layer].transpose(2, 3).reshape(slices, n, width // group)
+        scales = row_scales(self._tensor(name + ".scale")[layer])
         start, end = (0, n) if rows is None else (rows.start, rows.stop)
         weight = torch.empty(end - start, slices, width)
         lane = 32 // bits
@@ -218,7 +220,7 @@ class BundleModel(_DecodeModel):
             L, S, N, C = t["shape"]
             codes = unpack_panel(bundle.read_tensor(path, header, name), t["shape"], qinfo["bits"], True).float()
             s = bundle.read_tensor(path, header, name + ".scale").float()  # [L, S, nb, C / group, block]
-            s = s.transpose(3, 4).reshape(L, S, N, C // qinfo["group"]).repeat_interleave(qinfo["group"], -1)
+            s = row_scales(s).repeat_interleave(qinfo["group"], -1)
             return (codes * s).transpose(1, 2).reshape(L, N, S * C)
 
         matrices = {name: dequant(name) for name in header["quant"]}
@@ -389,12 +391,7 @@ class StreamedW8A8Model(BundleModel):
 def perplexity(model: Model, ids: torch.Tensor, bos: int | None, nwin: int) -> float:
     """Score positions 1..1023 of each window. Position zero is BOS when
     the tokenizer adds one, otherwise the first token of the text."""
-    step = 1024 if bos is None else 1023
-    windows = list(ids[: max(0, min(nwin, len(ids) // step)) * step].view(-1, step))
-    if not windows:
-        raise ValueError(f"perplexity needs at least one window of {step} text tokens")
-    if bos is not None:
-        windows = [torch.cat([torch.tensor([bos]), x]) for x in windows]
+    windows = list(token_windows(ids, bos, nwin))
     nll, count = 0.0, 0
     hidden = model.layer_major(windows)
     for x, h in zip(windows, hidden):

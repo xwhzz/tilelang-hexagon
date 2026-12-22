@@ -18,6 +18,7 @@ from engine.weights import bundle
 from engine.runtime.decoder import Decoder
 from engine.runtime.cli import add_placement_arguments, placement_options
 from engine.model.text import Text
+from engine.model.windows import WINDOW, text_tokens, token_windows
 
 
 def main():
@@ -33,28 +34,26 @@ def main():
         p.error("--overlap requires W8A8 prefill. Perplexity always uses forced decode")
     if args.windows < 1:
         p.error("--windows must be positive")
-    if args.max_pos is not None and args.max_pos < 1024:
+    if args.max_pos is not None and args.max_pos < WINDOW:
         p.error("--max-pos must be at least 1024 for a perplexity window")
     text = Text(args.checkpoint)
     ids = text.encode(Path(args.text).read_text())
     # A BOS can fill exactly one missing position. Check before constructing
     # a Decoder even when the input is only just short of a complete window.
-    if len(ids) < 1024:
+    if len(ids) < WINDOW:
         bos = bundle.read_header(args.bundle)["config"].get("bos", 1)
-        required = 1024 if bos is None else 1023
+        required = text_tokens(bos)
         if len(ids) < required:
             p.error(f"--text needs at least {required} tokens for a perplexity window")
     try:
         decoder = Decoder(args.bundle, args.device_bundle, prefill_rows=None, **placement_options(args))
     except ValueError as error:
         p.error(str(error))
-    prefix = [] if decoder.c.bos is None else [decoder.c.bos]
-    step, nll, count = 1024 - len(prefix), 0.0, 0
+    nll, count = 0.0, 0
     t0 = time.time()
     try:
-        windows = min(args.windows, len(ids) // step)
-        for i in range(windows):
-            scores = decoder.score(prefix + ids[i * step : (i + 1) * step])
+        for i, tokens in enumerate(token_windows(ids, decoder.c.bos, args.windows)):
+            scores = decoder.score(tokens)
             nll -= sum(scores)
             count += len(scores)
             print(f"window {i + 1}: ppl {math.exp(nll / count):.4f} ({time.time() - t0:.0f} s)", flush=True)

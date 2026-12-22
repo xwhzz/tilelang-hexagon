@@ -13,6 +13,7 @@ from tilelang.engine.lower import extrac_params
 from tilelang.hexagon.runtime import session as runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
+from engine.model.config import Config  # noqa: E402
 from engine.weights import bundle  # noqa: E402
 from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
 from engine.runtime import stages  # noqa: E402
@@ -280,8 +281,14 @@ def test_qwen3_decode_profile(model, host_session, capsys):
     import bench
     from engine.kernels.common import profile_decode as prof
 
+    header = bundle.read_header(model)
+    c = Config.from_dict(header["config"])
     with pytest.raises(ValueError, match="--profile-decode requires --tensor-parallel"):
         Decoder(model, profile_decode=True)
+    with pytest.raises(ValueError, match="--profile-decode requires --tensor-parallel"):
+        stages.plan_qwen3(c, header, 256, 1, 32, profile_decode=True)
+    with pytest.raises(ValueError, match="decode profiling requires tensor parallelism"):
+        qwen.make_decode(c, {}, 256, 32, profile=True)
     d = Decoder(model, max_pos=256, max_tokens=32, tensor_parallel=True, profile_decode=True)
     try:
         # Each rank writes private token slots, including across split calls.
@@ -729,7 +736,7 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     import generate
     import ppl
 
-    decoder = Mock(prefill_rows=None, stages=[], qwen3=True)
+    decoder = Mock(prefill_rows=None, stages=[], qwen3=True, profile_decode=False, profile_prefill=False)
     decoder.c.bos, decoder.c.vocab = None, 1409
     decoder.last_run_seconds.return_value = 0.25
     make = Mock(return_value=decoder)
@@ -805,7 +812,7 @@ def test_qwen3_prefill_summary(monkeypatch, capsys):
     for key, cycles in (("epilogue", 800000), ("I/O wait", 400000)):
         counts[..., -1, COUNTERS.index(key)] = cycles
     counts[..., -2, COUNTERS.index("FP32 chunks")] = 10
-    d = Mock(qwen3=True, w8a8=True, prefill_workers=2, prefill_rows=512)
+    d = Mock(qwen3=True, w8a8=True, prefill_workers=2, prefill_rows=512, profile_prefill=True)
     d.c.bos, d.c.vocab, d.c.attention_layers = None, 1409, range(3)
     d.stages = [Mock(layers=range(2)), Mock(layers=range(2, 3))]
     d.last_run_seconds.side_effect = [0.030, 0.032, 0.040]

@@ -17,18 +17,18 @@ from tilelang.hexagon import language as T
 
 from ...model.config import FULL, Config
 from ...weights.panels import TILE
+from ...weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, PROJECTIONS, SLICE, head_shape, projection_args, projection_shape, scale_shape
 from ..common import profile_decode as prof
 from ..common.attention import attend
 from ..common.gang import gang_barrier
 from ..common.kv import POS_BLOCK, kv_layouts
 from ..common.norm import rms_norm
-from ..common.q4 import BLOCK, DEPTH, HEAD_BLOCK, NW, residual_block
+from ..common.q4 import DEPTH, NW, residual_block
 from ..common.rope import RopeLayout, norm_rope
 from ..common.sampling import add_gumbel
-from ..common.stream import Phase, Projection, Stream, gemv_block
+from ..common.stream import Phase, Projection, Stream, gemv_block, quantize as quantize_row
 
-PROJECTIONS = ("attn.qkv", "out_proj", "ffn.w13", "ffn.w2")
-STACKS = tuple(key for p in PROJECTIONS for key in (p, p + ".scale")) + ("op_norm", "ffn_norm", "q_norm", "k_norm")
+STACKS = projection_args(PROJECTIONS) + ("op_norm", "ffn_norm", "q_norm", "k_norm")
 BUNDLE_ARGS = (*STACKS, "embed", "embed.scale", "head", "head.scale", "final_norm")
 LAYER_ARGS = (*STACKS, "kv_k", "kv_v")
 BUFFER_ARGS = (*BUNDLE_ARGS, "cos", "sin", "kv_k", "kv_v", "x", "mix", "ff", "cand", "tokens", "logits", "scores", "sampling", "xs")
@@ -92,16 +92,16 @@ def stage_shapes(c: Config, shapes: dict, layers: range, *, tensor_parallel=Fals
 
     for name, rows, cols in zip(PROJECTIONS, (D + 2 * c.kv_heads * HD, D, 2 * F, D), (D, D, D, F), strict=True):
         shape = shapes.get(name, ())
-        if len(shape) != 4 or not 0 < shape[3] <= 2048 or shape[3] % 64 or cols % shape[3]:
+        if len(shape) != 4 or not 0 < shape[3] <= SLICE or shape[3] % GROUP or cols % shape[3]:
             raise ValueError(f"{name} needs whole group-64 slices of at most 2048 columns")
-        width = shape[3]
-        check(name, (c.layers, cols // width, rows, width))
-        check(name + ".scale", (c.layers, cols // width, rows // BLOCK, width // 64, BLOCK))
+        check(name, projection_shape(c.layers, rows, cols, shape[3]))
+        check(name + ".scale", scale_shape(shape))
     for name in ("op_norm", "ffn_norm", "q_norm", "k_norm"):
         check(name, (c.layers, HD if name in ("q_norm", "k_norm") else D))
-    padded = (V + 511) // 512 * 512
-    check("head", (1, 1, padded, D))
-    check("head.scale", (1, 1, padded // HEAD_BLOCK, 1, HEAD_BLOCK))
+    head = head_shape(c)
+    padded = head[2]
+    check("head", head)
+    check("head.scale", scale_shape(head, HEAD_BLOCK, D))
     check("embed", (V, D))
     check("embed.scale", (V,))
     check("final_norm", (D,))
@@ -134,20 +134,13 @@ def quantize(src, xq, sa, amax, K: int):
     casts unbatched. On v79 that can change rounding near a half-integer.
     Both D and F are multiples of NW * BLOCK (512).
     """
-    T.reduce_absmax(src, amax, dim=1)
-    for block in T.serial(K // 256):
-        for group in list(range(4)):
-            for j in T.Parallel(64):
-                k = block * 256 + group * 64 + j
-                v = src[0, k] * (T.float32(32767) / T.max(amax[0], T.float32(1e-30)))
-                xq[0, k] = T.Cast("int16", v + T.if_then_else(v >= T.float32(0), T.float32(0.5), T.float32(-0.5)))
-    sa[0] = T.max(amax[0], T.float32(1e-30)) / T.float32(32767)
+    quantize_row(src, xq, sa, amax, K, grouped=True)
 
 
 @T.macro
 def store_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, dst, off, clock=None):
     """Complete all K slices of a Q, K or V block before publishing it."""
-    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, 64, b % slices == 0, clock)
+    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, GROUP, b % slices == 0, clock)
     if b % slices == slices - 1:
         for j in T.Parallel(BLOCK):
             dst[0, off + b // slices * BLOCK + j] = acc[0, j]
@@ -156,7 +149,7 @@ def store_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, dst, off, clo
 @T.macro
 def glu_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, gate, ff, row0, clock=None):
     """Finish a gate block, then its up block, before applying SwiGLU."""
-    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, 64, b % slices == 0, clock)
+    gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, GROUP, b % slices == 0, clock)
     if b % slices == slices - 1:
         row = b // slices
         if row % 2 == 0:
@@ -411,8 +404,7 @@ def make_decode(
     """
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
-    if profile and not tp:
-        raise ValueError("decode profiling requires tensor parallelism")
+    profile = prof.enabled(profile, tp)
     sh = stage_shapes(c, shapes, layers, tensor_parallel=tp)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
         raise ValueError("Qwen3 needs a positive token capacity and 256-aligned context up to 40960")
@@ -471,7 +463,7 @@ def make_decode(
         sampling: T.Tensor((2,), "float32"),
         # A gang has no inter-stage residual. Bind its control page here.
         xs: T.Tensor((1024,) if tp else (1, D), "int32" if tp else "float32"),
-        times: T.Tensor((max_tokens, nw, len(prof.PHASES), len(prof.FIELDS)), "int64"),
+        times: T.Tensor(prof.shape(max_tokens, nw), "int64"),
         rank: T.int32,
         count: T.int32,
         pos0: T.int32,
@@ -484,11 +476,11 @@ def make_decode(
             bx = T.max(0, T.min(rank, 1)) * nw + w if tp else w
             clock = prof.Clock() if profile else None
             gang = (xs, w, bx, clock) if tp else None
-            qkv_p = Projection(qkv_w, qkv_s, 64, BLOCK)
-            out_p = Projection(out_w, out_s, 64, BLOCK)
-            w13 = Projection(w13_w, w13_s, 64, BLOCK)
-            w2 = Projection(w2_w, w2_s, 64, BLOCK)
-            head = Projection(head_w, head_s, D, HEAD_BLOCK, bits=8) if last else None
+            qkv_p = Projection(qkv_w, qkv_s)
+            out_p = Projection(out_w, out_s)
+            w13 = Projection(w13_w, w13_s)
+            w2 = Projection(w2_w, w2_s)
+            head = Projection.head(head_w, head_s) if last else None
 
             xf = T.alloc_shared((1, D), "float32") if tp else T.alloc_fragment((1, D), "float32")
             hf = T.alloc_shared((1, D), "float32") if tp else T.alloc_fragment((1, D), "float32")

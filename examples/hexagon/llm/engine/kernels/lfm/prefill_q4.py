@@ -50,12 +50,12 @@ from tilelang.hexagon.target import hexagon_arch
 from tvm.target import Target
 
 from ...model.config import Config, is_lfm2
+from ...weights.q4_layout import BLOCK, GROUP, LFM_PROJECTIONS, scale_shape
 from ..common.attention import KEYS, LOG2E, flash_kv_head, normalize_flash_head
 from ..common.stream import Phase, Projection, Stream
 
 NW = 4  # workers, as the decode's
 DEPTH = 2  # blocks in flight per worker: a block multiplies far longer than it streams
-BLOCK = 128  # rows per block of a 4-bit projection
 
 
 @T.macro
@@ -71,7 +71,7 @@ def gemm(A, K: int, rw, rs, k, C, ones, clear, normal_scales: bool):
         clear_accum=clear,
         k_start=0,
         sf_a_granularity_k=K,
-        sf_b_granularity_k=64,
+        sf_b_granularity_k=GROUP,
         annotations={"hexagon.normal_scales": normal_scales},
     )
 
@@ -112,7 +112,7 @@ def make_prefill(
     group = H // KVH
     DW = D // NW  # a worker's channels of the residual
     QW, KW = H // NW * HD, KVH // NW * HD  # its query and key rows
-    s_in, s_qkv, s_out, s_13, s_2 = (shapes[n] for n in ("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2"))
+    s_in, s_qkv, s_out, s_13, s_2 = (shapes[n] for n in LFM_PROJECTIONS)
     # The FFN's parts: w2's slices.
     PARTS, FQ = s_2[1], s_2[3]  # parts, hidden units of a part
     FQW = FQ // NW  # a worker's of a part
@@ -132,10 +132,6 @@ def make_prefill(
             return kinds[layer, 0] == 1
         # Same Config used by Decoder to create kinds; keep its compact loop.
         return functools.reduce(T.Or, (layer == i for i in attn_layers)) if attn_layers else False
-
-    def scale_shape(w, block, group_):
-        L_, S_, N_, C_ = w
-        return (L_, S_, N_ // block, C_ // group_, block)
 
     @T.macro
     def normalize(bf, weight):
@@ -174,7 +170,7 @@ def make_prefill(
             bf.hsq[i, d] = (bf.head[i, d] * bf.cos_rows[i, d % 32] + sign * bf.head[i, (d + 32) % 64] * bf.sin_rows[i, d % 32]) * extra
 
     @T.macro
-    def in_proj_block(bf, b, rw, rs, k, ci, base, valid):
+    def in_proj_block(bf, b, rw, rs, k, ci, valid):
         """Part b % 3 (B, x, C) of channel block b // 3: after x, B * x and
         its causal conv over time; after C, the gated output. B and C go to
         slot 0, x and the conv to slot 1."""
@@ -272,15 +268,15 @@ def make_prefill(
     @T.prim_func
     def prefill(
         in_w: T.Tensor(s_in, "int4"),
-        in_s: T.Tensor(scale_shape(s_in, BLOCK, 64), "float16"),
+        in_s: T.Tensor(scale_shape(s_in), "float16"),
         qkv_w: T.Tensor(s_qkv, "int4"),
-        qkv_s: T.Tensor(scale_shape(s_qkv, BLOCK, 64), "float16"),
+        qkv_s: T.Tensor(scale_shape(s_qkv), "float16"),
         out_w: T.Tensor(s_out, "int4"),
-        out_s: T.Tensor(scale_shape(s_out, BLOCK, 64), "float16"),
+        out_s: T.Tensor(scale_shape(s_out), "float16"),
         w13_w: T.Tensor(s_13, "int4"),
-        w13_s: T.Tensor(scale_shape(s_13, BLOCK, 64), "float16"),
+        w13_s: T.Tensor(scale_shape(s_13), "float16"),
         w2_w: T.Tensor(s_2, "int4"),
-        w2_s: T.Tensor(scale_shape(s_2, BLOCK, 64), "float16"),
+        w2_s: T.Tensor(scale_shape(s_2), "float16"),
         embed: T.Tensor((c.vocab, D), "int8"),
         embed_s: T.Tensor((c.vocab,), "float32"),
         op_norm: T.Tensor((L, D), "float32"),
@@ -302,11 +298,11 @@ def make_prefill(
         # fp16 for HMX anyway.
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(NW, num_workers=NW, cooperative=cooperative) as w:
-            p_in = Projection(in_w, in_s, 64, BLOCK)
-            p_qkv = Projection(qkv_w, qkv_s, 64, BLOCK)
-            p_out = Projection(out_w, out_s, 64, BLOCK)
-            p_13 = Projection(w13_w, w13_s, 64, BLOCK)
-            p_2 = Projection(w2_w, w2_s, 64, BLOCK)
+            p_in = Projection(in_w, in_s)
+            p_qkv = Projection(qkv_w, qkv_s)
+            p_out = Projection(out_w, out_s)
+            p_13 = Projection(w13_w, w13_s)
+            p_2 = Projection(w2_w, w2_s)
 
             # The chunk's activations, which every worker reads.
             x = T.alloc_global((R, D), "float32", scope="global.vtcm")
@@ -425,7 +421,7 @@ def make_prefill(
                         attention(bf, ai, base)
                     else:
                         st_conv.prologue()
-                        st_conv.run(0, lambda b, rw, rs, k, ci=ci, base=base, valid=valid: in_proj_block(bf, b, rw, rs, k, ci, base, valid))
+                        st_conv.run(0, lambda b, rw, rs, k, ci=ci, valid=valid: in_proj_block(bf, b, rw, rs, k, ci, valid))
                     T.sync_grid()
                     st_rest.prologue()
                     st_rest.run(0, lambda b, rw, rs, k: residual_block(bf, b, rw, rs, k, 0, D))

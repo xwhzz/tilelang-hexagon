@@ -7,6 +7,18 @@ FIELDS = ("total", "weight_wait", "gemv", "local_sync", "barrier", "exchange_dma
 TOTAL, WAIT, GEMV, SYNC, BARRIER, DMA = range(len(FIELDS))
 
 
+def enabled(requested, tensor_parallel, *, error="decode profiling requires tensor parallelism"):
+    """Only a tensor-parallel decode has per-rank counter buffers."""
+    if requested and not tensor_parallel:
+        raise ValueError(error)
+    return requested
+
+
+def shape(steps, workers):
+    """One rank's counter buffer, shared by the planner, kernel and reader."""
+    return steps, workers, len(PHASES), len(FIELDS)
+
+
 class Clock:
     def __init__(self):
         self.words = T.alloc_local((len(PHASES), len(FIELDS)), "int64")

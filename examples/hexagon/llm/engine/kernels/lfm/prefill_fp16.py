@@ -70,13 +70,11 @@ def kinds_table(c: Config, max_pos: int, layers: range | None = None) -> list:
     first row of the stage's KV cache (kv_plan) in blocks of KEYS
     rows, which DMA moves whole tiles of."""
     layers = range(c.layers) if layers is None else layers
-    attn = [int(c.is_attention(i)) for i in layers]
     tables = {k: i for i, k in enumerate(c.rope)}
     kv_first = kv_plan(c, max_pos, layers)[0]
     rows = []
-    for i, a in enumerate(attn):
-        kind = c.layer_types[layers.start + i]
-        index = sum(attn[:i]) if a else i - sum(attn[:i])
+    for layer, (a, index) in zip(layers, c.layer_indices(layers), strict=True):
+        kind = c.layer_types[layer]
         rows.append([a, index, tables.get(kind, 0), c.window if kind == SLIDING else 0, kv_first[index] // KEYS if a else 0])
     return rows
 
@@ -172,7 +170,7 @@ def make_prefill(
         return T.max(T.min(index, max(count, 1) - 1), 0)
 
     @T.macro
-    def gemm(bf, A, K: int, ring, k, C, clear):
+    def gemm(A, K: int, ring, k, C, clear):
         """C (+)= A @ (block k of the ring), A [R, K] fp16, on HMX."""
         T.gemm(A, ring[k, 0:K, :], C, clear_accum=clear)
 
@@ -319,7 +317,7 @@ def make_prefill(
         three-part stream also convolves their product and gates it with C
         for the following output projection."""
         ch = bf.w * DW + b // parts * TILE
-        gemm(bf, bf.a, D, ring, k, bf.cc[b % parts % 2, :, :], True)
+        gemm(bf.a, D, ring, k, bf.cc[b % parts % 2, :, :], True)
         if b % parts == 1:
             for i, j in T.Parallel(R, TILE):
                 bf.cc[0, i, j] = bf.cc[0, i, j] * bf.cc[1, i, j]
@@ -357,7 +355,7 @@ def make_prefill(
         stream.run(0, lambda b, ring, k: in_proj_block(bf, b, ring, k, ci, valid, parts))
 
     @T.macro
-    def store_kv(bf, cache, kvh, kv0, window, base, src):
+    def store_kv(cache, kvh, kv0, window, base, src):
         """src's R rows, positions base + i, into the layer's rows of the cache
         from block kv0 (kv_row). A ring's write that runs past its
         end writes again RING rows back, which puts the rows past the end at
@@ -378,7 +376,7 @@ def make_prefill(
         kvh = bf.w * KH + b // (g.width // TILE)
         part = col // HD  # its head among the group's queries, key, value
         if col < g.gate:
-            gemm(bf, bf.a, D, ring, k, bf.hd[:, col % HD : col % HD + TILE], True)
+            gemm(bf.a, D, ring, k, bf.hd[:, col % HD : col % HD + TILE], True)
             if part <= group:
                 head_sums(bf, col % HD)
             if col % HD == HD - TILE:
@@ -387,11 +385,11 @@ def make_prefill(
                     T.copy(bf.rot, bf.qs[kvh, part, :, :])
                 elif part == group:
                     norm_rope(bf, lambda d, ai=ai: bf.k_norm[ai, d], table, T.float32(1))
-                    store_kv(bf, bf.kv_k, kvh, kv0, window, base, bf.rot)
+                    store_kv(bf.kv_k, kvh, kv0, window, base, bf.rot)
                 else:
-                    store_kv(bf, bf.kv_v, kvh, kv0, window, base, bf.hd)
+                    store_kv(bf.kv_v, kvh, kv0, window, base, bf.hd)
         else:
-            gemm(bf, bf.a, D, ring, k, bf.cc[0, :, :], True)
+            gemm(bf.a, D, ring, k, bf.cc[0, :, :], True)
             for i, q in T.Parallel(R, group):
                 bf.gates[kvh % KH, q, i] = T.sigmoid(bf.cc[0, i, q])
 
@@ -495,7 +493,7 @@ def make_prefill(
         which LFM3's sandwich norm reads: in the GEMM phase, where HVX has
         time the weights' stream gives it."""
         ch = bf.w * DW + b * TILE
-        gemm(bf, A, K, ring, k, bf.f[:, ch : ch + TILE], first)
+        gemm(A, K, ring, k, bf.f[:, ch : ch + TILE], first)
         if sums:
             for i, j in T.Parallel(R, TILE):
                 bf.sq32[i, j] = bf.f[i, ch + j] * bf.f[i, ch + j]
@@ -507,7 +505,7 @@ def make_prefill(
     def glu_block(bf, b, ring, k):
         """w1 (even b) or w3 of hidden panel b // 2 of the worker's share of
         the part; after w3, silu(w1 a) * (w3 a) into hid."""
-        gemm(bf, bf.a, D, ring, k, bf.cc[b % 2, :, :], True)
+        gemm(bf.a, D, ring, k, bf.cc[b % 2, :, :], True)
         if b % 2 == 1:
             for i, j in T.Parallel(R, TILE):
                 gl = T.Cast("float16", bf.cc[0, i, j])

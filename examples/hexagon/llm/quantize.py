@@ -39,10 +39,12 @@ import torch
 
 from engine.model.config import Config
 from engine.model.reference import LazyWeights
+from engine.model.windows import tokenize
 from engine.weights import bundle
 from engine.weights.evaluate import BundleModel, StreamedBundleModel, StreamedW8A8Model, perplexity
-from engine.weights.gptq import _Q4Store, _tokenize, calibrate
+from engine.weights.gptq import _Q4Store, calibrate
 from engine.weights.q4 import build_tensors
+from engine.weights.q4_layout import GROUP
 
 
 def main():
@@ -53,7 +55,7 @@ def main():
     p.add_argument("--calib", help="calibration text (default: WikiText-2 train)")
     p.add_argument("--samples", type=int, default=64, help="calibration windows of 1024 tokens")
     p.add_argument("--bits", type=int, default=4)
-    p.add_argument("--group", type=int, default=64)
+    p.add_argument("--group", type=int, default=GROUP)
     p.add_argument("--head-bits", type=int, default=8)
     p.add_argument("--eval", help="measure the perplexity of this bundle")
     p.add_argument("--text", help="evaluation text (default: WikiText-2 test)")
@@ -66,7 +68,7 @@ def main():
     if (args.prefill or args.w8a8) and not args.eval:
         p.error("--prefill and --w8a8 require --eval")
 
-    if args.rtn and (args.bits, args.group, args.head_bits) != (4, 64, 8):
+    if args.rtn and (args.bits, args.group, args.head_bits) != (4, GROUP, 8):
         p.error("--rtn uses --bits 4 --group 64 --head-bits 8")
     if args.out:
         c = Config.from_hf(args.model)
@@ -83,7 +85,7 @@ def main():
                 q.close()
         print(f"wrote {args.out}: {os.path.getsize(args.out) / 1e6:.0f} MB")
     if args.eval:
-        ids = _tokenize(args.model, args.text or _wikitext("test"))
+        ids = tokenize(args.model, args.text or _wikitext("test"))
         if args.prefill or args.w8a8:
             if Config.from_dict(bundle.read_header(args.eval)["config"]).model_type == "qwen3":
                 if args.prefill:

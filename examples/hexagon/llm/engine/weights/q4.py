@@ -11,14 +11,8 @@ from ..model.config import Config
 from ..model.reference import LazyWeights
 from . import bundle
 from .gptq import _Q4Store
+from .q4_layout import BLOCK, GROUP, HEAD_ALIGNMENT, HEAD_BLOCK, SLICE, head_shape, pack_scales, projection_shape, scale_shape
 from .rtn import rtn
-
-# Columns of a streamed block: a projection wider than this is stored in
-# slices of SLICE columns, each block `block` rows of one slice.
-SLICE = 2048
-# Rows per block: 128 KB of 4-bit codes, or of the 8-bit LM head's.
-BLOCK = 128
-HEAD_BLOCK = 64
 
 
 def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
@@ -35,13 +29,10 @@ def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
     def projection(name, layers, parts, rows, cols):
         """One layer at a time, with the rows of its parts concatenated."""
         keys = [[f"model.layers.{i}.{part}.weight" for part in parts(i)] for i in layers]
-        bits, group = q[keys[0][0]][2:] if eager else (4, 64)
-        width = min(cols, SLICE)
-        if cols % width:  # Host reference only, e.g. Qwen3-0.6B's 3072 columns.
-            width = math.gcd(cols, width)
-        slices = cols // width
-        shape = (len(layers), slices, rows, width)
-        scale_shape = (len(layers), slices, rows // BLOCK, width // group, BLOCK)
+        bits, group = q[keys[0][0]][2:] if eager else (4, GROUP)
+        shape = projection_shape(len(layers), rows, cols, SLICE)
+        _, slices, _, width = shape
+        scale_dims = scale_shape(shape, group=group)
         normal = eager and all(bundle.scales_are_normal(q[k][1].half()) for layer in keys for k in layer)
         quant[name] = {"bits": bits, "group": group, "block": BLOCK, "normal_scales": normal}
         scales = []
@@ -58,8 +49,7 @@ def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
             # Signed levels, column slices outermost. The scales in each
             # block are group-major, as T.gemm_blockscaled reads them.
             levels = codes.sub_(2 ** (bits - 1)).view(rows, slices, width).transpose(0, 1)
-            sc = sc.view(rows // BLOCK, BLOCK, slices, width // group).permute(2, 0, 3, 1).contiguous().half()
-            scales.append(sc)
+            scales.append(pack_scales(sc, scale_dims))
             return pack_panel(levels, bits)
 
         def chunks():
@@ -73,7 +63,7 @@ def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
             scales.clear()
 
         tensors[name] = (chunks, f"int{bits}", shape, "panel")
-        tensors[name + ".scale"] = (scale_chunks, "float16", scale_shape, "row_major")
+        tensors[name + ".scale"] = (scale_chunks, "float16", scale_dims, "row_major")
 
     every = range(c.layers)
     Q, KV = c.heads * c.head_dim, c.kv_heads * c.head_dim
@@ -87,9 +77,8 @@ def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
     projection("ffn.w13", every, lambda i: ["feed_forward.w1", "feed_forward.w3"], 2 * F, D)
     projection("ffn.w2", every, lambda i: ["feed_forward.w2"], D, F)
 
-    # A head row has one scale over all D columns, including when D > SLICE.
-    # Only the panel head is padded. Lookups address the original V rows.
-    padded = V if c.tied else math.ceil(V / 512) * 512
+    head_dims = head_shape(c)
+    padded = head_dims[2]
     hb = q["lm_head.weight"][2] if eager else 8
     head_scale = torch.zeros(padded, dtype=torch.float16)
     embed_scale = torch.empty(V, dtype=torch.float32)
@@ -108,14 +97,14 @@ def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
 
     def head():
         for levels in rows("lm_head.weight", hb, head_scale):
-            if not c.tied and len(levels) % 512:
+            if not c.tied and len(levels) % HEAD_ALIGNMENT:
                 levels = torch.nn.functional.pad(levels, (0, 0, 0, padded - V))
             yield pack_panel(levels, hb)
         quant["head"]["normal_scales"] = bundle.scales_are_normal(head_scale)
 
     normal = eager and padded == V and bundle.scales_are_normal(q["lm_head.weight"][1].half())
-    tensors["head"] = (head, f"int{hb}", (1, 1, padded, D), "panel")
-    tensors["head.scale"] = (head_scale, "float16", (1, 1, padded // HEAD_BLOCK, 1, HEAD_BLOCK), "row_major")
+    tensors["head"] = (head, f"int{hb}", head_dims, "panel")
+    tensors["head.scale"] = (head_scale, "float16", scale_shape(head_dims, HEAD_BLOCK, D), "row_major")
     quant["head"] = {"bits": hb, "group": D, "block": HEAD_BLOCK, "normal_scales": normal}
     if not c.tied:
         quant["head"]["padded_rows"] = padded

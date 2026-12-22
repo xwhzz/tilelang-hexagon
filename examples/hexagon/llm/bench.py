@@ -192,7 +192,7 @@ def _run(decoder, args, seconds):
     for n in pp:
         s, last = measure(lambda n=n: prefill(prompt[depth : depth + n], depth))
         print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
-        if args.profile_prefill:
+        if decoder.profile_prefill:
             workers, counters = decoder.prefill_profile(n, details=True)
             if decoder.qwen3:
                 print_qwen3_prefill_profile(decoder.stages, decoder.prefill_rows, n, last, workers, counters)
@@ -214,7 +214,7 @@ def _run(decoder, args, seconds):
     for n in tg:
         s, _ = measure(lambda n=n: decoder.run([start], depth, n, 1, args.temperature))
         print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
-        if args.profile_decode:
+        if decoder.profile_decode:
             print_decode_profile(decoder, n)
 
 

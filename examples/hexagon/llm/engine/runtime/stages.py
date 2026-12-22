@@ -22,6 +22,7 @@ from ..kernels.qwen3 import decode_q4 as q, prefill_w8a8
 from ..model.config import Config
 from ..weights import bundle
 from ..weights.panels import TILE
+from ..weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, PROJECTIONS
 from .placement import V73_BANK_LIMIT, V79_STREAMED_KV_LIMIT, Placement, normalize_placement, target_arch
 
 if TYPE_CHECKING:
@@ -491,8 +492,8 @@ def _validate_qwen3(c, header):
     for name in q.BUNDLE_ARGS:
         t = tensors[name]
         dtype, bits, layout = "float32", 32, "row_major"
-        if name in q.PROJECTIONS or name == "head":
-            bits, group, block = (8, c.dim, q.HEAD_BLOCK) if name == "head" else (4, 64, q.BLOCK)
+        if name in PROJECTIONS or name == "head":
+            bits, group, block = (8, c.dim, HEAD_BLOCK) if name == "head" else (4, GROUP, BLOCK)
             meta = header["quant"].get(name, {})
             if (meta.get("bits"), meta.get("group"), meta.get("block")) != (bits, group, block):
                 raise ValueError(f"invalid quantization for {name}")
@@ -733,7 +734,7 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
             profile=profile,
         )
         if placement.profile_decode:
-            size = max_tokens * q.gang_workers(c) * len(prof.PHASES) * len(prof.FIELDS) * 8
+            size = prod(prof.shape(max_tokens, q.gang_workers(c))) * 8
             for st in parts:
                 plan.add((st.index, "times"), size, [st.process])
         plan.check()

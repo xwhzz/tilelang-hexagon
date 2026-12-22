@@ -16,15 +16,14 @@ from engine.weights import bundle  # noqa: E402
 from engine.kernels.common import kv  # noqa: E402
 from engine.kernels.lfm import decode_fp16  # noqa: E402
 from engine.kernels.lfm import prefill_fp16  # noqa: E402
-from engine.runtime import stages  # noqa: E402
+from engine.runtime import lfm_q4, stages  # noqa: E402
 from engine.runtime.decoder import Decoder  # noqa: E402
-from engine.model.config import CONV, FULL, Config  # noqa: E402
+from engine.model.config import Config  # noqa: E402
 from llm_test_utils import fp16_bundle as fp16_bundle  # noqa: E402
 from llm_test_utils import tiny_bundle as tiny_bundle  # noqa: E402
 
 
 def test_lfm2_legacy_header_and_placement(tiny_bundle, monkeypatch):
-    from engine.runtime import decoder as decode
     from tilelang.hexagon.runtime import session
 
     c, _, _, path = tiny_bundle
@@ -35,7 +34,7 @@ def test_lfm2_legacy_header_and_placement(tiny_bundle, monkeypatch):
     def fail(*args, **kwargs):
         pytest.fail("invalid placement reached kernel construction or device access")
 
-    monkeypatch.setattr(decode, "make_decode", fail)
+    monkeypatch.setattr(lfm_q4, "make_decode", fail)
     monkeypatch.setattr(session, "device_worker_capacity", fail)
     monkeypatch.setattr(session.Session, "_open", fail)
     for kwargs, message in [
@@ -302,8 +301,7 @@ def test_chat_checkpoint_cannot_restore_overwritten_sliding_keys():
 
 @pytest.mark.parametrize("fp16", [False, True])
 @pytest.mark.parametrize("arch", [73, 79])
-def test_decoder_passes_one_resolved_target_to_factory_and_session(fp16, arch, monkeypatch, fp16_bundle):
-    from engine.runtime import decoder as decode
+def test_decoder_passes_one_resolved_target_to_factory_and_session(fp16, arch, monkeypatch, fp16_bundle, tiny_bundle):
     import tilelang.backend.target as target_module
     import tilelang.hexagon.runtime.session as session_module
 
@@ -332,23 +330,15 @@ def test_decoder_passes_one_resolved_target_to_factory_and_session(fp16, arch, m
     monkeypatch.setattr(target_module, "determine_target", resolve)
     session.MAX_PROCESSES = session_module.Session.MAX_PROCESSES
     monkeypatch.setattr(session_module, "Session", session)
-    decoder = Decoder.__new__(Decoder)
-    decoder.c = Config(vocab=4096, dim=2048, ff=2048, heads=32, kv_heads=8, head_dim=64, layer_types=(CONV, FULL, CONV))
-    decoder.header = {"tensors": {}}
-    decoder.max_pos, decoder.max_tokens, decoder.prefill_rows = 256, 64, 128
     if fp16:
-        decoder.header = bundle.read_header(fp16_bundle("lfm2"))
-        decoder.c = Config.from_dict(decoder.header["config"])
         monkeypatch.setattr(decode_fp16, "make_decode", lambda *args, **kwargs: "decode")
         monkeypatch.setattr(prefill_fp16, "make_prefill", factory)
-        with pytest.raises(StopBeforeTransport):
-            decoder._open_fp16("unused", None, 1)
     else:
-        monkeypatch.setattr(decode, "make_decode", lambda *args: "decode")
-        monkeypatch.setattr(decode, "make_prefill", factory)
-        monkeypatch.setattr(bundle, "has_normal_scales", lambda *args: False)
-        with pytest.raises(StopBeforeTransport):
-            decoder._open_4bit("unused", None)
+        monkeypatch.setattr(lfm_q4, "make_decode", lambda *args: "decode")
+        monkeypatch.setattr(lfm_q4, "make_prefill", factory)
+    path = fp16_bundle("lfm2") if fp16 else tiny_bundle[-1]
+    with pytest.raises(StopBeforeTransport):
+        Decoder(path, max_pos=256, max_tokens=64, prefill_rows=128, processes=1, w8a8=False)
     assert observed == ["resolve", "factory", "session"]
 
 
@@ -366,7 +356,6 @@ def test_decoder_passes_one_resolved_target_to_factory_and_session(fp16, arch, m
 def test_token_batch_schedule_selection(tiny_bundle, monkeypatch, rows, capacity, max_tokens, error, attempts):
     from types import SimpleNamespace
 
-    from engine.runtime import decoder as decode
     from engine import kernels as prefill_int8
     import tilelang.backend.target as targets
     import tilelang.hexagon.runtime.session as sessions
@@ -374,18 +363,21 @@ def test_token_batch_schedule_selection(tiny_bundle, monkeypatch, rows, capacity
 
     target = SimpleNamespace(attrs={"vtcm-capacity": capacity})
     monkeypatch.setattr(targets, "determine_target", lambda *args, **kwargs: target)
-    monkeypatch.setattr(decode, "make_decode", lambda *args: "decode")
+    monkeypatch.setattr(lfm_q4, "make_decode", lambda *args: "decode")
     monkeypatch.setattr(prefill_int8, "make_prefill", lambda c, shapes, tb, *args, **kwargs: tb)
     observed = []
 
     class ReachedWeightLoad(Exception):
         pass
 
+    opened = Mock()
+
     def session(kernels, **kwargs):
         tb = kernels[-1][0]
         observed.append(tb)
         if tb == 1024 and error:
             raise InternalError(error)
+        return opened
 
     def load(*args):
         raise ReachedWeightLoad
@@ -397,6 +389,44 @@ def test_token_batch_schedule_selection(tiny_bundle, monkeypatch, rows, capacity
     with pytest.raises(expected):
         Decoder(tiny_bundle[-1], prefill_rows=rows, max_tokens=max_tokens, w8a8=True)
     assert observed == attempts
+    if expected is ReachedWeightLoad:
+        opened.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("w8a8", [False, True])
+def test_lfm_q4_argument_binding(tiny_bundle, monkeypatch, w8a8):
+    """Prefill and decode must bind the same persistent state in ABI order."""
+    import tilelang.hexagon.runtime.session as sessions
+
+    c, _, _, path = tiny_bundle
+    session = Mock(kernels=[Mock(), Mock()])
+    session.buffer.side_effect = lambda n: Mock(nbytes=n)
+    monkeypatch.setattr(sessions, "Session", lambda *a, **kw: session)
+    monkeypatch.setattr(sessions, "device_worker_capacity", lambda target: 4)
+    monkeypatch.setattr(lfm_q4, "make_decode", Mock())
+    monkeypatch.setattr(lfm_q4, "make_prefill", Mock())
+    monkeypatch.setattr(lfm_q4.kernels, "make_prefill", Mock())
+    weights = {name: name for name in bundle.read_header(path)["tensors"]}
+    monkeypatch.setattr(bundle, "load", lambda *args: weights)
+    d = Decoder(path, max_pos=256, max_tokens=256, prefill_rows=128, w8a8=w8a8, profile_prefill=w8a8)
+    d.prefill([1, 2])
+    d._decode([3], 2, 1, 1)
+    d.close()
+    decode, prefill = [kernel.call_args.args for kernel in session.kernels]
+    projections = ("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2")
+    assert prefill[:10] == decode[:10] == tuple(k for name in projections for k in (name, name + ".scale"))
+    assert decode[10:12] == ("head", "head.scale")
+    assert prefill[10:17] == decode[12:19] == ("embed", "embed.scale", "op_norm", "ffn_norm", "q_norm", "k_norm", "conv")
+    assert decode[19] == "final_norm"
+    assert prefill[17:22] == decode[20:25]
+    assert decode[22:25] == (d.kv_k, d.kv_v, d.conv_state)
+    assert prefill[22].write.call_args.args[0].tolist() == [[0, 0], [1, 0], [0, 1]]
+    assert tuple(b.nbytes for b in decode[25:29]) == (4 * c.dim, 4 * c.dim, 4 * c.ff, 64)
+    assert decode[29:] == (d.tokens, d.logits, d.scores, d.sampling, 2, 1, 1)
+    if w8a8:
+        assert prefill[23] is d.batch_x and prefill[26] is d.phase_times
+        assert d.phase_times.nbytes == 8 * torch.Size(d.profile_shape).numel()
+    assert prefill[27 if w8a8 else 23 :] == (d.tokens, 0, 2)
 
 
 def _header_of(kind, tiny_bundle):
@@ -459,7 +489,6 @@ def test_w8a8_prefill_workers_default_to_the_dsp_capacity(requested, capacity, e
 
 @pytest.mark.parametrize("requested,capacity", [(None, 6), (None, 4), (3, 4), (6, 4)])
 def test_decoder_builds_the_w8a8_prefill_for_the_device_workers(tiny_bundle, monkeypatch, requested, capacity):
-    from engine.runtime import decoder as decode
     from engine import kernels as prefill_int8
     import tilelang.hexagon.runtime.session as sessions
 
@@ -471,12 +500,12 @@ def test_decoder_builds_the_w8a8_prefill_for_the_device_workers(tiny_bundle, mon
     def session(kernels, **kwargs):
         raise ReachedSession
 
-    monkeypatch.setattr(decode, "make_decode", lambda *args: "decode")
+    monkeypatch.setattr(lfm_q4, "make_decode", lambda *args: "decode")
     monkeypatch.setattr(prefill_int8, "make_prefill", lambda *args, workers, **kwargs: built.append(workers))
     monkeypatch.setattr(sessions, "device_worker_capacity", lambda target: asked.append(target) or capacity)
     monkeypatch.setattr(sessions, "Session", session)
     if requested is not None and requested > capacity:
-        monkeypatch.setattr(decode, "make_decode", lambda *args: pytest.fail("built decode before checking capacity"))
+        monkeypatch.setattr(lfm_q4, "make_decode", lambda *args: pytest.fail("built decode before checking capacity"))
         with pytest.raises(ValueError, match=f"1 to {capacity} workers"):
             Decoder(tiny_bundle[-1], max_pos=256, max_tokens=256, prefill_workers=requested)
         assert built == []

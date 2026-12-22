@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from ..kernels.common import profile_decode as prof
 from ..kernels.qwen3.prefill_w8a8 import schedule
 from ..model.config import Config
 from ..weights.w8a8 import validate_q4
@@ -152,8 +153,7 @@ def normalize_placement(
         raise ValueError(f"--prefill-rows must be auto, none or a positive integer, got {prefill_rows!r}")
     if prefill_workers is not None and (type(prefill_workers) is not int or prefill_workers < 1):
         raise ValueError(f"--workers must be a positive integer, got {prefill_workers!r}")
-    if profile_decode and not tensor_parallel:
-        raise ValueError("--profile-decode requires --tensor-parallel")
+    profile_decode = prof.enabled(profile_decode, tensor_parallel, error="--profile-decode requires --tensor-parallel")
     if not qwen3:
         if streamed or domains is not None or tensor_parallel or overlap:
             raise ValueError("--streamed, --streamed-kv, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4")

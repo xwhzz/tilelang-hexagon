@@ -4,30 +4,13 @@ import math
 
 import torch
 
-from .. import kernels as dispatch
-from ..kernels import make_decode
 from ..kernels.common import profile_decode as prof, kv
-from ..kernels.common.profile_prefill import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
-from ..kernels.common.q4 import NW
-from ..kernels.lfm.decode_q4 import rope_tables
-from ..kernels.lfm.prefill_q4 import make_prefill
+from ..kernels.common.profile_prefill import COUNTERS, PHASES, PROFILE_WORDS
 from ..kernels.qwen3.decode_q4 import gang_workers
 from ..model.config import Config
 from ..weights import bundle
-from . import stages
-from .placement import normalize_placement, prefill_worker_count
-
-# The kernels' parameters from the bundle, in order.
-PREFILL_ARGS = (
-    "conv.in_proj", "conv.in_proj.scale", "attn.qkv", "attn.qkv.scale", "out_proj", "out_proj.scale",
-    "ffn.w13", "ffn.w13.scale", "ffn.w2", "ffn.w2.scale", "embed", "embed.scale",
-    "op_norm", "ffn_norm", "q_norm", "k_norm", "conv",
-)  # fmt: skip
-BUNDLE_ARGS = (
-    "conv.in_proj", "conv.in_proj.scale", "attn.qkv", "attn.qkv.scale", "out_proj", "out_proj.scale",
-    "ffn.w13", "ffn.w13.scale", "ffn.w2", "ffn.w2.scale", "head", "head.scale", "embed", "embed.scale",
-    "op_norm", "ffn_norm", "q_norm", "k_norm", "conv", "final_norm",
-)  # fmt: skip
+from . import lfm_q4, stages
+from .placement import normalize_placement
 
 
 class Decoder:
@@ -108,134 +91,39 @@ class Decoder:
             profile_prefill=profile_prefill,
             profile_decode=profile_decode,
         )
-        self.fp16 = fp16 = not header["quant"]
+        self.fp16 = not header["quant"]
         self.qwen3 = c.model_type == "qwen3"
-        self.tensor_parallel, self.profile_decode = tensor_parallel, profile_decode
-        self.w8a8 = w8a8 = placement.w8a8
-        self.prefill_workers, self.profile_prefill = placement.workers, profile_prefill
-        self.adaptive_prefill, self.prefill_rows = placement.adaptive, placement.rows
+        args = c, header, bundle_path, device_path, max_pos, max_tokens
         if self.qwen3:
-            self.session, self.stages, bufs = stages.open_qwen3(c, header, bundle_path, device_path, max_pos, max_tokens, placement)
-            if w8a8:
+            self.session, self.stages, bufs = stages.open_qwen3(*args, placement)
+            if placement.w8a8:
                 self.prefill_first = len({st.kernel for st in self.stages})
                 # Keep batch_x a view of the last batch for diagnostics.
                 root = bufs["batch_x"]
-                size = self.prefill_rows * c.dim * 4
-                self._batch_slots = [root.at(i, size) for i in range(0, root.nbytes, size)] if overlap else [root]
+                size = placement.rows * c.dim * 4
+                self._batch_slots = [root.at(i, size) for i in range(0, root.nbytes, size)] if placement.overlap else [root]
                 self.batch_x = self._batch_slots[0]
-                self.phase_times = [bufs[st.index, "prefill_times" if tensor_parallel else "times"] for st in self.stages]
-            if profile_decode:
+                key = "prefill_times" if placement.tensor_parallel else "times"
+                self.phase_times = [bufs[st.index, key] for st in self.stages]
+            if placement.profile_decode:
                 self.decode_times = [bufs[st.index, "times"] for st in self.stages]
-            self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
-        elif fp16:
-            self._open_fp16(bundle_path, device_path, placement.processes)
+        elif self.fp16:
+            self.session, self.stages, self.row_major_embedding, bufs = stages.open_fp16(*args, placement.rows, placement.processes)
+            self.embedding = bufs["embed" if self.row_major_embedding else "head"]
         else:
-            self._open_4bit(bundle_path, device_path)
+            self.session, placement, bufs = lfm_q4.open_q4(*args, placement)
+            self._decode_args, self._prefill_args = bufs["decode"], bufs["prefill"]
+            self.kv_k, self.kv_v, self.conv_state = bufs["kv_k"], bufs["kv_v"], bufs["conv_state"]
+            if placement.w8a8:
+                self.batch_x, self.phase_times = bufs["batch_x"], bufs["phase_times"]
+                self.profile_shape = bufs["profile_shape"]
+
+        self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
+        self.tensor_parallel, self.profile_decode = placement.tensor_parallel, placement.profile_decode
+        self.w8a8, self.prefill_workers, self.profile_prefill = placement.w8a8, placement.workers, placement.profile_prefill
+        self.adaptive_prefill, self.prefill_rows = placement.adaptive, placement.rows
         self._chat_backup = None
         self.reset()
-
-    def _open_4bit(self, bundle_path: str, device_path: str | None) -> None:
-        """The 4-bit bundle's session, on one DSP process: LFM2's decode and
-        prefill kernels, and their buffers."""
-        from tilelang.backend.target import determine_target
-        from tilelang.hexagon.runtime.session import Session
-
-        target = determine_target("hexagon", return_object=True)
-
-        c, header, max_pos, max_tokens = self.c, self.header, self.max_pos, self.max_tokens
-        shapes = {k: tuple(v["shape"]) for k, v in header["tensors"].items()}
-        if self.w8a8:
-            from tilelang.hexagon.runtime.session import device_worker_capacity
-
-            # The grid's size is the kernel's: ask the DSP before compiling it.
-            self.prefill_workers = prefill_worker_count(self.prefill_workers, device_worker_capacity(target))
-        kernels = [(make_decode(c, shapes, max_pos, max_tokens), [])]
-        if self.w8a8:
-            from tvm.error import InternalError
-
-            adaptive = self.adaptive_prefill and int(target.attrs.get("vtcm-capacity", 0)) > 0
-            for tb in (1024, 512) if adaptive else (self.prefill_rows,):
-                self.adaptive_prefill = adaptive and tb == 1024
-                kernel = dispatch.make_prefill(
-                    c,
-                    shapes,
-                    tb,
-                    max_pos,
-                    max_tokens,
-                    workers=self.prefill_workers,
-                    profile=self.profile_prefill,
-                    adaptive=self.adaptive_prefill,
-                )
-                try:
-                    self.session = Session([*kernels, (kernel, [])], target=target)
-                except InternalError as error:
-                    # Only the compiler's static capacity check can select the
-                    # smaller automatic schedule. Surface every other failure.
-                    if self.adaptive_prefill and any(
-                        msg in str(error)
-                        for msg in ("simultaneous VTCM arenas", "bytes of VTCM, more than the target's", "A worker's VTCM arena takes")
-                    ):
-                        continue
-                    raise
-                self.prefill_rows = tb
-                break
-        else:
-            if self.prefill_rows:
-                kernel = make_prefill(
-                    c, shapes, self.prefill_rows, max_pos, max_tokens, bundle.has_normal_scales(bundle_path, header), target=target
-                )
-                kernels.append((kernel, []))
-            self.session = Session(kernels, target=target)
-        self.weights = bundle.load(self.session, bundle_path, device_path)
-        La, Lc = len(c.attention_layers), c.layers - len(c.attention_layers)
-        D, F, HD = c.dim, c.ff, c.head_dim
-
-        def resident(data=None, nbytes=None):
-            # Session buffers start zeroed.
-            buf = self.session.buffer(nbytes if data is None else data.numel() * data.element_size())
-            if data is not None:
-                buf.write(data)
-            return buf
-
-        # A step writes its position of the KV cache before it attends, and the
-        # positions past it are masked: zeros, never NaNs, before the first.
-        self.args = [self.weights[n] for n in BUNDLE_ARGS]
-        self.prefill_args = [self.weights[n] for n in PREFILL_ARGS]
-        cos, sin = rope_tables(c, max_pos)
-        kv = La * c.kv_heads * max_pos * HD * 4
-        self.conv_state = resident(nbytes=Lc * 2 * D * 4)
-        sizes = (D * 4, D * 4, F * 4, NW * 4 * 4)
-        self.rope = [resident(cos), resident(sin)]
-        self.kv_k, self.kv_v = resident(nbytes=kv), resident(nbytes=kv)
-        self.scratch = [resident(nbytes=n) for n in sizes]
-        self.tokens = resident(nbytes=max_tokens * 4)
-        # The prefill's table of layers: whether each is attention, and its
-        # index among the layers of its kind.
-        attn = [int(c.is_attention(i)) for i in range(c.layers)]
-        kinds = [[a, sum(attn[:i]) if a else i - sum(attn[:i])] for i, a in enumerate(attn)]
-        self.kinds = resident(torch.tensor(kinds, dtype=torch.int32))
-        self.batch_scratch = []
-        if self.w8a8:
-            tb = self.prefill_rows
-            self.batch_x = resident(nbytes=tb * D * 4)
-            self.profile_shape = (profile_batches(max_tokens, tb, self.adaptive_prefill), c.layers, self.prefill_workers, PROFILE_WORDS)
-            self.phase_times = resident(nbytes=8 * (math.prod(self.profile_shape) if self.profile_prefill else 1))
-            self.batch_scratch = [
-                self.batch_x,
-                resident(nbytes=tb * max(D, F) * 2),
-                resident(nbytes=tb * c.heads * HD * 2),
-                self.phase_times,
-            ]
-        self.logits = resident(nbytes=c.vocab * 4)
-        self.scores = resident(nbytes=max_tokens * 4)
-        self.sampling = resident(nbytes=2 * 4)
-
-    def _open_fp16(self, bundle_path: str, device_path: str | None, processes) -> None:
-        self.session, self.stages, self.row_major_embedding, bufs = stages.open_fp16(
-            self.c, self.header, bundle_path, device_path, self.max_pos, self.max_tokens, self.prefill_rows, processes
-        )
-        self.embedding = bufs["embed" if self.row_major_embedding else "head"]
-        self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
 
     CALL_STEPS = stages.CALL_STEPS
 
@@ -347,19 +235,7 @@ class Decoder:
         if self.fp16 or self.qwen3:
             self._staged_decode_steps(pos0, n, n_forced)
         else:
-            args = [
-                *self.args,
-                *self.rope,
-                self.kv_k,
-                self.kv_v,
-                self.conv_state,
-                *self.scratch,
-                self.tokens,
-                self.logits,
-                self.scores,
-                self.sampling,
-            ]
-            self.session.kernels[0](*args, pos0, n, n_forced)
+            self.session.kernels[0](*self._decode_args, pos0, n, n_forced)
             self.seconds = self.session.last_run_seconds()
 
     def _read_tokens(self, first: int, count: int) -> list:
@@ -418,8 +294,7 @@ class Decoder:
                 self.seconds += seconds
         else:
             self.tokens.write(ids)
-            state = (*self.rope, self.kv_k, self.kv_v, self.conv_state, self.kinds)
-            self.session.kernels[1](*self.prefill_args, *state, *self.batch_scratch, self.tokens, pos0, n)
+            self.session.kernels[1](*self._prefill_args, pos0, n)
             self.seconds = self.session.last_run_seconds()
 
     def decode_profile(self, n):
@@ -429,7 +304,7 @@ class Decoder:
             raise ValueError("decode profiling was disabled")
         if not 0 < n <= self.max_tokens:
             raise ValueError("invalid decode profile length")
-        shape = (n, gang_workers(self.c), len(prof.PHASES), len(prof.FIELDS))
+        shape = prof.shape(n, gang_workers(self.c))
         size = 8 * math.prod(shape)
         return torch.stack([torch.frombuffer(bytearray(buf.read(size)), dtype=torch.int64).view(shape) for buf in self.decode_times])
 

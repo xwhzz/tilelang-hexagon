@@ -5,9 +5,11 @@ from types import SimpleNamespace
 
 from tilelang.hexagon import language as T
 
+from ...weights.q4_layout import BLOCK, GROUP, scale_block
 from .profile_prefill import HIDDEN_PEAK, HIDDEN_SUBMIT, PREPARE, WEIGHT_SUBMIT, finish, start
 
 B = R = 64
+PANELS_PER_BLOCK = BLOCK // B
 ATT = 128
 # Compute nests that spill in the worker's lambda print as functions of their
 # own (hexagon.outline): each then gets its own register allocation.
@@ -57,8 +59,8 @@ def weight_tile(work, offset, K):
     return SimpleNamespace(
         w=workspace_view(work, (B, K), "int8", offset),
         raw=workspace_view(work, (2, B, K), "int4", offset + panel),
-        groups=workspace_view(work, (2, K // 64, B), "float16", offset + 2 * panel),
-        factor=workspace_view(work, (K // 64, B), "int16", offset + 2 * panel + 4 * K),
+        groups=workspace_view(work, (2, *scale_block(K, B)), "float16", offset + 2 * panel),
+        factor=workspace_view(work, scale_block(K, B), "int16", offset + 2 * panel + 4 * K),
     )
 
 
@@ -67,7 +69,10 @@ def fetch_panel(bf, W, S, layer, part, col, tile, slot):
     start(bf, 0)
     block = T.min(T.max(col // B, 0), int(W.shape[2]) // B - 1)
     T.dma_copy(W[layer, part, block * B : (block + 1) * B, :], tile.raw[slot, :, :])
-    T.dma_copy(S[layer, part, block // 2, :, block % 2 * B : (block % 2 + 1) * B], tile.groups[slot, :, :])
+    T.dma_copy(
+        S[layer, part, block // PANELS_PER_BLOCK, :, block % PANELS_PER_BLOCK * B : (block % PANELS_PER_BLOCK + 1) * B],
+        tile.groups[slot, :, :],
+    )
     finish(bf, 0, WEIGHT_SUBMIT)
 
 
@@ -81,7 +86,7 @@ def prepare(bf, tile, slot, weight, scale, bias, shift, K: int, outline: bool = 
     half_max = T.view(maxima, dtype="float16")
     reciprocal = T.alloc_shared((B,), "float32")
     factor = tile.factor
-    for g, j in T.Parallel(K // 64, B):
+    for g, j in T.Parallel(K // GROUP, B):
         magnitude[g, j] = bits[slot, g, j] & T.uint16(0x7FFF)
     T.reduce_max(magnitude, maxima, dim=0)
     den = T.alloc_shared((B,), "float32")
@@ -90,11 +95,11 @@ def prepare(bf, tile, slot, weight, scale, bias, shift, K: int, outline: bool = 
         scale[j] = maximum
         den[j] = T.max(maximum, T.float32(1e-30))
     quant_multipliers(den, reciprocal, 5)
-    for g, j in T.Parallel(K // 64, B):
+    for g, j in T.Parallel(K // GROUP, B):
         v = T.Cast("float32", tile.groups[slot, g, j]) * reciprocal[j]
         factor[g, j] = T.Cast("int16", v + T.Select(v < 0, T.float32(-0.5), T.float32(0.5)))
     for j, k in T.Parallel(B, K, annotations={OUTLINE: 1} if outline else None):
-        weight[j, k] = T.Cast("int8", (T.Cast("int16", tile.raw[slot, j, k]) * factor[k // 64, j] + T.int16(128)) >> 8)
+        weight[j, k] = T.Cast("int8", (T.Cast("int16", tile.raw[slot, j, k]) * factor[k // GROUP, j] + T.int16(128)) >> 8)
     sums = T.alloc_shared((B,), "int32")
     l1 = T.alloc_shared((B,), "int32")
     T.reduce_sum(weight, sums, dim=1)

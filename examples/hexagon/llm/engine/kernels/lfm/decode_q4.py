@@ -28,8 +28,9 @@ import torch
 from tilelang.hexagon import language as T
 
 from ...model.config import Config, is_lfm2
+from ...weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, LFM_PROJECTIONS, scale_shape
 from ..common.norm import rms_norm
-from ..common.q4 import BLOCK, DEPTH, HEAD_BLOCK, NW, residual_block
+from ..common.q4 import DEPTH, NW, residual_block
 from ..common.sampling import add_gumbel
 from ..common.stream import Phase, Projection, Stream, gemv_block, quantize
 
@@ -40,7 +41,7 @@ POS_BLOCK = 64  # KV positions per attention step
 def conv_block(b, rw, rs, k, xq, sa, acc, D: int, bcx, conv_w, state, mix, ci, ch0):
     """in_proj block b: B, C or x (b % 3) of channel block b // 3 from ch0; after
     x, the conv of those channels, its state and the gated output."""
-    gemv_block(xq, sa, rw, rs, k, acc, 0, D, 64, True)
+    gemv_block(xq, sa, rw, rs, k, acc, 0, D, GROUP, True)
     for j in T.Parallel(BLOCK):
         bcx[b % 3, j] = acc[0, j]
     if b % 3 == 2:
@@ -55,7 +56,7 @@ def conv_block(b, rw, rs, k, xq, sa, acc, D: int, bcx, conv_w, state, mix, ci, c
 
 @T.macro
 def store_block(b, rw, rs, k, xq, sa, acc, D: int, dst, off):
-    gemv_block(xq, sa, rw, rs, k, acc, 0, D, 64, True)
+    gemv_block(xq, sa, rw, rs, k, acc, 0, D, GROUP, True)
     for j in T.Parallel(BLOCK):
         dst[0, off + b * BLOCK + j] = acc[0, j]
 
@@ -64,7 +65,7 @@ def store_block(b, rw, rs, k, xq, sa, acc, D: int, dst, off):
 def glu_block(b, rw, rs, k, xq, sa, acc, D: int, ga, ff, row0):
     """w13 block b: w1 (even) or w3 (odd) of hidden block b // 2 from row0;
     after w3, silu(w1 x) * (w3 x)."""
-    gemv_block(xq, sa, rw, rs, k, acc, 0, D, 64, True)
+    gemv_block(xq, sa, rw, rs, k, acc, 0, D, GROUP, True)
     if b % 2 == 0:
         for j in T.Parallel(BLOCK):
             ga[0, j] = acc[0, j]
@@ -158,24 +159,20 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
     QW, KW = H // NW * HD, KVH // NW * HD  # its query and key rows
     group = H // KVH
     eps = c.eps
-    s_in, s_qkv, s_out, s_13, s_2, s_head = (shapes[n] for n in ("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2", "head"))
-
-    def scale_shape(w, block, group_):
-        L_, S_, N_, C_ = w
-        return (L_, S_, N_ // block, C_ // group_, block)
+    s_in, s_qkv, s_out, s_13, s_2, s_head = (shapes[n] for n in (*LFM_PROJECTIONS, "head"))
 
     @T.prim_func
     def decode(
         in_w: T.Tensor(s_in, "int4"),
-        in_s: T.Tensor(scale_shape(s_in, BLOCK, 64), "float16"),
+        in_s: T.Tensor(scale_shape(s_in), "float16"),
         qkv_w: T.Tensor(s_qkv, "int4"),
-        qkv_s: T.Tensor(scale_shape(s_qkv, BLOCK, 64), "float16"),
+        qkv_s: T.Tensor(scale_shape(s_qkv), "float16"),
         out_w: T.Tensor(s_out, "int4"),
-        out_s: T.Tensor(scale_shape(s_out, BLOCK, 64), "float16"),
+        out_s: T.Tensor(scale_shape(s_out), "float16"),
         w13_w: T.Tensor(s_13, "int4"),
-        w13_s: T.Tensor(scale_shape(s_13, BLOCK, 64), "float16"),
+        w13_s: T.Tensor(scale_shape(s_13), "float16"),
         w2_w: T.Tensor(s_2, "int4"),
-        w2_s: T.Tensor(scale_shape(s_2, BLOCK, 64), "float16"),
+        w2_s: T.Tensor(scale_shape(s_2), "float16"),
         head_w: T.Tensor(s_head, "int8"),
         head_s: T.Tensor(scale_shape(s_head, HEAD_BLOCK, D), "float16"),
         embed: T.Tensor((V, D), "int8"),
@@ -204,12 +201,12 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
         n_forced: T.int32,
     ):
         with T.Kernel(NW, num_workers=NW, cooperative=cooperative) as w:
-            p_in = Projection(in_w, in_s, 64, BLOCK)
-            p_qkv = Projection(qkv_w, qkv_s, 64, BLOCK)
-            p_out = Projection(out_w, out_s, 64, BLOCK)
-            p_13 = Projection(w13_w, w13_s, 64, BLOCK)
-            p_2 = Projection(w2_w, w2_s, 64, BLOCK)
-            p_head = Projection(head_w, head_s, D, HEAD_BLOCK, bits=8)
+            p_in = Projection(in_w, in_s)
+            p_qkv = Projection(qkv_w, qkv_s)
+            p_out = Projection(out_w, out_s)
+            p_13 = Projection(w13_w, w13_s)
+            p_2 = Projection(w2_w, w2_s)
+            p_head = Projection.head(head_w, head_s)
 
             xf = T.alloc_fragment((1, D), "float32")
             hf = T.alloc_fragment((1, D), "float32")

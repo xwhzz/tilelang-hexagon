@@ -66,6 +66,16 @@ class Config:
     def is_attention(self, layer: int) -> bool:
         return self.layer_types[layer] != CONV
 
+    def layer_indices(self, layers: range) -> list[tuple[int, int]]:
+        """Per layer, its attention flag and index within that stage's attention or conv stack."""
+        counts = [0, 0]
+        indices = []
+        for layer in layers:
+            attn = int(self.is_attention(layer))
+            indices.append((attn, counts[attn]))
+            counts[attn] += 1
+        return indices
+
     def to_dict(self) -> dict:
         """The config as JSON values, for a bundle's header."""
         d = dict(vars(self))

@@ -3,11 +3,12 @@
 import numpy as np
 
 from ..model.config import Config
+from .q4_layout import GROUP, LFM_PROJECTIONS, PROJECTIONS
 
 # First binary16 input with sigmoid(x) >= 2**-14, just above -log(16383).
 SIGMOID_MIN_INPUT = -9.703125
 
-KINDS = frozenset(("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2"))
+KINDS = frozenset(LFM_PROJECTIONS)
 
 
 def projection_kinds(value):
@@ -24,10 +25,10 @@ def validate_q4(header, config=None):
         config = Config.from_dict(header["config"])
     if config.model_type == "qwen3" and config.tied:
         raise ValueError("tied Qwen3 supports host decode evaluation only. W8A8 requires untied Qwen3")
-    kinds = KINDS - {"conv.in_proj"} if config.model_type == "qwen3" else KINDS
+    kinds = PROJECTIONS if config.model_type == "qwen3" else LFM_PROJECTIONS
     for name in sorted(kinds):
         quant = header["quant"].get(name, {})
-        if (quant.get("bits"), quant.get("group")) != (4, 64):
+        if (quant.get("bits"), quant.get("group")) != (4, GROUP):
             raise ValueError(f"Q4 prefill requires signed int4 with 64-column groups for {name}")
 
 
@@ -69,7 +70,7 @@ def requantize_block(codes, scales, *, token_batch=False):
     den = np.maximum(maximum, np.float32(1e-30))
     reciprocal = quant_multiplier(den, 5) if token_batch else np.float32(4064) / den
     factors = _round_signed(scales * reciprocal).astype(np.int16)
-    groups = np.asarray(codes, dtype=np.int16).reshape(*factors.shape, 64)
+    groups = np.asarray(codes, dtype=np.int16).reshape(*factors.shape, GROUP)
     return ((groups * factors[..., None] + 128) >> 8).astype(np.int8).reshape(codes.shape), maximum[:, 0] * np.float32(8 / 127)
 
 

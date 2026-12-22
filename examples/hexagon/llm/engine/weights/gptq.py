@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import os
 import tempfile
 import time
-from pathlib import Path
 
 import torch
 
 from ..model.config import FULL, Config
 from ..model.reference import LazyWeights, Model, rms_norm, rope
+from ..model.windows import token_windows, tokenize as _tokenize
+from .q4_layout import GROUP
 from .rtn import rtn
 
 
@@ -71,13 +71,6 @@ def _gptq_codes(W, factor, bits, group, blocksize=128):
     return codes, scales
 
 
-def _tokenize(model_dir, text):
-    from tokenizers import Tokenizer
-
-    tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
-    return torch.tensor(tok.encode(Path(text).read_text(), add_special_tokens=False).ids)
-
-
 class _Q4Store:
     """Calibration produces layers, the bundle consumes projections. Spool
     two codes per byte and the fp16 scales. Keep only the index resident."""
@@ -99,12 +92,12 @@ class _Q4Store:
         offset, (rows, cols) = self.index[name]
         self.file.seek(offset)
         packed = torch.empty(rows, cols // 2, dtype=torch.uint8)
-        scales = torch.empty(rows, cols // 64, dtype=torch.float16)
+        scales = torch.empty(rows, cols // GROUP, dtype=torch.float16)
         for tensor in (packed, scales):
             if self.file.readinto(memoryview(tensor.view(torch.uint8).numpy())) != tensor.nbytes:
                 raise EOFError(f"incomplete GPTQ data for {name}")
         codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1)
-        return codes, scales, 4, 64
+        return codes, scales, 4, GROUP
 
 
 class _CalibrationLayer(Model):
@@ -174,16 +167,10 @@ def _quantize_layer(layer, groups, count, bits, group, out, device):
 
 def _calibration_inputs(c, weights, model_dir, text, nsamples, device):
     ids = _tokenize(model_dir, text)
-    step = 1024 if c.bos is None else 1023
-    samples = min(nsamples, len(ids) // step)
-    if samples <= 0:
-        raise ValueError(f"calibration needs at least one window of {step} text tokens")
     model = Model(c, weights)
     hs = []
     qwen = c.model_type == "qwen3"
-    for x in ids[: samples * step].view(samples, step):
-        if c.bos is not None:
-            x = torch.cat([torch.tensor([c.bos]), x])
+    for x in token_windows(ids, c.bos, nsamples, purpose="calibration"):
         h = model.embed(x)
         if qwen:
             # Look up only the sampled rows, with the same RTN as the bundle.
@@ -200,7 +187,7 @@ def calibrate(model_dir: str, text: str, nsamples: int, bits: int, group: int, h
     """
     c = Config.from_hf(model_dir)
     qwen = c.model_type == "qwen3"
-    if qwen and (bits, group, head_bits) != (4, 64, 8):
+    if qwen and (bits, group, head_bits) != (4, GROUP, 8):
         raise ValueError("Qwen3 GPTQ uses --bits 4 --group 64 --head-bits 8")
     weights = LazyWeights(model_dir)
     hs = _calibration_inputs(c, weights, model_dir, text, nsamples, device)
