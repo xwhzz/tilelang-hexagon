@@ -1,10 +1,12 @@
 """Load a bundle and run its prefill and decode kernels in a Session."""
 
 import math
+from collections.abc import Iterable
 
 import torch
 
 from ..kernels.common import profile_decode as prof, kv
+from ..kernels.common.control import MAX_STOPS
 from ..kernels.common.profile_prefill import COUNTERS, PHASES, PROFILE_WORDS
 from ..kernels.qwen3.decode_q4 import gang_workers
 from ..model.config import Config
@@ -51,6 +53,7 @@ class Decoder:
 
     w8a8 = False
     qwen3 = False
+    _streaming = False
 
     def __init__(
         self,
@@ -119,6 +122,8 @@ class Decoder:
                 self.profile_shape = bufs["profile_shape"]
 
         self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
+        if self.qwen3 or self.fp16:
+            self.stops = bufs["stops"]
         self.tensor_parallel, self.profile_decode = placement.tensor_parallel, placement.profile_decode
         self.w8a8, self.prefill_workers, self.profile_prefill = placement.w8a8, placement.workers, placement.profile_prefill
         self.adaptive_prefill, self.prefill_rows = placement.adaptive, placement.rows
@@ -126,6 +131,10 @@ class Decoder:
         self.reset()
 
     CALL_STEPS = stages.CALL_STEPS
+
+    def _check_idle(self):
+        if self._streaming:
+            raise RuntimeError("finish or close the token stream before using the Decoder again")
 
     def _pipeline(self, first: int, args: list, steps: int) -> None:
         self.seconds = stages.run_pipeline(self.session, self.stages, first, args, steps, self.CALL_STEPS)
@@ -143,6 +152,7 @@ class Decoder:
         """For tests: each attention layer's keys and values, in order, at the
         positions of [0, n) its cache holds (kv.kv_positions)."""
 
+        self._check_idle()
         if self.tensor_parallel:
             # Both layouts put the KV head outside all layer and tile axes.
             k, v = (b"".join(st.kv[j].read() for st in self.stages) for j in range(2))
@@ -157,6 +167,7 @@ class Decoder:
     def conv_states(self) -> torch.Tensor:
         """For tests: the conv layers' states [layers, taps - 1, dim], in order."""
 
+        self._check_idle()
         if self.qwen3:
             return torch.empty((0, self.c.conv_taps - 1, self.c.dim))
         parts = []
@@ -197,10 +208,8 @@ class Decoder:
         if seen is not None:
             if len(seen) < len(prompt) and prompt[: len(seen)] == seen:
                 return len(seen)
-            # A decode chunk can consume more than the answer displayed before
-            # EOS. The prompt checkpoint precedes all of that turn's decode
-            # writes. Full attention retains its KV. A ring retains its whole
-            # visible window until enough new positions wrap onto that window.
+            # Re-rendering can change the reply, or a legacy chunk may have
+            # run past EOS. Restore only if the prompt's window is intact.
             pos = self._chat_saved_pos
             if 0 < pos < len(prompt) and prompt[:pos] == seen[:pos]:
                 if self.fp16 and self.c.window:
@@ -215,6 +224,7 @@ class Decoder:
 
     def reset(self) -> None:
         """Forget the context: the conv state starts from zeros."""
+        self._check_idle()
         self._chat_tokens = None
         for state in self._conv_buffers():
             state.write(bytes(state.nbytes))
@@ -226,12 +236,16 @@ class Decoder:
         self._chat_tokens = None
         self.tokens.write(torch.tensor(ids, dtype=torch.int32))
 
-    def _decode(self, tokens: list, pos0: int, n: int, n_forced: int, temperature: float = 0.0, seed: int = 0) -> None:
+    def _prepare_decode(self, tokens, pos0, n, n_forced, temperature, seed):
+        self._check_idle()
         if pos0 < 0 or pos0 + n > self.max_pos or not 1 <= n_forced <= n + 1 <= self.max_tokens:
             raise ValueError("decode exceeds the context or token capacity")
         assert 0 <= seed < 1 << 24
         self._write_tokens(tokens, n_forced)
         self.sampling.write(torch.tensor([1 / temperature if temperature > 0 else 0, seed], dtype=torch.float32))
+
+    def _decode(self, tokens: list, pos0: int, n: int, n_forced: int, temperature: float = 0.0, seed: int = 0) -> None:
+        self._prepare_decode(tokens, pos0, n, n_forced, temperature, seed)
         if self.fp16 or self.qwen3:
             self._staged_decode_steps(pos0, n, n_forced)
         else:
@@ -256,6 +270,7 @@ class Decoder:
     def prefill(self, tokens: list, pos0: int = 0) -> None:
         """Positions pos0 .. pos0 + len(tokens) - 1 from `tokens`: their KV cache
         entries and the conv state they leave, in chunks of prefill_rows."""
+        self._check_idle()
         n, R = len(tokens), self.prefill_rows
         if self.qwen3:
             # A forced prompt needs no extra output slot. The last prediction
@@ -300,6 +315,7 @@ class Decoder:
     def decode_profile(self, n):
         """Last n-step P4 run in pcycles [rank, token, worker, phase, field]."""
 
+        self._check_idle()
         if not self.profile_decode:
             raise ValueError("decode profiling was disabled")
         if not 0 < n <= self.max_tokens:
@@ -311,6 +327,7 @@ class Decoder:
     def prefill_profile(self, n, *, details=False):
         """Phase intervals and optionally their subcounters, by batch, layer and worker."""
 
+        self._check_idle()
         if not self.profile_prefill:
             raise ValueError("phase profiling was disabled")
         rows = 512 if self.adaptive_prefill and n < 1024 else self.prefill_rows
@@ -345,21 +362,62 @@ class Decoder:
         self._decode(tokens, 0, n, n + 1)
         return torch.frombuffer(bytearray(self.scores.read(n * 4)), dtype=torch.float32).tolist()
 
+    def _stream_decode(self, forced, pos0, n_new, temperature, seed, stops):
+        """One token-buffer window. Only the worker uses the Session during dispatch."""
+        from tilelang.hexagon.runtime.session import PipelineEvent, PipelineResult
+
+        n_forced = len(forced)
+        steps = n_forced - 1 + n_new
+        self._prepare_decode(forced, pos0, steps, n_forced, temperature, seed)
+        self.stops.write(torch.tensor(list(stops) + [-1] * (MAX_STOPS - len(stops)), dtype=torch.int32))
+        args = [[*st.decode, pos0, n_forced] for st in self.stages]
+        calls = stages.members(self.session, self.stages, 0, args, 0)
+        control = self.stages[0].control
+        if control is not None:  # one gang, then one member on rank zero
+            calls = [calls]
+        process = self.stops.processes[0]
+        stage = len(calls)
+        calls.append((self.session.kernels[-1], process, [self.tokens, self.stops, self.session.STEP, n_forced, n_new]))
+
+        new = []
+        self._streaming = True
+        try:
+            with stages.stream_pipeline(self.session, calls, steps, control) as events:
+                while isinstance(item := events.get(), PipelineEvent):
+                    expected = n_forced - 1 + len(new)
+                    if item[:4] != (process, expected, stage, 0) or not 0 <= item.value < self.c.vocab:
+                        raise RuntimeError(f"unexpected decode event {item}")
+                    if len(new) >= n_new or (new and new[-1] in stops):
+                        raise RuntimeError("decode continued past the stopping token")
+                    new.append(item.value)
+                    yield [item.value]
+            if isinstance(item, BaseException):
+                raise item
+            expected = PipelineResult(n_forced - 1 + len(new), stopped=True)
+            if item != expected or not new or (len(new) < n_new and new[-1] not in stops):
+                raise RuntimeError(f"inconsistent decode result {item} for {len(new)} predictions")
+            self.seconds = self.session.last_run_seconds()
+            return new, item.steps
+        finally:
+            self._streaming = False
+
     def stream(
         self,
         prompt: list,
         n_new: int,
         temperature: float = 0.0,
         seed: int = 0,
-        chunk: int = 16,
+        chunk: int | None = None,
         timings: list | None = None,
         *,
         reuse: bool = False,
+        stop_tokens: Iterable[int] | None = None,
     ):
-        """The `n_new` tokens after `prompt`, in lists of
-        up to `chunk`: a decode call each, so that a caller can show them as
-        they come. The prefill runs the prompt but its last token, which the
-        decode's first step runs and the LM head reads. `timings`, if given,
+        """Yield up to `n_new` tokens, including the first matching stop ID.
+        Qwen3 and LFM fp16 yield singleton lists. An explicit `chunk`
+        selects host chunks (also LFM2 Q4's default, 16). Exhaust or close
+        the generator before reusing the Decoder. Prefill leaves the last
+        prompt token for the first decode step. `timings`, if given,
         gets (kernel, tokens, seconds on the DSP) for each call. With `reuse`,
         a matching prefix from the previous streamed turn is already on the
         device. By default every prompt starts from an empty context."""
@@ -372,10 +430,16 @@ class Decoder:
             raise ValueError("the number of new tokens must be nonnegative")
         if n_new == 0:
             return
-        if len(prompt) == 0 or chunk < 1 or self.max_tokens < 2:
+        if len(prompt) == 0 or (chunk is not None and (type(chunk) is not int or chunk < 1)) or self.max_tokens < 2:
             raise ValueError("generation needs a prompt, a positive chunk, and token storage for an input and an output")
         if len(prompt) - 1 + n_new > self.max_pos:
             raise ValueError("the prompt and requested decode steps exceed the context")
+        self._check_idle()
+        stops = () if stop_tokens is None else tuple(stop_tokens)
+        if len(stops) > MAX_STOPS or any(type(t) is not int or not 0 <= t < self.c.vocab for t in stops):
+            raise ValueError(f"expected at most {MAX_STOPS} valid stop token IDs")
+        if chunk is None and not (self.fp16 or self.qwen3):
+            chunk = 16
 
         if reuse:
             pos = self._chat_position(prompt)
@@ -423,18 +487,31 @@ class Decoder:
         while done < n_new:
             if reuse and self._chat_tokens is not consumed:
                 raise RuntimeError("Decoder state changed between streamed chunks")
-            k = min(chunk, n_new - done, capacity - len(forced))
-            steps = len(forced) - 1 + k
-            self._decode(forced, pos, steps, len(forced), temperature, seed)
-            new = self._read_tokens(len(forced), k)
+            k = min(n_new - done, capacity - len(forced))
+            if chunk is None:
+                # _write_tokens invalidates the prefix. Only a complete,
+                # verified reply can make it reusable again after a yield.
+                new, steps = yield from self._stream_decode(forced, pos, k, temperature, seed, stops)
+            else:
+                k = min(k, chunk)
+                steps = len(forced) - 1 + k
+                self._decode(forced, pos, steps, len(forced), temperature, seed)
+                new = self._read_tokens(len(forced), k)
             if reuse:
-                # The returned chunk's final prediction has not advanced state.
+                # Even on EOS, the final prediction has not advanced state.
                 consumed.extend(forced)
                 consumed.extend(new[:-1])
                 self._chat_tokens = consumed
             timed("decode", steps)
-            forced, pos, done = new[-1:], pos + steps, done + k
-            yield new
+            forced, pos, done = new[-1:], pos + steps, done + len(new)
+            if chunk is not None:
+                for i, token in enumerate(new):
+                    if token in stops:
+                        yield new[: i + 1]
+                        return
+                yield new
+            elif new[-1] in stops:
+                return
 
     def generate(self, prompt: list, n_new: int, temperature: float = 0.0, seed: int = 0) -> list:
         """The `n_new` tokens after `prompt`, from an empty context: greedy, or
@@ -442,4 +519,5 @@ class Decoder:
         return [t for part in self.stream(prompt, n_new, temperature, seed, chunk=n_new) for t in part]
 
     def close(self) -> None:
+        self._check_idle()
         self.session.close()

@@ -7,15 +7,19 @@ can use the same kernel with different weights and cache buffers.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from itertools import accumulate, combinations, pairwise, product
 from math import prod
+from queue import SimpleQueue
+from threading import Event, Thread
 from typing import TYPE_CHECKING
 
 import torch
 
 from ..kernels.common import profile_decode as prof, kv, rope as rotary
+from ..kernels.common.control import MAX_STOPS, make_control
 from ..kernels.common.profile_prefill import PROFILE_WORDS
 from ..kernels.lfm import decode_fp16 as fp, prefill_fp16
 from ..kernels.qwen3 import decode_q4 as q, prefill_w8a8
@@ -102,6 +106,7 @@ class BufferPlan:
         self.budget = budget
         self.limit = "process VA"
         self.turn_bytes = turn_bytes
+        self.schedule_bytes = 0
         self.grant_limit = None
         self.processes = processes
         self.page_size = page_size
@@ -132,6 +137,14 @@ class BufferPlan:
         if recycle:
             plan.grant_limit = _DEFAULT_IOVA_BUDGET
         return plan
+
+    def add_generation(self, process):
+        from tilelang.hexagon.runtime.session import _SchedulePage
+
+        # Session allocates its page lazily on every PD. Reserve its ID,
+        # address-table entry and bytes even alongside the chat checkpoint.
+        self.schedule_bytes = _SchedulePage.BYTES
+        self.add("stops", MAX_STOPS * 4, [process])
 
     def add(self, key, nbytes: int, processes=None, fill=None, *, stream_stage: int | None = None, writable: bool = False) -> None:
         if key in self.buffers or key in self.views:
@@ -186,13 +199,14 @@ class BufferPlan:
 
         # Views share the agent handle of their root. A turn page consumes
         # one resident address-table slot, but no agent buffer ID.
-        if len(self.buffers) + int(any(self.temporary)) > _MAX_BUFFERS:
+        schedule = int(bool(self.schedule_bytes))
+        if len(self.buffers) + schedule + int(any(self.temporary)) > _MAX_BUFFERS:
             raise ValueError("stage plan exceeds the session buffer limit")
-        handles = [int(bool(self.turn_bytes)) + int(bool(n)) for n in self.temporary]
+        handles = [int(bool(self.turn_bytes)) + schedule + int(bool(n)) for n in self.temporary]
         streamed = self.streamed_budget
         if self.grant_limit is not None and streamed > self.grant_limit:
             raise ValueError(f"streamed window needs {streamed} bytes, domain IOVA grant budget {self.grant_limit} bytes")
-        totals = [self._mapped(n) + self.turn_bytes + streamed for n in self.temporary]
+        totals = [self._mapped(n) + self.turn_bytes + self.schedule_bytes + streamed for n in self.temporary]
         for key, buf in self.buffers.items():
             if not 0 < buf.nbytes < 1 << 31:
                 raise ValueError(f"buffer {key} needs {buf.nbytes} bytes, expected a positive size below 2 GiB")
@@ -227,15 +241,48 @@ class BufferPlan:
         return result
 
 
+def members(session: Session, stages: list[Stage], first: int, args: list, s0: int):
+    calls = []
+    for st, a in zip(stages, args, strict=True):
+        index = st.prefill_kernel if first and st.prefill_kernel is not None else st.kernel
+        k = st.index if index is None else index
+        calls.append((session.kernels[first + k], st.process, [*a, session.STEP + s0]))
+    return calls
+
+
+@contextmanager
+def stream_pipeline(session: Session, calls: list, steps: int, control: DeviceBuffer | None):
+    """Queue token events followed by the final result or dispatch error."""
+    # At most one event per output slot. Never block the RPC drain on
+    # the consumer, especially while close() is waiting for the worker.
+    events = SimpleQueue()
+    cancel = Event()
+
+    def receive(event):
+        if not cancel.is_set():
+            events.put(event)
+        return cancel.is_set()
+
+    def dispatch():
+        try:
+            events.put(session.pipeline(calls, steps, control=control, dynamic=True, on_event=receive))
+        except BaseException as error:
+            events.put(error)
+
+    worker = Thread(target=dispatch, name="hexagon-decode")
+    worker.start()
+    try:
+        yield events
+    finally:
+        cancel.set()
+        worker.join()
+
+
 def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, steps: int, call_steps: int = CALL_STEPS) -> float:
     """Run consecutive steps of a decode or prefill, summing device call times."""
     seconds = 0.0
     for s0 in range(0, steps, call_steps):
-        calls = []
-        for st, a in zip(stages, args, strict=True):
-            index = st.prefill_kernel if first and st.prefill_kernel is not None else st.kernel
-            k = st.index if index is None else index
-            calls.append((session.kernels[first + k], st.process, [*a, session.STEP + s0]))
+        calls = members(session, stages, first, args, s0)
         count = min(call_steps, steps - s0)
         control = stages[0].control
         if first and count > 1 and stages[0].prefill_control is not None:
@@ -331,6 +378,7 @@ def _fp16_buffers(
 ):
     """FP16's resident set and initializers, in the original request order."""
     plan = BufferPlan.for_target(len(stages), arch)
+    plan.add_generation(stages[-1].process)
     D, F, HD = c.dim, c.ff, c.head_dim
 
     def tensor(key, name, processes=None, start=0, count=None):
@@ -418,13 +466,12 @@ def plan_fp16(c: Config, header: dict, max_pos: int, processes, max_tokens: int,
     raise ValueError(f"no FP16 stage placement fits at {max_pos} positions (processes={processes}): {failure}")
 
 
-def _write_embedding(session, process, c, header, embed, head, path, device_path):
+def _write_embedding(session, kernel, process, c, header, embed, head, path, device_path):
     """Convert the tied head on the first process, loading a part at a time
     when that process does not map the head."""
 
     blocks = fp.embedding_blocks(c)
     nbytes = blocks * TILE * c.dim * 2
-    kernel = session.kernels[-1]
     part = session.buffer(nbytes, [process]) if head is None else None
     for first in range(0, c.vocab // TILE, blocks):
         start = first * TILE * c.dim * 2
@@ -468,7 +515,9 @@ def open_fp16(c: Config, header: dict, path: str, device_path: str | None, max_p
             for st in stages
         ]
     if row_major:
+        embedding = len(kernels)
         kernels.append((fp.make_embedding(c), []))
+    kernels.append((make_control(max_tokens, cached_tokens=len(stages) == 1), []))
 
     session = Session(kernels, target=target, processes=plan.processes)
     try:
@@ -476,7 +525,7 @@ def open_fp16(c: Config, header: dict, path: str, device_path: str | None, max_p
         if row_major:
             first = stages[0].process
             head = bufs["head"] if first in plan.buffers["head"].processes else None
-            _write_embedding(session, first, c, header, bufs["embed"], head, path, device_path)
+            _write_embedding(session, session.kernels[embedding], first, c, header, bufs["embed"], head, path, device_path)
         _bind_fp16(c, stages, bufs, row_major, rows)
     except BaseException:
         session.close()
@@ -561,7 +610,7 @@ def _gang_buffers(plan, c, header, max_pos, max_tokens, tensor):
         for key in ("kv_k", "kv_v"):
             plan.add((p, key), c.layers * max_pos * (kv // 2) * 2, [p])
 
-    plan.add("control", Session.control_bytes(1))
+    plan.add("control", Session.control_bytes(2))
     plan.add("tokens", max_tokens * 4)
     plan.add("scores", max_tokens * 4)
     plan.add("sampling", 8)
@@ -591,6 +640,7 @@ def _qwen3_buffers(
     """Pack the read-only stacks separately from each stage's K and V."""
     plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed, streamed_kv=streamed_kv, gang=tensor_parallel)
     first, last = stages[0].process, stages[-1].process
+    plan.add_generation(0 if tensor_parallel else last)
 
     def tensor(name, st=None):
         start, count = (st.layers.start, len(st.layers)) if st else (0, None)
@@ -849,7 +899,10 @@ def open_qwen3(
             st.prefill_kernel = batch_indices[batch_key]
 
     options = {"streamed_budget": plan.streamed_budget} if streamed else {}
-    session = Session.of_lowered(kernels + prefills, dsp_arch=hexagon_arch(target), processes=plan.processes, domains=domains, **options)
+    control = lower_kernels([(make_control(max_tokens), [])], target)
+    session = Session.of_lowered(
+        kernels + prefills + control, dsp_arch=hexagon_arch(target), processes=plan.processes, domains=domains, **options
+    )
     try:
         required = q.gang_workers(c) if tensor_parallel else q.NW
         if rows:

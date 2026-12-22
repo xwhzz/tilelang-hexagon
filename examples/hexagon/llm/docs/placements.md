@@ -29,7 +29,7 @@ A fixed `--processes` count must match the length of the list.
 pass the corresponding keywords to
 [`Decoder`](../engine/runtime/decoder.py), for example `processes=2`,
 `streamed=True`, `streamed_kv=True`, `domains=[3, 4]`, `overlap=True`
-or `tensor_parallel=True`. The domain and streaming options, overlap
+or `tensor_parallel=True`. The domain and weight streaming options, overlap
 and tensor parallelism require an untied Qwen3 Q4 bundle.
 
 ## P1 and P2 on one cDSP
@@ -68,7 +68,7 @@ output rows of each projection, half the KV heads with their query groups,
 and half the vocabulary for embedding and classification. The two ranks
 exchange vectors within each layer. P3 and P4 each require two resident
 processes on domains 3 and 4. They cannot be combined with each other or
-with streaming.
+with weight streaming.
 
 See the [board commands](qwen3.md#board-commands-sa8650-linux-v73)
 and the [gang and ring protocol](../../../../docs/hexagon_backend.md#gang-stages-and-overlapped-steps-on-sa8650).
@@ -84,7 +84,9 @@ allocates resident buffers largest first.
 The Qwen3 and fp16 planners check each candidate split before opening a
 Session. They charge whole 4 KiB pages for the weights, KV, scratch,
 temporary allocations and control pages. Shared buffers count in each
-process that maps them. For streaming, the peak includes the largest
+process that maps them. The plans include the Session's lazy 64 KiB
+dynamic scheduling page on each process and a 32-byte stop table
+on the process running the control stage. For P2, the peak includes the largest
 adjacent pair of stages, including the last-to-first transition.
 
 - Each DSP process has a **3960 MiB** virtual address budget.
@@ -94,7 +96,7 @@ adjacent pair of stages, including the last-to-first transition.
   separately limits outstanding streamed registrations to **3072 MiB**
   per domain by default.
 - On v79, streaming writable KV lowers the **total** mapping budget to
-  **3072 MiB**. For Qwen3-8B at 33024 positions P2 needs 1,300,221,952 resident bytes
+  **3072 MiB**. For Qwen3-8B at 33024 positions P2 budgets 1,300,291,584 resident bytes
   and 1,902,387,200 streamed bytes. Only the latter is the Session's
   `streamed_budget`. Streaming weights alone keeps the 3960 MiB limit.
 
@@ -117,18 +119,50 @@ and the [LFM3 stage splits](lfm3.md#long-contexts).
 - A **pipeline step** covers all stages for one prefill batch or one decode
   token. With 512-row batches, pp1024 takes two steps.
 - An **agent call** sends one [`Session.pipeline` schedule](../../../../docs/hexagon_backend.md#pipeline-steps-and-turns).
-  The Qwen3 runner sends up to 128 steps at once. The agent issues one
+  Ordinary calls send up to 128 steps at once. The agent issues one
   pipeline FastRPC per participating process for the entire schedule.
 
-| One tg128 agent call at 4096 positions | Steps | Kernel invocations | Pipeline FastRPCs |
-|---|---:|---:|---:|
-| P1 or P3, two stages | 128 | 256 | 2 |
-| P2, four stages in one process | 128 | 512 | 1 |
-| P4, two concurrent members of one gang | 128 | 256 | 2 |
+| One tg128 agent call at 4096 positions | Steps | Ordinary invocations | Invocations with token events | Pipeline FastRPCs |
+|---|---:|---:|---:|---:|
+| P1 or P3, two stages | 128 | 256 | 384 | 2 |
+| P2, four stages in one process | 128 | 512 | 640 | 1 |
+| P4, two concurrent members of one gang | 128 | 256 | 384 | 2 |
 
-`engine.runtime.stages.run_pipeline` continues longer runs with `Session.STEP + s0` and
-sums the agent times. `generate.py` normally returns 16 tokens per chunk.
-It prefills all but the last prompt token, then feeds that token to decode.
+`engine.runtime.stages.run_pipeline` continues longer ordinary runs with
+`Session.STEP + s0` and sums the agent times. Prefill, forced scoring and
+the default `bench.py` run use this path.
 
-LFM fp16 also uses the pipeline. [LFM2 Q4](lfm2.md#decode) runs the
-decode loop inside a kernel, so a kernel invocation can cover many tokens.
+## Token streaming
+
+`generate.py` prefills all but the last prompt token, then feeds that
+token to decode. On Qwen3 P1–P4 and LFM fp16, a final control stage
+reads each prediction by DMA, emits a token event and stops on EOS, the
+template's end-of-turn ID or the requested count. Forced prompt tokens
+produce no events. The stage runs on the head's process, or on process
+0 after both P4 members finish. Decode always uses strict turns.
+
+`Decoder.stream(prompt, n_new, stop_tokens=[eos])` yields singleton lists
+including the stopping token. The CLI hides this token. Python callers
+can supply up to eight vocabulary IDs. Omitting them requests exactly
+`n_new` predictions. A dynamic call can fill the available token slots,
+including one input slot for the previous prediction. A longer request
+continues with that prediction in slot zero of the next call.
+
+Finish or close the generator before using the same Decoder again.
+On early close the next callback requests cancellation and the generator
+joins its worker. Already admitted work may finish. The next chat turn
+starts fresh after an interrupted call. With `--chat --reuse-prefix`,
+a completed turn retains the prompt and all predictions except the last,
+which has yet to be fed back. If the template changes the prefix, the
+decoder restores a compatible prompt checkpoint or starts over.
+
+Use `generate.py --chunk 16` or `Decoder.stream(..., chunk=16)` to check
+stop IDs on the host after each chunk. Up to 15 extra steps can run.
+[LFM2 Q4](lfm2.md#decode) keeps this default because its decode loop
+runs inside one kernel. For very long requests, choose a chunk size
+that fits the Session's 600 s call timeout. Token events do not extend it.
+
+`bench.py --stream-decode` measures a fixed number of steps with events
+and no stop IDs on Qwen3 or LFM fp16. Agent time includes the event
+drain and excludes prompt preparation, the host round trip and printing.
+P2's `--streamed` and `--streamed-kv` independently control mappings.

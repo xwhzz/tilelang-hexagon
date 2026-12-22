@@ -33,10 +33,7 @@ pytestmark = [
 ]
 
 
-def _simulate(tmp_path, arch, func, cases, outputs):
-    """Each case is a list of tensor arguments, the last outputs of them read back."""
-    ((name, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagon" + arch})
-    (tmp_path / "kernel.cc").write_text(src)
+def _sim_headers(tmp_path):
     headers = tmp_path / "tl_templates/hexagon"
     headers.mkdir(parents=True)
     (headers / "vtcm.h").write_text("""
@@ -77,6 +74,14 @@ int tl_hexagon_dma_async_wait(tl_hexagon_dma_async_context<D,G>& q, unsigned pen
 #define tl_hexagon_dma_compact_commit tl_hexagon_dma_async_commit
 #define tl_hexagon_dma_compact_wait tl_hexagon_dma_async_wait
 """)
+    return headers
+
+
+def _simulate(tmp_path, arch, func, cases, outputs):
+    """Each case is a list of tensor arguments, the last outputs of them read back."""
+    ((name, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagon" + arch})
+    (tmp_path / "kernel.cc").write_text(src)
+    _sim_headers(tmp_path)
     types = {torch.uint8: "int8_t", torch.int16: "int16_t", torch.float16: "half", torch.float32: "float", torch.int32: "int32_t"}
     args = [f"arg{i}" for i in range(len(cases[0]))]
     call = [f"{a}[0]" if t.ndim == 0 else a for a, t in zip(args, cases[0], strict=True)]

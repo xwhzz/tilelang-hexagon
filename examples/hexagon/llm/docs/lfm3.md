@@ -55,6 +55,12 @@ read from the device's copy in 0.6 s.
     python generate.py lfm3.head /data/local/tmp/lfm3.bundle LFM3-1.7B --prompt "What is 17 times 23?"
     python ppl.py lfm3.head /data/local/tmp/lfm3.bundle LFM3-1.7B --text wikitext2_test.txt --windows 16
 
+`generate.py` streams one token at a time and stops exactly on the
+tokenizer's EOS, the template's end-of-turn ID or `--max-new`.
+Use `--chunk 16` to restore host chunks. For fixed-length tg128 with
+[token events](placements.md#token-streaming), add `--stream-decode` to
+the benchmark command. The measurements below use ordinary decode.
+
 LFM3's chat template opens the reply with a `<think>` section, which the model
 closes before it answers; `--no-think` asks for the answer alone. Greedy, on
 v79:
@@ -234,8 +240,10 @@ through to DDR for the first stage to read.
 
 VTCM and HMX change hands on the DSP at each turn. The agent call
 timeout defaults to 600 s. The [pipeline runner](../engine/runtime/stages.py)
-splits long prompts and generations into calls of at most 128 steps
-(`Decoder.CALL_STEPS`). See the [per-target mapping budgets](placements.md#mapping-budgets).
+splits prefill and ordinary decode into calls of at most 128 steps
+(`Decoder.CALL_STEPS`). Dynamic generation can use all available token
+slots in one call. For long replies approaching the timeout, use
+`--chunk 16`. See the [per-target mapping budgets](placements.md#mapping-budgets).
 
 The v79 table uses one `bench.py` run per entry, timed on the phone
 around the FastRPC calls. Each pp run starts at position 0. Each tg128

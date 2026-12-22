@@ -5,6 +5,7 @@ It needs `tokenizers` and `jinja2`, not transformers: the template renders as
 """
 
 import json
+from functools import cached_property
 from pathlib import Path
 
 import jinja2
@@ -46,15 +47,35 @@ class Text:
             return t["content"] if isinstance(t, dict) else t
 
         self.bos_token = token("bos_token")
-        self.eos = self.tokenizer.token_to_id(token("eos_token"))
+        eos_token = token("eos_token")
+        self.eos = self.tokenizer.token_to_id(eos_token)
 
         def raise_exception(message):
             raise jinja2.TemplateError(message)
 
         env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", Generation])
         env.globals["raise_exception"] = raise_exception
+        env.globals["eos_token"] = eos_token
         env.filters["tojson"] = lambda value, **kw: json.dumps(value, ensure_ascii=False, **kw)
         self.template = env.from_string(template.read_text() if template.exists() else config["chat_template"])
+
+    @cached_property
+    def stop_tokens(self) -> tuple[int, ...]:
+        """EOS and the single special token closing a completed assistant turn."""
+        marker = "AssistantReply"
+        messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": marker}]
+        rendered = self.template.render(messages=messages, add_generation_prompt=False, bos_token=self.bos_token)
+        _, found, suffix = rendered.rpartition(marker)
+        # Only a special marker immediately after the assistant's text is
+        # a stop ID. Never treat ordinary punctuation or a newline as EOS.
+        if found:
+            suffix = suffix.lstrip()
+            for end, token in self.tokenizer.get_added_tokens_decoder().items():
+                if token.special and suffix.startswith(token.content):
+                    if end != self.eos:
+                        return self.eos, end
+                    break
+        return (self.eos,)
 
     def encode(self, text: str) -> list:
         """The ids of `text`, no special tokens added (those it spells stay)."""

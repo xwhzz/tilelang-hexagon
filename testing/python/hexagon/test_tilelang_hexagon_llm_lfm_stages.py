@@ -36,6 +36,8 @@ def test_fp16_stage_plan_includes_placeholders_scratch_and_embedding_part(fp16_b
         (range(2, 3), 2, False, True),
     ]
     b = plan.buffers
+    assert b["stops"].processes == [2] and b["stops"].nbytes == 32
+    assert plan.schedule_bytes == 65536
     assert b["embed"].processes == [0] and b["head"].processes == [2]
     assert b["cos"].processes == b["sin"].processes == [1]
     assert b["xs"].processes is b["x"].processes is None

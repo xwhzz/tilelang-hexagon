@@ -5,6 +5,7 @@ the median of `--runs` runs. A run is timed on the phone around the kernel's
 FastRPC calls (`Decoder.last_run_seconds`). With `--depth D`, each test runs
 after D positions of context, a random prompt prefilled outside its timing
 (llama-bench's -d): tgN @ dD decodes at positions D on.
+Use `--stream-decode` for a dynamic tg run with one event per token.
 
     python bench.py <bundle> <bundle on the device> --pp 512,1024 --tg 128
     python bench.py <bundle> <bundle on the device> --max-pos 36864 --pp 32768 --tg 0
@@ -108,6 +109,7 @@ def main():
     p.add_argument("device_bundle")
     p.add_argument("--pp", type=_lengths, default="512,1024", help="comma-separated prompt lengths")
     p.add_argument("--tg", type=_lengths, default="128", help="comma-separated generation lengths")
+    p.add_argument("--stream-decode", action="store_true", help="measure tg with token events on Qwen3 or LFM fp16")
     p.add_argument("--temperature", type=float, default=0.0, help="sample the generated tokens (0: greedy)")
     p.add_argument("--runs", type=int, default=5)
     p.add_argument("--depth", type=int, default=0, help="positions of context before each test, prefilled untimed")
@@ -122,6 +124,12 @@ def main():
         p.error("--runs must be positive and --depth must be nonnegative")
     if args.profile_decode and not tg:
         p.error("--profile-decode requires a nonzero --tg")
+    if args.stream_decode:
+        if not tg:
+            p.error("--stream-decode requires a nonzero --tg")
+        header = bundle.read_header(args.bundle)
+        if header["quant"] and Config.from_dict(header["config"]).model_type != "qwen3":
+            p.error("--stream-decode requires Qwen3 or LFM fp16")
     if args.profile_prefill and not pp:
         p.error("--profile-prefill requires a nonzero --pp")
     if not pp and not tg:
@@ -187,6 +195,8 @@ def _run(decoder, args, seconds):
         return statistics.median(times), times[-1]
 
     at = f" @ d{depth}" if depth else ""
+    if args.stream_decode:
+        print("tg uses dynamic decode with token events")
 
     print("| test | ms | t/s |\n|---|---:|---:|")
     for n in pp:
@@ -211,8 +221,17 @@ def _run(decoder, args, seconds):
                             continue
                         for w, phases in enumerate(layer):
                             print(b, l, name, w, phases[phase], *counters[b, l, w, phase].tolist())
+
+    def decode(n):
+        if args.stream_decode:
+            # Keep the same untimed depth prefix and never stop tg early.
+            for _ in decoder._stream_decode([start], depth, n, args.temperature, 0, ()):
+                pass
+        else:
+            decoder.run([start], depth, n, 1, args.temperature)
+
     for n in tg:
-        s, _ = measure(lambda n=n: decoder.run([start], depth, n, 1, args.temperature))
+        s, _ = measure(lambda n=n: decode(n))
         print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
         if decoder.profile_decode:
             print_decode_profile(decoder, n)

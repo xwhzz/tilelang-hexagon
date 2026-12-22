@@ -75,8 +75,9 @@ def test_qwen3_tensor_parallel_8b_plan():
     header = _header(c)
     parts, plan = stages.plan_qwen3(c, header, 4096, 2, 4096, domains=[3, 4], tensor_parallel=True)
     assert [(st.process, st.layers) for st in parts] == [(0, range(36)), (1, range(36))]
-    assert plan.streamed_budget == 0 and plan.check()[0] == plan.check()[1] <= stages.PROCESS_BUDGET
-    assert plan.buffers["control"].nbytes == Session.control_bytes(1)
+    assert plan.streamed_budget == 0 and plan.check()[0] == plan.check()[1] + plan.page_size <= stages.PROCESS_BUDGET
+    assert plan.buffers["stops"].processes == [0]
+    assert plan.buffers["control"].nbytes == Session.control_bytes(2)
     for rank in range(2):
         for name in (*qwen.PROJECTIONS, "head"):
             for key in (name, name + ".scale"):
@@ -119,7 +120,8 @@ def test_qwen3_streamed_8b_plan():
     assert [len(st.layers) for st in parts] == [9] * 4 and {st.process for st in parts} == {0}
     assert [k for k, b in plan.buffers.items() if b.streamed] == [(i, "weights") for i in range(4)]
     assert plan.streamed_budget == 2 * plan.buffers[0, "weights"].nbytes
-    assert plan.check() == [plan.streamed_budget + sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)]
+    resident = sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)
+    assert plan.schedule_bytes == 65536 and plan.check() == [plan.streamed_budget + resident + plan.schedule_bytes]
     assert len(plan.buffers) < 256 and sum(b.nbytes for b in plan.buffers.values()) > 4 << 30
     with pytest.raises(ValueError, match="one process"):
         stages.plan_qwen3(c, header, 4096, 2, 4096, streamed=True)
@@ -170,8 +172,8 @@ def test_qwen3_long_streamed_plan(capacity, rows, lengths):
         sizes.append(size)
     assert plan.streamed_budget == max(size + sizes[i - 1] for i, size in enumerate(sizes))
     resident = sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)
-    assert plan.check() == [resident + plan.streamed_budget]
-    assert resident + plan.streamed_budget <= plan.budget
+    assert plan.check() == [resident + plan.streamed_budget + plan.schedule_bytes]
+    assert resident + plan.streamed_budget + plan.schedule_bytes <= plan.budget
 
 
 @pytest.mark.parametrize(
@@ -213,7 +215,7 @@ def test_8b_budget_changes_cut_before_open(arch, resident, streamed):
     assert not plan.buffers[0, "kv_k"].streamed  # try finer cuts before streaming KV
     assert plan.turn_bytes == (4096 if arch == "v73" else 0)
     pinned = sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)
-    assert plan.check() == [pinned + plan.streamed_budget + plan.turn_bytes]
+    assert plan.check() == [pinned + plan.streamed_budget + plan.turn_bytes + plan.schedule_bytes]
 
 
 def test_qwen3_forced_streamed_kv_budget():

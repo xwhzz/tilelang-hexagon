@@ -68,10 +68,17 @@ class HostSession(runtime.Session):
             f.seek(start)
             return f.readinto(memoryview(self.storage[bid])[offset : offset + nbytes])
 
-    def pipeline(self, calls, steps):
+    def pipeline(self, calls, steps, *, dynamic=False, on_event=None, control=None):
         _, groups, _ = self._pipeline_plan(calls)
         for p, local in groups.items():
             runtime._stage_schedule(p, local, steps, self.streamed_budget)
+        assert control is None
+        if dynamic:
+            *calls, (kernel, process, args) = calls
+            assert kernel is self.kernels[-1] and process == calls[-1][1]
+            output, stops, offset, n_forced, n_new = args
+            assert output is calls[-1][2][-9] and stops.processes == (process,) and offset.first == 0
+            stop_ids = struct.unpack("8i", stops.read())
         self.calls.append((calls[0][2][-1].first, steps))
         for s in range(steps):
             for i, (_, _, args) in enumerate(calls):
@@ -88,12 +95,18 @@ class HostSession(runtime.Session):
                     scores.write(struct.pack("f", -value), 4 * t)
                 elif t + 1 < tokens.nbytes // 4:
                     tokens.write(struct.pack("i", value % 1409), 4 * (t + 1))
+            if dynamic and s + 1 >= n_forced:
+                token = struct.unpack("i", output.read(4, 4 * (s + 1)))[0]
+                on_event(runtime.PipelineEvent(process, s, len(calls), 0, token))
+                if token in stop_ids or s + 2 == n_forced + n_new:
+                    return runtime.PipelineResult(s + 1, True)
 
     def last_run_seconds(self):
         return 0.25
 
     def close(self):
         self._closed = True
+        self.storage.clear()
 
 
 @pytest.fixture
@@ -152,9 +165,15 @@ def test_qwen3_bindings_and_feedback(model, options, host_session, tmp_path):
         assert d.score([5, 8, 1]) == [-8.0, -12.0]
         d.prefill(ids + [0] * (300 - len(ids)))
         assert d.last_run_seconds() == 0.75
-        answer = next(d.stream([5, 8, 1], 4, reuse=True))
+        answer = next(d.stream([5, 8, 1], 4, chunk=4, reuse=True))
         changed = [5, 8, 1, answer[0], 91]
-        assert next(d.stream(changed, 2, reuse=True)) == d.generate(changed, 2)
+        assert [t for part in d.stream(changed, 2, reuse=True) for t in part] == d.generate(changed, 2)
+        expected = d.generate([5, 8, 1], 254)
+        assert list(d.stream([5, 8, 1], 254)) == [[t] for t in expected]
+        assert d.session.calls[-1] == (0, 256)
+        timings = []
+        assert list(d.stream([5, 8, 1], 254, stop_tokens=[8, 1, expected[0]], timings=timings)) == [[expected[0]]]
+        assert timings == [("decode", 3, 0.25)]
         assert d._chat_backup is None and d.conv_states().numel() == 0
         with pytest.raises(ValueError, match="forced token"):
             d.generate([d.c.vocab], 1)
@@ -168,10 +187,10 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
     d = Decoder(model, model if device_file else None, max_pos=512, max_tokens=300, tensor_parallel=True, prefill_rows=None)
     try:
         assert d.prefill_rows is None and not d.w8a8
-        assert d.session.domains == (3, 4) and len(d.session.kernels) == 1
+        assert d.session.domains == (3, 4) and len(d.session.kernels) == 2
         assert d.logits.nbytes == d.c.vocab * 4
         control = d.stages[0].control
-        assert control.offset == 0 and control.nbytes == runtime.Session.control_bytes(1)
+        assert control.offset == 0 and control.nbytes == runtime.Session.control_bytes(2)
         assert len(d.stages) == 2
         for rank, st in enumerate(d.stages):
             assert st.first and st.last and st.layers == range(3) and st.kernel == 0
@@ -200,19 +219,27 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
                         data = torch.cat(halves, dim=2).numpy().tobytes()
                     assert args[key].read() == data, key
 
-        def gang(calls, steps, *, control):
+        def gang(calls, steps, *, control, dynamic=False, on_event=None):
             records, groups, depths = d.session._pipeline_plan(calls)
-            assert depths == [0] and [(r.index, r.process) for r in records] == [(0, 0), (0, 1)]
+            assert depths == ([0, 0] if dynamic else [0])
+            assert [(r.index, r.process) for r in records] == [(0, 0), (0, 1)] + ([(1, 0)] if dynamic else [])
             assert control is d.stages[0].control
             for p, local in groups.items():
                 runtime._stage_schedule(p, local, steps, 0)
             assert calls[0][0][2][-1].first == calls[0][1][2][-1].first
             d.session.calls.append((calls[0][0][2][-1].first, steps))
+            if dynamic:
+                assert calls[1][:2] == (d.session.kernels[-1], 0)
+                assert calls[1][2][:2] == [d.tokens, d.stops]
+                on_event(runtime.PipelineEvent(0, 0, 1, 0, 17))
+                return runtime.PipelineResult(1, True)
 
         d.session.pipeline = gang
         d.prefill([7] * 257)
         assert d.session.calls == [(0, 128), (128, 128), (256, 1)]
         assert d.last_run_seconds() == 0.75
+        assert list(d.stream([7], 257, stop_tokens=[17])) == [[17]]
+        assert d.session.calls[-1] == (0, 257)
         for p, st in enumerate(d.stages):
             for buf in st.kv:
                 buf.write(struct.pack("e", p) * (buf.nbytes // 2))
@@ -233,7 +260,7 @@ def test_qwen3_tensor_parallel_prefill_binding(model, host_session, capsys):
     d = Decoder(model, max_pos=1536, max_tokens=1536, tensor_parallel=True, profile_decode=True, profile_prefill=True)
     try:
         assert d.session.domains == (3, 4) and d.prefill_rows == 512 and d.prefill_workers == 4
-        assert len(d.session.kernels) == 2 and d.prefill_first == 1
+        assert len(d.session.kernels) == 3 and d.prefill_first == 1
         shared = (*qwen.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v")
         page = d.stages[0].control
         for rank, st in enumerate(d.stages):
@@ -371,6 +398,22 @@ def test_qwen3_overlap_binding(model, host_session):
         assert d.batch_x.offset == 0 and seen[-1] == (0, 1, [0, 0])
         d.run([7], 128, 3, 1)
         assert seen[-1] == (0, 3, [0, 0])
+
+        # Generation keeps the ring for prefill only. Stop on the head's
+        # process in a third, strict stage, even with two cDSPs.
+        def schedule(calls, steps, *, control=None, dynamic=False, on_event=None):
+            if not dynamic:
+                return record(calls, steps, control=control)
+            records, _, depths = d.session._pipeline_plan(calls)
+            assert control is None and depths == [0, 0, 0]
+            assert [(r.index, r.process) for r in records] == [(0, 0), (1, 1), (2, 1)]
+            assert calls[-1][2][:2] == [d.tokens, d.stops]
+            on_event(runtime.PipelineEvent(1, 0, 2, 0, 8))
+            return runtime.PipelineResult(1, True)
+
+        d.session.pipeline = schedule
+        assert list(d.stream([7] * 257, 4, stop_tokens=[8])) == [[8]]
+        assert seen[-1] == (0, 2, [2, 0])
     finally:
         d.close()
 
@@ -549,7 +592,7 @@ def test_qwen3_prefill_defaults(model, host_session, monkeypatch, arch, kwargs, 
         assert (d.prefill_rows, d.prefill_workers) == (rows, workers)
         assert d.w8a8 == (rows is not None)
         assert not d.adaptive_prefill
-        assert len(d.session.kernels) == (2 if rows else 1)
+        assert len(d.session.kernels) == (3 if rows else 2)
     finally:
         d.close()
 
@@ -740,13 +783,14 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
     decoder.c.bos, decoder.c.vocab = None, 1409
     decoder.last_run_seconds.return_value = 0.25
     make = Mock(return_value=decoder)
-    text = Mock(eos=7)
+    text = Mock(eos=7, stop_tokens=(7, 19))
     text.chat.return_value = [13, 27]
     text.decode.return_value = "answer"
 
-    def stream(prompt, n, temperature, seed, *, timings, reuse):
+    def stream(prompt, n, temperature, seed, *, chunk, timings, reuse, stop_tokens):
+        assert stop_tokens == (7, 19)
         timings.append(("decode", 3, 0.25))
-        yield [17, 18]
+        yield [17, 18, 19]
 
     decoder.stream.side_effect = stream
     monkeypatch.setattr(generate, "Decoder", make)
@@ -849,9 +893,9 @@ def _device_result(path, **options):
         assert d.generate(prompt, 8, 1.0, 37) == sampled
         assert d.generate(prompt, 8) == ids[len(prompt) :]
         assert d.score(prompt) == scores
-        chunk = next(d.stream(prompt, 4, reuse=True))
+        chunk = next(d.stream(prompt, 4, chunk=4, reuse=True))
         followup = prompt + [chunk[0], 73, 81]
-        assert next(d.stream(followup, 3, reuse=True)) == d.generate(followup, 3)
+        assert [t for part in d.stream(followup, 3, reuse=True) for t in part] == d.generate(followup, 3)
         return ids, sampled, scores, [logits, *cache]
     finally:
         d.close()

@@ -117,3 +117,75 @@ def test_bench_reports_the_prefill_it_runs(w8a8, fp16, rows, workers, expected):
 
     decoder = SimpleNamespace(w8a8=w8a8, fp16=fp16, prefill_rows=rows, prefill_workers=workers)
     assert bench.prefill_name(decoder).startswith(expected)
+
+
+@pytest.mark.parametrize("end,expected", [("<eos>", (0,)), ("<turn>", (0, 1))])
+def test_template_stop_ids(tmp_path, end, expected):
+    import json
+
+    from tokenizers import Tokenizer, models
+    from engine.model.text import Text
+
+    tokenizer = Tokenizer(models.WordLevel({"<eos>": 0, "<turn>": 1}))
+    tokenizer.add_special_tokens(["<eos>", "<turn>"])
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"eos_token": {"content": "<eos>"}}))
+    (tmp_path / "chat_template.jinja").write_text("{{ messages[-1].content }}" + end + "\n")
+    assert Text(tmp_path).stop_tokens == expected
+
+
+@pytest.mark.parametrize("chunk", [None, 16])
+def test_reply_stops_and_drains(monkeypatch, capsys, chunk):
+    import generate
+
+    completed = []
+
+    def stream(*args, stop_tokens, timings, **options):
+        assert options["chunk"] == chunk and stop_tokens == (5, 8)
+        if chunk:
+            yield [1, 8]
+        else:
+            yield [1]
+            assert capsys.readouterr().out.endswith("a")
+            yield [8]
+        completed.append(True)
+        timings.append(("decode", chunk or 2, 0.25))
+
+    text = SimpleNamespace(chat=lambda messages: [4], decode=lambda ids: "".join("a" if t == 1 else "!" for t in ids), stop_tokens=(5, 8))
+    monkeypatch.setattr(generate, "Decoder", lambda *_, **kw: SimpleNamespace(stream=stream, close=lambda: None))
+    monkeypatch.setattr(generate, "Text", lambda *_: text)
+    args = ["generate", "host", "device", "ckpt", "--show-ids", "--prompt", "hi"]
+    monkeypatch.setattr(sys, "argv", args + (["--chunk", str(chunk)] if chunk else []))
+    generate.main()
+    output = capsys.readouterr().out
+    assert completed and "reply IDs [1]" in output and f"decode {chunk or 2} steps" in output and "!" not in output
+
+
+def test_bench_stream_decode_preserves_untimed_depth(monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    import bench
+
+    decoder = Mock(qwen3=False, fp16=True, prefill_rows=256, w8a8=False, stages=[], profile_decode=False)
+    decoder.c.bos, decoder.c.vocab = 1, 2048
+    decoder._stream_decode.return_value = iter([[3], [4]])
+    decoder.last_run_seconds.return_value = 0.25
+    monkeypatch.setattr(bench.bundle, "read_header", lambda path: {"quant": {}})
+    monkeypatch.setattr(bench, "Decoder", lambda *_, **kw: decoder)
+    args = ["bench", "host", "device", "--pp", "0", "--depth", "9", "--tg", "2", "--runs", "1", "--stream-decode"]
+    monkeypatch.setattr(sys, "argv", args)
+    bench.main()
+    assert len(decoder.prefill.call_args.args[0]) == 9
+    decoder._stream_decode.assert_called_once_with([1], 9, 2, 0.0, 0, ())
+    decoder.run.assert_not_called()
+    assert "tg2 @ d9 | 250.0 | 8.0" in capsys.readouterr().out
+
+
+def test_bench_rejects_dynamic_lfm_q4(tiny_bundle, monkeypatch, capsys):
+    import bench
+
+    monkeypatch.setattr(bench, "Decoder", lambda *a, **kw: pytest.fail("opened decoder"))
+    monkeypatch.setattr(sys, "argv", ["bench", tiny_bundle[-1], "device", "--stream-decode"])
+    with pytest.raises(SystemExit):
+        bench.main()
+    assert "--stream-decode requires Qwen3 or LFM fp16" in capsys.readouterr().err

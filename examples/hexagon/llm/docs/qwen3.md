@@ -119,6 +119,15 @@ first command and the matching header and phone copy for the second.
 
 ## Phone commands (Android, v79)
 
+On P1–P4, `generate.py` prints the reply as tokens arrive. Decode stops
+on the tokenizer's EOS, the template's end-of-turn token (normally the
+same `<|im_end|>` on Qwen3) or `--max-new`. Add `--chunk 16` to compare
+with host chunks. The summary counts completed decode steps, including
+the stop token, which is omitted from `--show-ids` reply IDs.
+For tg128 with [token events](placements.md#token-streaming), add
+`--stream-decode` to a benchmark command. `--streamed` selects P2
+independently of how tokens are delivered.
+
 Use domain 3 and run one command at a time. Set `B`, `H` and `MODEL`
 as above. The first run builds and deploys the kernels
 and can take several minutes.
