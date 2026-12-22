@@ -67,6 +67,10 @@ class BufferPlan:
     nbytes: int  # for buffers
     storage_axes: tuple[int, ...] | None = ()  # outermost to innermost for dense buffers, None otherwise
 
+    @property
+    def is_integer_scalar(self) -> bool:
+        return self.is_scalar and self.ctype in ("int32_t", "uint32_t")
+
     def scalar_word(self, value) -> int:
         """Encode a by-value argument in the signed FastRPC wire word."""
         if self.ctype == "int32_t":

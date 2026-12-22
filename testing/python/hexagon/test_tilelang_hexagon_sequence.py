@@ -878,7 +878,7 @@ def test_gang_rejects_invalid_schedules_before_launch(agent):
     for invalid in ([], [a, a], [a, c], [a, b, c]):
         with pytest.raises(ValueError, match="gang"):
             agent.pipeline([invalid], 1)
-    for depth in (0, -1, True, 2**31, 1.5):
+    for depth in (-1, True, 2**31, 1.5):
         with pytest.raises(ValueError, match="ring_depth"):
             agent.pipeline([agent.Stage(a, depth), b], 2)
     for invalid in ([agent.Stage(a, 2)], [agent.Stage(a, 2), b, a], [agent.Stage(a, 2), c]):
@@ -889,6 +889,9 @@ def test_gang_rejects_invalid_schedules_before_launch(agent):
             agent.pipeline([[a, b]], 1, control=page)
     with pytest.raises(ValueError, match="control"):
         agent.pipeline([a, b], 1, control=buf)
+    control = agent.buffer(4096)
+    with pytest.raises(ValueError, match="separate from control"):
+        agent.pipeline([agent.Stage([a, b], when=agent.Word(control, 0))], 1, control=control)
     for size in (0, True, 2.5, 1025):
         with pytest.raises(ValueError):
             agent.control_bytes(size)

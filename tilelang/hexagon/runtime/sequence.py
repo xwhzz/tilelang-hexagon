@@ -177,13 +177,13 @@ def agent_source(iface, kernels):
     offsets, params, cursor = [], [], 0
     for _, _, plans in kernels:
         offsets.append(f"{{{cursor}, {len(plans)}}}")
-        params.extend(f"{{{int(plan.is_scalar)}, {plan.nbytes}u}}" for plan in plans)
+        params.extend(f"{{{int(plan.is_scalar)}, {int(plan.is_integer_scalar)}, {plan.nbytes}u}}" for plan in plans)
         cursor += len(plans)
     metadata = (
         f"#define TL_SEQ_MAX_OPS {MAX_OPERATIONS}u\n#define TL_SEQ_MAX_BYTES {MAX_BYTES}u\n"
         f"#define TL_SEQ_KERNELS {len(kernels)}u\n"
         "static const struct { uint32_t first, count; } tl_seq_kernels[] = {" + ",".join(offsets or ["{0,0}"]) + "};\n"
-        "static const struct { uint32_t scalar; uint64_t bytes; } tl_seq_params[] = {" + ",".join(params or ["{0,0}"]) + "};\n"
+        "static const struct { uint32_t scalar, integer; uint64_t bytes; } tl_seq_params[] = {" + ",".join(params or ["{0,0,0}"]) + "};\n"
     )
     return metadata + _AGENT_SOURCE.replace("TL_IFACE", iface)
 

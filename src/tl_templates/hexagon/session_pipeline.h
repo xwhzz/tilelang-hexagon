@@ -95,14 +95,52 @@ static bool tl_stream_drop(tl_stream_buffer &b,
   return ok;
 }
 
-// A stage starts with its global turn index, kernel index and argument count.
-// The following triples use fds, never VAs from a previous mapping.
+// A stage starts with its global turn index, kernel index and triple count.
+// A final guard triple, if present, is not a kernel parameter.
 struct tl_stage {
   const int32_t *words;
   int index() const { return words[0]; }
   int kernel() const { return words[1]; }
   int count() const { return words[2]; }
   const int32_t *arg(int i) const { return words + 3 + 3 * i; }
+  bool guarded() const {
+    if (!count())
+      return false;
+    int kind = arg(count() - 1)[0];
+    return kind == TL_WHEN || kind == TL_UNLESS;
+  }
+
+  // Snapshot every indirect scalar before admission and before the mapper
+  // can start. Debug events follow guard, then parameter order even on skip.
+  tl_gang::result read_words(void **args, int &arity, bool &skip,
+                             bool debug) const {
+    auto read = [&](const int32_t *ref, int32_t tag, int32_t &value) {
+      uint8_t *base = tl_session_address(ref[1]);
+      if (!base)
+        return tl_gang::invalid;
+      value = (int32_t)tl_gang::load((tl_gang::page)(base + ref[2]));
+      if (debug && tl_sched_emit(tag, value))
+        return tl_sched::active.status;
+      return tl_gang::ok;
+    };
+    int32_t value;
+    if (guarded()) {
+      const auto *guard = arg(--arity);
+      auto rc = read(guard, TL_GUARD_TAG, value);
+      if (rc != tl_gang::ok)
+        return rc;
+      skip = (guard[0] == TL_WHEN) ? !value : !!value;
+    }
+    for (int i = 0; i < arity; ++i) {
+      if (arg(i)[0] != TL_WORD)
+        continue;
+      auto rc = read(arg(i), TL_WORD_TAG, value);
+      if (rc != tl_gang::ok)
+        return rc;
+      args[i] = (void *)(intptr_t)value;
+    }
+    return tl_gang::ok;
+  }
   bool uses(int fd) const {
     if (words)
       for (int i = 0; i < count(); ++i)
@@ -187,7 +225,10 @@ struct tl_stage_maps {
       auto &b = tl_stream_buffers[i];
       if (!b.base)
         continue;
-      if (next.uses(b.fd) && !(b.writable && handoff.uses(b.fd))) {
+      // Skipping makes no new writes. An earlier use retained across the
+      // skip can still require a flush at a process boundary.
+      if (next.uses(b.fd) && !(b.writable && (current.words || b.retained) &&
+                               handoff.uses(b.fd))) {
         // A speculative map of next has not been used by current.
         if (b.writable && current.uses(b.fd))
           b.retained = true;
@@ -273,11 +314,11 @@ struct tl_stage_mapper {
 };
 
 static AEEResult tl_stage_run(tl_stage stage, tl_stage next, uint32_t step,
-                              tl_stage_mapper &mapper, bool prefetch) {
+                              tl_stage_mapper &mapper, bool prefetch,
+                              void **args, int arity) {
   if (!mapper.maps.acquire(stage))
     return AEE_EFAILED;
-  void *args[TL_STAGE_PARAMS];
-  for (int i = 0; i < stage.count(); ++i) {
+  for (int i = 0; i < arity; ++i) {
     const int32_t *arg = stage.arg(i);
     int kind = arg[0], value = arg[1];
     if (kind == TL_STREAMED || kind == TL_RESIDENT) {
@@ -290,6 +331,8 @@ static AEEResult tl_stage_run(tl_stage stage, tl_stage next, uint32_t step,
       args[i] = (void *)(uintptr_t)((uint32_t)value + step);
     } else if (kind == TL_SCALAR) {
       args[i] = (void *)(intptr_t)value;
+    } else if (kind == TL_WORD && tl_sched::active.base) {
+      continue; // Already in args from the decision point.
     } else {
       return AEE_EBADPARM;
     }
@@ -412,13 +455,16 @@ struct tl_stage_edges {
           return rc;
       }
     }
-    if (stop.decide(s))
-      return stopped;
+    return stop.decide(s) ? stopped : ok;
+  }
+
+  tl_gang::result admit(tl_sched::stop_check stop, unsigned s) const {
+    using namespace tl_gang;
     if (mask[s] == 3) {
       // A gang spans both domains. Reset each member's own epoch before
       // announcing arrival. The preceding gang joined before this reset.
       publish(line(control, 2 + rank), 0);
-      uint32_t ticket = k * total + s + 1;
+      uint32_t ticket = stop.step * total + s + 1;
       publish(line(control, 4 + rank), ticket);
       auto rc = tl_gang::wait(control, line(control, 5 - rank), ticket, stop);
       if (rc != ok)
@@ -436,9 +482,10 @@ struct tl_stage_edges {
     return rc == tl_gang::expired ? TL_STAGE_TIMEOUT : AEE_EFAILED;
   }
 
-  AEEResult finish(uint32_t k, unsigned s, AEEResult rc) const {
+  AEEResult finish(uint32_t k, unsigned s, AEEResult rc, bool skipped) const {
     using namespace tl_gang;
-    if (mask[s] == 3) {
+    bool join = !skipped && mask[s] == 3;
+    if (join) {
       if (!rc)
         rc = status(active.status);
       active = {};
@@ -448,7 +495,7 @@ struct tl_stage_edges {
       return rc;
     }
     publish(done(s, rank), k + 1);
-    if (mask[s] == 3)
+    if (join)
       return status(tl_gang::wait(control, done(s, 1 - rank), k + 1));
     return AEE_SUCCESS;
   }
@@ -513,12 +560,24 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
     }
     schedule += 2 * total;
   }
+  bool indirect = false;
   int last = -1;
   for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
     if (end - s.words < 3 || s.index() <= last || s.index() >= total ||
-        s.kernel() < 0 || s.count() < 0 || s.count() > TL_STAGE_PARAMS ||
-        s.count() > (end - s.words - 3) / 3)
+        s.kernel() < 0 || s.count() < 0 ||
+        s.count() > (end - s.words - 3) / 3 ||
+        (s.count() > TL_STAGE_PARAMS &&
+         (!dynamic || s.count() != TL_STAGE_PARAMS + 1 || !s.guarded())))
       return AEE_EBADPARM;
+    for (int i = 0; dynamic && i < s.count(); ++i) {
+      const auto *arg = s.arg(i);
+      if (arg[0] != TL_WORD && arg[0] != TL_WHEN && arg[0] != TL_UNLESS)
+        continue;
+      if ((arg[0] != TL_WORD && i + 1 != s.count()) || arg[1] < 0 ||
+          arg[2] < 0 || arg[2] % 4)
+        return AEE_EBADPARM;
+      indirect = true;
+    }
     if (advanced && !(edges.mask[s.index()] & (1 << rank)))
       return AEE_EBADPARM;
     last = s.index();
@@ -550,8 +609,6 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       bool prefetch = (flags & 1) && (!dynamic || !ring);
       if (next.words == end)
         next.words = step + 1 < steps ? schedule : nullptr;
-      if (!word)
-        tl_stream_accesses = {ranges, 0, TL_STAGE_PARAMS};
       if (dynamic) {
         // A single PD has no turn page. Its watchdog uses the spare abort
         // line on the schedule page (control + one line for gang waits).
@@ -561,7 +618,29 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
             dynamic, process,    (uint32_t)step, 0, (uint32_t)s.index(),
             control, tl_gang::ok};
       }
-      rc = tl_stage_run(s, next, step, mapper, prefetch);
+      void *args[TL_STAGE_PARAMS];
+      int arity = s.count();
+      bool skip = false;
+      if (indirect) {
+        ready = s.read_words(args, arity, skip, flags & TL_DEBUG_WORDS);
+        if (ready == tl_gang::invalid && word)
+          tl_gang::cancel(word, ready);
+      }
+      if (ready == tl_gang::ok && advanced && !skip)
+        ready = edges.admit(stop, s.index());
+      if (ready != tl_gang::ok) {
+        if (dynamic)
+          tl_sched::active = {};
+        stopped = ready == tl_gang::stopped;
+        if (!stopped)
+          rc = tl_stage_edges::status(ready);
+        break;
+      }
+      if (!skip) {
+        if (!word)
+          tl_stream_accesses = {ranges, 0, TL_STAGE_PARAMS};
+        rc = tl_stage_run(s, next, step, mapper, prefetch, args, arity);
+      }
       if (dynamic) {
         if (!rc)
           rc = tl_stage_edges::status(tl_sched::active.status);
@@ -573,11 +652,12 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       // mapper is idle, including on kernel and speculative map failures.
       // Advanced schedules may have a peer even at the same index.
       bool handoff = advanced || turns.handoff(s, next);
-      if (!maps.retire(rc ? tl_stage{} : next, handoff ? s : tl_stage{}, s,
+      if (!maps.retire(rc ? tl_stage{} : next, handoff ? s : tl_stage{},
+                       skip ? tl_stage{} : s,
                        rc ? tl_stream_access_list{} : accesses))
         rc = AEE_EFAILED;
       if (advanced)
-        rc = edges.finish(step, s.index(), rc);
+        rc = edges.finish(step, s.index(), rc, skip);
       else
         turns.finish(step, s, rc);
       if (rc)

@@ -638,6 +638,67 @@ If a stop skips that step, the scheduler retires the unused mappings
 and drains any pending IOVA releases before returning. Dynamic rings
 always map buffers inline at stage admission.
 
+##### Conditional stages and scalar arguments from device memory
+
+Use `s.Word(buffer, offset)` to read a resident int32 at a stage boundary.
+The byte offset is relative to the buffer view, must be a multiple of four,
+and must leave four bytes in the view. Map the buffer in each process that
+reads it, including both members of a guarded gang. Use a separate buffer
+from `control=`. A streamed buffer has no guaranteed mapping at this point.
+
+For example, let `produce` write `step % 2` at byte 0 and a position at
+byte 8 on every step. The two stages on process 1 alternate. Both receive
+the position through an ordinary `T.int32` parameter.
+
+```python
+state = s.buffer(128, processes=[0, 1])
+flag = s.Word(state, 0)
+position = s.Word(state, 8)
+result = s.pipeline(
+    [
+        (produce, 0, [state, s.STEP]),
+        s.Stage((odd, 1, [out_a, position]), when=flag),
+        s.Stage((even, 1, [out_b, position]), unless=flag),
+    ],
+    steps=32,
+)
+```
+
+`when=` runs the stage on a nonzero value, and `unless=` runs it on
+zero. Choose at most one. The default `ring_depth=0` means the stage
+has no outgoing ring. A guard or word argument enables dynamic
+scheduling. The scheduler checks dependencies, stop and cancellation,
+then invalidates and reads each word before gang admission, mapping or
+dispatch. Word arguments supply the 32-bit pattern to an int32 or uint32
+scalar parameter without changing the kernel signature.
+
+A skipped stage still advances the turn or publishes its completion
+counter. Gang members each evaluate the same guard and both skip the
+rendezvous and join when it is false. A skipped stage starts no mappings
+and dispatches no kernel. An earlier prefetch can already have mapped its
+streamed buffers. Retirement keeps mappings needed by the next local
+stage and releases the rest, respecting writable handoffs.
+
+**Order the writes before the reads.** Kernel writers must use DMA into
+a buffer marked with `T.annotate_dma_only` and finish the DMA before
+publishing completion. Keep the word stable until all readers have consumed
+it. The Session cannot infer which stages write which words.
+
+- In strict order, the writer may be an earlier stage of this step or
+  any stage of an earlier step.
+- With edge dependencies, the writer must be on the reader's predecessor
+  chain.
+- With a ring, use only a predecessor in the same step. A later producer
+  can otherwise overwrite a shared word while a consumer is still reading
+  it. Protect reuse with a dependency or use a depth of one.
+
+To inspect the reads, pass `debug_words=True, on_event=events.append`
+with an empty list `events`. For each stage, each participating process
+emits the raw guard value first, then the indirect scalar values in
+argument order, even on a skip. The reserved event tags are
+`s.GUARD_TAG` (−2147483648) and `s.WORD_TAG` (−2147483647). Compare
+records by step, stage and process to check that gang members agree.
+
 ##### Events and cancellation
 
 Use one worker per process to emit events. Each call to `tl_sched_emit`

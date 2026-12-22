@@ -232,12 +232,25 @@ static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
 // The first stage releases both mappings before the last stage runs.
 // Only cross-step prefetch can bring them back while that stage is active.
 static int tl_session_kernel_1(int32_t *weight, int32_t *out) {
+  if (failure == "guard_keep") {
+    assert(calls % 2 == 1 && (void *)weight == mapped[1] &&
+           (void *)out == mapped[2]);
+    ++calls;
+    return 0;
+  }
   assert(calls == 0 && (void *)weight == mapped[1] && (void *)out == mapped[2]);
   ++calls;
   return 0;
 }
 
 static int tl_session_kernel_2(int32_t step) {
+  if (failure == "guard" || failure == "guard_keep") {
+    assert(step == calls / 2 && resources_live);
+    if (calls % 2)
+      assert(!mapped[1] && !mapped[2]);
+    ++calls;
+    return 0;
+  }
   assert(calls == 1 && step == 0 && resources_live);
   ++calls;
   assert(!tl_sched_stop());
@@ -307,12 +320,23 @@ int main(int argc, char **argv) {
     return 0;
   }
   ranges = failure.find("range") == 0;
-  dynamic = failure.find("stop") == 0;
+  bool guarded = failure == "guard" || failure == "guard_keep";
+  dynamic = failure.find("stop") == 0 || guarded;
   for (int fd = 1; fd <= 3; ++fd)
     assert(tl_stream_register(fd, 256, fd == 2) == 0);
   std::vector<int32_t> schedule;
   bool wrap = failure == "stop_wrap";
-  if (wrap) {
+  if (guarded) {
+    // The false guard on stage 1 is resolved only after stage 0 has
+    // finished prefetching. Stage 2 either needs both maps or neither.
+    schedule = {0,           2, 1, TL_STEP,     0, 0, 1,       1,   3,
+                TL_STREAMED, 1, 0, TL_STREAMED, 2, 0, TL_WHEN, 100, 4};
+    if (failure == "guard_keep")
+      schedule.insert(schedule.end(),
+                      {2, 1, 2, TL_STREAMED, 1, 0, TL_STREAMED, 2, 0});
+    else
+      schedule.insert(schedule.end(), {2, 2, 1, TL_STEP, 0, 0});
+  } else if (wrap) {
     schedule = {0, 1, 2, TL_STREAMED, 1, 0, TL_STREAMED, 2, 0,
                 1, 2, 1, TL_STEP,     0, 0};
   } else {
@@ -337,15 +361,18 @@ int main(int argc, char **argv) {
     if (failure != "iova_timeout")
       service = std::thread(serve);
   }
-  bool single =
-      recycling || failure == "single" || (ranges && failure != "range_peer");
-  int rc = tl_session_stages(schedule.data(), schedule.size(), 2, wrap ? 2 : 5,
+  bool single = guarded || recycling || failure == "single" ||
+                (ranges && failure != "range_peer");
+  int rc = tl_session_stages(schedule.data(), schedule.size(), 2,
+                             guarded ? 3
+                             : wrap  ? 2
+                                     : 5,
                              single ? -1 : 9, failure == "budget" ? 255 : 512,
                              ahead | (failure == "timeout" ? 2 : 0) |
                                  (dynamic ? TL_DYNAMIC : 0) |
                                  (recycling ? TL_RECYCLE_IOVA : 0));
   if (service.joinable()) {
-    if (wrap) {
+    if (wrap || guarded) {
       // The last retirement must already be acknowledged at RPC return.
       auto *line = turn + 128;
       assert(tl_gang::load(line + 64) == tl_gang::load(line));
@@ -369,7 +396,13 @@ int main(int argc, char **argv) {
     return 0;
   }
   assert(!live && peak <= 2 && !resources_live);
-  if (dynamic) {
+  if (guarded) {
+    int expected = ahead || failure == "guard_keep" ? 2 : 0;
+    assert(!rc && calls == 4 && !schedule_page[32]);
+    assert(maps[1] == expected && maps[2] == expected && flushes == expected);
+    assert(speculative == (ahead ? 4 : 0));
+    assert(!recycling || (grants == 2 * expected && grants == drops));
+  } else if (dynamic) {
     assert(schedule_page[32] == 1 && tl_sched_stop() != 0);
     if (wrap) {
       int expected_maps = ahead ? 2 : 1;

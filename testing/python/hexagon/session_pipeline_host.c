@@ -89,7 +89,7 @@ static void *counted_calloc(size_t count, size_t size) {
   return memset(counted_malloc(count * size), 0, count * size);
 }
 static int sync_buffer(int id, uint64_t offset, uint64_t size, int writeback) {
-  assert(id == 2 && !offset && size == 1280 && !writeback);
+  assert(id == 2 && !offset && (size == 1280 || size == 1024) && !writeback);
   assert(!atomic_load(&launched));
   return 0;
 }
@@ -138,6 +138,14 @@ static AEEResult tl_session_x_stages(remote_handle64 h, const int32_t *schedule,
                                      int words, int steps, int total, int fd,
                                      uint32_t budget, int flags) {
   int p = (int)h;
+  if (total == 1) {
+    int32_t expected[] = {101, p, 3, 0, 3, 0, 1, 2, 7, 100, 124, 8, 100, 4};
+    assert(steps == 4 && page_syncs == 2 && fd == 102 &&
+           (flags & TEST_DEBUG_WORDS));
+    assert(words == 14 && !memcmp(schedule, expected, sizeof(expected)));
+    atomic_fetch_add(&launched, 1);
+    return 0;
+  }
   assert(p < 2 && steps == 4 && total == 2 && budget == 4096);
   if (flags & 16) {
     assert(schedule[0] == g_turn_fd && schedule[1] == p);
@@ -347,6 +355,70 @@ static void check_dynamic(void) {
   grouped(TEST_DYNAMIC, 0, 1, 255, 4, 0);
 }
 
+static void check_words(void) {
+  // The old resident and grouped requests cannot contain indirect scalars.
+  g_multiple_domains = 0;
+  int32_t plain[] = {1, 1, 1, 0, 1, 7, 0, 4};
+  int32_t group[] = {1, 1, 1, 4096, 1, 0, 6, 0, 1, 1, 7, 0, 4};
+  sync_calls = page_syncs = replies = allocations = frees = 0;
+  atomic_store(&launched, 0);
+  wire_read = 0;
+  wire_size = sizeof(plain);
+  memcpy(wire, plain, wire_size);
+  assert(serve_pipeline(42, TEST_PIPELINE_OP));
+  wire_read = 0;
+  wire_size = sizeof(group);
+  memcpy(wire, group, wire_size);
+  assert(serve_stages(42, 0));
+  assert(!launched && !sync_calls && !page_syncs && !replies &&
+         allocations == frees);
+
+  // A single guarded gang. Both the scalar and guard ids must resolve to
+  // fd 100 in both PDs before the first RPC starts.
+  g_multiple_domains = 1;
+  g_placement[1].domain = 4;
+  fail_sync = -1;
+  int32_t valid[] = {2,     4,   1,   4096, TEST_DYNAMIC | TEST_DEBUG_WORDS,
+                     60000, 1,   2,   0,    0,
+                     9,     0,   1,   2,    7,
+                     0,     124, 8,   0,    4,
+                     1,     9,   0,   1,    2,
+                     7,     0,   124, 8,    0,
+                     4};
+  // Corrupt one field of the second member (or a gang guard).
+  int32_t faults[][2] = {
+      {23, 0},   {23, 2}, // word for pointer or float
+      {25, 8},   {26, -1}, {26, 1},   {26, 2},  {26, MAX_BUFFERS},
+      {27, -4},  {27, 3},  {27, 128}, {28, 7},  {28, 9},
+      {29, 1},   {30, 8}, // unknown or mismatched guard
+      {17, 9},   {18, 1},  {18, 2},   {19, -4}, {19, 3},
+      {19, 128}, {21, 6}, // missing second guard
+  };
+  int n = sizeof(faults) / sizeof(faults[0]);
+  for (int i = 0; i <= n + 2; ++i) {
+    memcpy(wire, valid, sizeof(valid));
+    wire_size = sizeof(valid);
+    wire_read = 0;
+    sync_calls = page_syncs = replies = allocations = frees = 0;
+    atomic_store(&launched, 0);
+    if (i < n) {
+      wire[faults[i][0]] = faults[i][1];
+      if (faults[i][0] == 21) {
+        wire[24] = 1;
+        wire_size -= 12;
+      }
+    }
+    g_buffers[0].streamed = i == n;
+    g_buffers[0].procs = i == n + 1 ? 1 : 3;
+    int rc = serve_stages(42, 1);
+    assert(allocations == frees);
+    if (i == n + 2)
+      assert(!rc && launched == 2 && framed && !reply_status && done == 4);
+    else
+      assert(rc && !launched && !sync_calls && !page_syncs && !replies);
+  }
+}
+
 int main(int argc, char **argv) {
   // Isolate either fault when checking that an older handler fails this test.
   if (argc == 2) {
@@ -376,6 +448,7 @@ int main(int argc, char **argv) {
   run_case(1, -1, 0, 0, 0, 0);
   run_case(3, -1, 0, 0, 0, 0);
   check_dynamic();
+  check_words();
   puts("generated pipeline cases passed");
   return 0;
 }

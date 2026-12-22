@@ -57,7 +57,10 @@ static uint64_t HAP_perf_get_qtimer_count() {
 alignas(128) static uint32_t page[1024];
 #include <tl_templates/hexagon/schedule.h>
 alignas(128) static uint32_t dynamic_page[tl_sched::bytes / 4];
+alignas(128) static uint32_t state[32];
 static uint8_t *tl_session_address(int fd) {
+  if (fd == 96)
+    return (uint8_t *)state;
   if (fd == 98)
     return (uint8_t *)dynamic_page;
   assert(fd == 99);
@@ -78,7 +81,23 @@ static std::atomic<int> entered[2], progress[2], active[2], slots[2];
 static int data[2];
 static int depth;
 static thread_local int domain;
-enum { gang, produce, consume, before, after, emit, mark, join, tail };
+enum {
+  gang,
+  produce,
+  consume,
+  before,
+  after,
+  emit,
+  toggle,
+  odd,
+  even,
+  never,
+  pair_words,
+  mark,
+  join,
+  tail
+};
+static int action, ran[2][3];
 
 static thread_local int process;
 static int visits[2][3], request[2];
@@ -91,6 +110,30 @@ static int tl_session_dispatch_run(int kernel, void **args) {
   assert(active[d].fetch_add(1) == 0); // two PDs on one DSP must never overlap
   int status = 0;
   switch (kernel) {
+  case toggle:
+    assert(ran[process][0]++ == k);
+    tl_gang::publish(state, k % 2 ? -3 : 0);
+    tl_gang::publish(state + 2, -11 - k);
+    if (k == 4 && action == 1)
+      assert(!tl_sched_stop());
+    if (k == 4 && action == 2)
+      tl_gang::publish(tl_gang::line(dynamic_page, tl_sched::cancel), 1);
+    break;
+  case odd:
+  case even:
+    assert((kernel == odd) == (k % 2 == 1));
+    assert((intptr_t)args[1] == -11 - k);
+    ++ran[process][kernel == odd ? 1 : 2];
+    if (tl_gang::active.control)
+      assert(!tl_gang_barrier(page));
+    break;
+  case never:
+    abort();
+  case pair_words:
+    assert(k == (ran[0][2] % 2 ? -3 : 0));
+    assert((intptr_t)args[1] == -11 - ran[0][2]);
+    ++ran[0][2];
+    break;
   case emit:
     // Ignore the return code, as T.evaluate does.
     for (int i = 0; i < 257; ++i)
@@ -208,6 +251,87 @@ static void reset() {
 
 enum shape { single, strict, mixed, paired, ring };
 
+static void check_guards(shape kind, int stop, bool debug) {
+  reset();
+  action = stop;
+  for (auto &counts : ran)
+    for (int &n : counts)
+      n = 0;
+  int last = kind == single ? 0 : 1;
+  int done = stop ? 5 : 9;
+  auto run = [&](int p) {
+    process = p;
+    domain = kind == strict ? 0 : p;
+    int flags = TL_DYNAMIC | (debug ? TL_DEBUG_WORDS : 0);
+    std::vector<int32_t> plan{98, p, last ? 3 : 1};
+    if (kind == mixed)
+      flags |= TL_BOUND_TURN_WAIT;
+    if (kind == paired || kind == ring) {
+      // Returning to PD 0 for the tail orders the next write after both
+      // readers, even with a depth-two ring.
+      flags |= TL_EDGE_SCHEDULE | (p ? TL_SECOND_DSP : 0);
+      int depth = kind == ring ? 2 : 0;
+      plan.insert(plan.end(), {depth, depth, depth, depth, 0, 1, 1,
+                               kind == paired ? 3 : 2, 2, 1});
+    }
+    if (!p)
+      plan.insert(plan.end(),
+                  {0, never, 1, TL_WHEN, 96, 4, 1, toggle, 1, TL_STEP, 0, 0});
+    if (p == last || kind == paired)
+      plan.insert(plan.end(),
+                  {2, odd, 3, TL_STEP, 0, 0, TL_WORD, 96, 8, TL_WHEN, 96, 0});
+    if (p == last)
+      plan.insert(plan.end(), {3, even, 3, TL_STEP, 0, 0, TL_WORD, 96, 8,
+                               TL_UNLESS, 96, 0});
+    if (!p)
+      plan.insert(plan.end(), {4, never, 1, TL_WHEN, 96, 4});
+    assert(!tl_session_stages(plan.data(), plan.size(), 9, 5, last ? 99 : -1,
+                              4096, flags));
+    assert(!tl_sched::active.base && !tl_gang::active.control);
+  };
+  if (last) {
+    std::thread peer(run, 1);
+    run(0);
+    peer.join();
+  } else {
+    run(0);
+  }
+  assert(!page[32] && ran[0][0] == done);
+  assert(ran[last][1] == done / 2 && ran[last][2] == (done + 1) / 2);
+  if (kind == paired) {
+    assert(ran[0][1] == done / 2);
+    for (unsigned p : {0, 1}) {
+      // The last step skipped the gang. No new arrival, both done.
+      assert(*tl_gang::line(page, 4 + p) == (unsigned)((done - 2) * 5 + 3));
+      assert(*tl_gang::line(page, 10 + p) == (unsigned)done);
+    }
+  }
+  if (kind == mixed || kind == strict)
+    assert(page[0] == (unsigned)done * 5);
+  assert(*tl_gang::line(dynamic_page, tl_sched::cancel) == (stop == 2));
+  for (int p = 0; p <= last; ++p) {
+    auto *records = tl_gang::line(dynamic_page, tl_sched::rings) + 1024 * p;
+    unsigned n = 0;
+    auto expect = [&](int k, int stage, int tag, int value) {
+      auto *event = records + 4 * n++;
+      assert((int)event[0] == k && (int)event[1] == stage);
+      assert((int)event[2] == tag && (int)event[3] == value);
+    };
+    for (int k = 0; debug && k < done; ++k) {
+      if (!p)
+        expect(k, 0, TL_GUARD_TAG, 0);
+      for (int stage : {2, 3})
+        if (p == last || (stage == 2 && kind == paired)) {
+          expect(k, stage, TL_GUARD_TAG, k % 2 ? -3 : 0);
+          expect(k, stage, TL_WORD_TAG, -11 - k);
+        }
+      if (!p)
+        expect(k, 4, TL_GUARD_TAG, 0);
+    }
+    assert(*tl_gang::line(dynamic_page, tl_sched::writes + p) == n);
+  }
+}
+
 static void check_stop(shape kind, int a, int b, bool dynamic = true,
                        int cancel = -1) {
   reset();
@@ -298,6 +422,35 @@ static void check_stop(shape kind, int a, int b, bool dynamic = true,
     assert(visits[0][1] == done && visits[1][1] == done);
 }
 
+static void check_word_arguments() {
+  reset();
+  action = ran[0][0] = ran[0][2] = 0;
+  int32_t plan[] = {98, 0,          1, 0,       toggle, 1, TL_STEP, 0,  0,
+                    1,  pair_words, 2, TL_WORD, 96,     0, TL_WORD, 96, 8};
+  auto run = [&] {
+    return tl_session_stages(plan, sizeof(plan) / 4, 8, 2, -1, 4096,
+                             TL_DYNAMIC | TL_DEBUG_WORDS);
+  };
+  assert(!run() && ran[0][2] == 8);
+  auto *records = tl_gang::line(dynamic_page, tl_sched::rings);
+  assert(*tl_gang::line(dynamic_page, tl_sched::writes) == 16);
+  for (int i = 0; i < 16; ++i) {
+    assert(records[4 * i] == (unsigned)i / 2 && records[4 * i + 1] == 1);
+    assert((int)records[4 * i + 2] == TL_WORD_TAG);
+    assert((int)records[4 * i + 3] == (i % 2       ? -11 - i / 2
+                                       : i / 2 % 2 ? -3
+                                                   : 0));
+  }
+  // Debug publication is subject to the same timeout as a kernel emit.
+  reset();
+  ran[0][0] = ran[0][2] = 0;
+  *tl_gang::line(dynamic_page, tl_sched::writes) = 256;
+  failure = "full";
+  assert(run() == TL_STAGE_TIMEOUT);
+  assert(!ran[0][2] && !tl_sched::active.base);
+  failure.clear();
+}
+
 static void check_backpressure() {
   pd local{0, {98, 7, 1 << 7}};
   local.member(0, emit);
@@ -362,7 +515,11 @@ static void check_waiters() {
         tl_gang::publish(edges.done(0, 1), 2);
         tl_gang::publish(edges.done(1, 1), 1);
       }
-      assert(edges.start(stop, test == 2 ? 1 : 0) == tl_gang::stopped);
+      unsigned stage = test == 2 ? 1 : 0;
+      auto ready = edges.start(stop, stage);
+      if (ready == tl_gang::ok)
+        ready = edges.admit(stop, stage);
+      assert(ready == tl_gang::stopped);
     }
     writer.join();
     assert(!page[32] && !tl_gang::active.control);
@@ -380,8 +537,12 @@ int main() {
   assert(!tl_sched_stop() && *line == 2);
   tl_sched::active = {};
   check_waiters();
+  check_word_arguments();
   check_backpressure();
   for (auto kind : {single, strict, mixed, paired, ring}) {
+    check_guards(kind, 0, false);
+    for (int stop : {0, 1, 2})
+      check_guards(kind, stop, true);
     for (int cancel : {-2, steps / 2, steps - 1})
       check_stop(kind, -1, -1, true, cancel);
     for (int k : {0, steps / 2, steps - 1}) {
