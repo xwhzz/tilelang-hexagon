@@ -95,6 +95,8 @@ _OP_PROCESS_CAPACITY = 14
 _OP_EDGES = 15  # grouped schedules with a shared control fd and per-edge depths
 _EDGE_SCHEDULE, _SECOND_DSP = 4, 8  # grouped RPC flags
 _OP_IOVA_STREAM = 16  # record metadata now, register on first DSP use
+_OP_FREE_STREAM, _OP_CLOSE_STREAM = 17, 18  # acknowledged releases, resident frames stay unchanged
+_ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
 _RECYCLE_IOVA = 16  # grouped RPC flag
 _DEFAULT_IOVA_BUDGET = 3 << 30
 _MAX_EDGE_STAGES = 1024
@@ -113,6 +115,7 @@ _TURN_GAVE_UP = fastrpc.KERNEL_STATUS_BASE + 0xFF
 # Inline arguments start on register boundaries, as kernels assume.
 _ALIGN = 128
 _MAX_BUFFERS = 256
+_TURN_BYTES = 4096
 
 
 def _align(n: int) -> int:
@@ -314,7 +317,7 @@ def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict
     parts.append(_dispatch_source(calls))
     parts.append(f"""
 // The DSP address of each resident buffer, by its fd.
-#define TL_SESSION_MAPS 256
+#define TL_SESSION_MAPS {_MAX_BUFFERS}
 static struct {{ int fd; uint8_t* base; }} tl_session_maps[TL_SESSION_MAPS];
 static int tl_session_nmaps;
 
@@ -421,9 +424,12 @@ AEEResult {iface}_release(remote_handle64 h, int32 fd) {{
 
 AEEResult {iface}_close(remote_handle64 h) {{
   (void)h;
-  while (tl_stream_count > 0) tl_stream_drop(tl_stream_buffers[--tl_stream_count]);
+  bool ok = true;
+  while (tl_stream_count > 0)
+    if (!tl_stream_drop(tl_stream_buffers[--tl_stream_count])) ok = false;
   while (tl_session_nmaps > 0) {{ HAP_mmap_put(tl_session_maps[tl_session_nmaps - 1].fd); --tl_session_nmaps; }}
-  return tl_session_dispatch_close();
+  AEEResult rc = tl_session_dispatch_close();
+  return ok ? rc : AEE_EFAILED;
 }}
 
 // The worker pool's capacity on this DSP (worker_capacity.h), for the host.
@@ -485,8 +491,9 @@ AEEResult {iface}_run(remote_handle64 h, int32 kernel, const int32* args, int ar
 // its _STEP arguments set to the step's index plus their first.
 AEEResult {iface}_pipeline(remote_handle64 h, int32 kernel, const int32* args, int argsLen, int32 steps, int32 stage, int32 stages, int32 turn) {{
   (void)h;
-  volatile uint32_t* word = (volatile uint32_t*)tl_session_address(turn);
-  if (!word) return AEE_EBADPARM;
+  // A lone resident stage needs no shared turn or address-table slot.
+  volatile uint32_t* word = stages > 1 ? (volatile uint32_t*)tl_session_address(turn) : nullptr;
+  if (stages > 1 && !word) return AEE_EBADPARM;
   void* a[{max_params}];
   int at_step[{max_params}], nstep = 0;
   uint32_t first[{max_params}];
@@ -496,7 +503,7 @@ AEEResult {iface}_pipeline(remote_handle64 h, int32 kernel, const int32* args, i
     if (kind == {_RESIDENT}) {{
       uint8_t* base = tl_session_address(v);
       ok = base != 0;
-      a[i] = base + (unsigned int)o;
+      if (ok) a[i] = base + (unsigned int)o;
     }} else if (kind == {_STEP}) {{
       first[nstep] = v;
       at_step[nstep++] = i;
@@ -507,19 +514,19 @@ AEEResult {iface}_pipeline(remote_handle64 h, int32 kernel, const int32* args, i
     }}
   }}
   if (!ok) {{
-    tl_turn_write(word, TL_TURN_FAILED);
+    if (word) tl_turn_write(word, TL_TURN_FAILED);
     return AEE_EBADPARM;
   }}
   for (int step = 0; step < steps; ++step) {{
     uint32_t mine = (uint32_t)step * (uint32_t)stages + (uint32_t)stage;
-    if (tl_turn_wait(word, mine) != 0) return {_TURN_GAVE_UP:#x};
+    if (word && tl_turn_wait(word, mine, word + 32) != 0) return {_TURN_GAVE_UP:#x};
     for (int j = 0; j < nstep; ++j) a[at_step[j]] = (void*)(uintptr_t)(first[j] + step);
     AEEResult r = tl_session_dispatch_run(kernel, a);
     if (r != AEE_SUCCESS) {{
-      tl_turn_write(word, TL_TURN_FAILED);
+      if (word) tl_turn_write(word, TL_TURN_FAILED);
       return r;
     }}
-    tl_turn_write(word, mine + 1);
+    if (word) tl_turn_write(word, mine + 1);
   }}
   return AEE_SUCCESS;
 }}
@@ -550,6 +557,7 @@ def gen_agent(iface: str, kernels=()) -> str:
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <poll.h>
+#include <signal.h>
 #include "dsp_capabilities_utils.h"
 #include "{iface}.h"
 
@@ -622,19 +630,19 @@ static int reply(int fd, unsigned char status, const void* data, size_t n) {{
   return sent < n ? write_full(fd, (const char*)data + sent, n - sent) : 0;
 }}
 
-// Uncached CPU rpcmem. For recycled streams, held and retired track
-// the temporary driver registrations separately from skel metadata.
+// Uncached CPU rpcmem. procs tracks descriptors to release, including
+// uncertain stream RPCs. held tracks outstanding recycler grants only.
 #define MAX_BUFFERS {_MAX_BUFFERS}
-static struct {{
+static struct session_buffer {{
   uint8_t* ptr;
   int fd;
   uint64_t size, generation;
-  uint32_t procs, held, retired;
-  int streamed, recycle;
+  uint32_t procs, held;
+  int streamed, recycle, quarantined;
 }} g_buffers[MAX_BUFFERS];
 
 // A pipeline's turn word, which every process maps (the skel's tl_turn_wait).
-#define TURN_BYTES 4096
+#define TURN_BYTES {_TURN_BYTES}
 static uint8_t* g_turn; static int g_turn_fd = -1, g_turn_mapped;
 
 // The duration of the last run's FastRPC call.
@@ -736,20 +744,20 @@ static void* run_stage(void* arg) {{
   if (s->words) {{
     s->result = {iface}_stages(g_handles[s->process], s->args, s->words, s->steps, s->stages,
                                 s->turn, s->budget, s->flags);
-    // A transport failure can prevent a PD from publishing its failed turn.
-    // Keep a separate abort line so a completing peer cannot overwrite it.
-    if (s->result && s->turn >= 0) {{
-      uint8_t* page = s->control ? s->control : g_turn;
-      __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
-    }}
-    if (s->control || s->iova_budget) {{
-      pthread_mutex_lock(&s->gate->mutex);
-      if (!--s->gate->remaining) pthread_cond_signal(&s->gate->done);
-      pthread_mutex_unlock(&s->gate->mutex);
-    }}
-    return 0;
+  }} else {{
+    s->result = {iface}_pipeline(g_handles[s->process], s->kernel, s->args, 3 * s->n, s->steps, s->index, s->stages, s->turn);
   }}
-  s->result = {iface}_pipeline(g_handles[s->process], s->kernel, s->args, 3 * s->n, s->steps, s->index, s->stages, g_turn_fd);
+  // Even the resident RPC may fail before the skel can publish its failed
+  // turn. A completing peer cannot overwrite the separate abort line.
+  if (s->result && s->turn >= 0) {{
+    uint8_t* page = s->control ? s->control : g_turn;
+    __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
+  }}
+  if (s->turn >= 0 || s->iova_budget) {{
+    pthread_mutex_lock(&s->gate->mutex);
+    if (!--s->gate->remaining) pthread_cond_signal(&s->gate->done);
+    pthread_mutex_unlock(&s->gate->mutex);
+  }}
   return 0;
 }}
 
@@ -788,11 +796,11 @@ static void* watch_single(void* arg) {{
 
 static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   int grouped = st[0].words != 0;
-  int turns = !st[0].control && (!grouped || count > 1);
-  if (grouped && turns) *(volatile uint32_t*)(g_turn + 128) = 0;
+  int turns = !st[0].control && count > 1;
+  if (turns) *(volatile uint32_t*)(g_turn + 128) = 0;
   if (turns) *(volatile uint32_t*)g_turn = 0;
   for (int p = 0; turns && p < g_processes; ++p) {{
-    if ({iface}_sync(g_handles[p], g_turn_fd, 0, grouped ? 256 : 128, 0) != AEE_SUCCESS) {{
+    if ({iface}_sync(g_handles[p], g_turn_fd, 0, 256, 0) != AEE_SUCCESS) {{
       // A stage must not wait on a turn whose initialization failed.
       for (int i = 0; i < count; ++i) free(st[i].args);
       return reply(cli, 255, 0, 0);
@@ -805,7 +813,11 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   int recycle = st[0].iova_budget != 0;
   if (recycle)
     for (int i = 0; i < count; ++i) memset(iova_channel(st[i].process), 0, 384);
-  if (st[0].control || recycle) {{
+  if (count > 1 || recycle) {{
+    // The original resident and strict grouped frames have no deadline
+    // field. Bound the whole call by the existing socket timeout, never
+    // impose a per-turn deadline on a long same-domain kernel.
+    if (!st[0].deadline_ms) st[0].deadline_ms = {math.ceil(CALL_TIMEOUT * 1000)};
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) == 0) {{
       guarded = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 && pthread_cond_init(&gate.done, &attr) == 0;
@@ -874,7 +886,12 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   }}
   for (int i = 0; i < count; ++i) free(st[i].args);
   if (gate.iova_error) status = {_STREAM_ERROR};
-  if (gate.expired) status = {_TURN_TIMEOUT};
+  if (gate.expired) {{
+    // Only bounded grouped frames reserve the timeout status. Send EOF
+    // for older frames to avoid reporting a recoverable kernel error.
+    if (!(st[0].flags & {_BOUND_TURN_WAIT})) return 1;
+    status = {_TURN_TIMEOUT};
+  }}
   int rc = reply(cli, status, 0, 0);
   return rc || (grouped && (status == {_STREAM_ERROR} || (status == {_TURN_TIMEOUT} && (st[0].flags & {_BOUND_TURN_WAIT}))));
 }}
@@ -892,32 +909,32 @@ static int sync_buffer(int id, uint64_t offset, uint64_t size, int writeback) {{
   return AEE_SUCCESS;
 }}
 
-// On targets where DSP unmap returns IOVA, keep the registration until free.
-static int register_stream(int q, int fd, void* ptr, uint32_t size, int writable) {{
-  if (fastrpc_mmap(g_domains[q], fd, ptr, 0, size, FASTRPC_MAP_FD_DELAYED)) return -1;
-  if ({iface}_stream(g_handles[q], fd, size, writable) == AEE_SUCCESS) return 0;
-  fastrpc_munmap(g_domains[q], fd, ptr, size);
-  return -1;
-}}
-
-static void free_buffer(int id) {{
-  if (id < 0 || id >= MAX_BUFFERS || !g_buffers[id].ptr) return;
+// Release and registration rollback share the same ordering. A lost RPC
+// reply can leave a live DSP mapping. Never unregister it on speculation.
+// A recycler grant still held after join either lacked DSP retirement
+// (including a failed first map) or failed host unregistration. Do not
+// attempt a second driver operation in either case.
+static int free_buffer(int id) {{
+  struct session_buffer* b = &g_buffers[id];
+  if (!b->ptr) return 0;
+  if (b->quarantined) return -1;
   for (int p = 0; p < g_processes; ++p) {{
-    if (!(g_buffers[id].procs >> p & 1)) continue;
-    int rc = {iface}_release(g_handles[p], g_buffers[id].fd);
     unsigned bit = 1u << p;
-    if (!g_buffers[id].recycle) {{
-      fastrpc_munmap(g_domains[p], g_buffers[id].fd, g_buffers[id].ptr, g_buffers[id].size);
-    }} else if (!rc && (g_buffers[id].retired & bit) &&
-               !fastrpc_munmap(g_domains[p], g_buffers[id].fd, g_buffers[id].ptr, g_buffers[id].size)) {{
-      g_buffers[id].held &= ~bit;
+    if (!(b->procs & bit)) continue;
+    int rc = {iface}_release(g_handles[p], b->fd);
+    if (!rc && !b->recycle) rc = fastrpc_munmap(g_domains[p], b->fd, b->ptr, b->size);
+    if (rc || (b->held & bit)) {{
+      fprintf(stderr, "quarantined buffer %d fd %d process %d: release 0x%x held %u\\n",
+              id, b->fd, p, rc, b->held & bit);
+      b->quarantined = 1;
     }}
   }}
-  // An unconfirmed mapping poisons the Session. Leave it owned by the
-  // process until PD teardown, never release a live or never-mapped fd.
-  if (g_buffers[id].held) return;
-  rpcmem_free(g_buffers[id].ptr);
-  g_buffers[id].ptr = 0;
+  // Leave quarantined storage owned by the process through all PD closes,
+  // even if close itself fails. Only process exit can reclaim it safely.
+  if (b->quarantined) return -1;
+  rpcmem_free(b->ptr);
+  b->ptr = NULL;
+  return 0;
 }}
 
 {sequence.agent_source(iface, kernels)}
@@ -1041,6 +1058,13 @@ invalid:
 static int serve(int cli, unsigned char op, int* running) {{
   if (op == {_OP_CLOSE}) return 1;
   if (op == {_OP_SHUTDOWN}) {{ *running = 0; return 1; }}
+  if (op == {_OP_CLOSE_STREAM}) {{
+    int failed = 0;
+    for (int i = 0; i < MAX_BUFFERS; ++i)
+      if (g_buffers[i].streamed && free_buffer(i)) failed = 1;
+    reply(cli, failed, 0, 0);
+    return 1;
+  }}
   if (op == {sequence.OP_SEQUENCE}) return tl_serve_sequence(cli);
   if (op == {_OP_RUN}) {{
     int32_t head[4];  // kernel, number of args, inline output bytes, process
@@ -1090,6 +1114,7 @@ static int serve(int cli, unsigned char op, int* running) {{
       if (read_full(cli, sh, sizeof(sh)) || sh[1] < 0 || sh[1] >= g_processes || sh[2] < 0) break;
       st[i].kernel = sh[0]; st[i].process = sh[1]; st[i].n = sh[2];
       st[i].steps = head[1]; st[i].index = i; st[i].stages = head[0];
+      st[i].turn = head[0] > 1 ? g_turn_fd : -1;
       st[i].args = (int32_t*)malloc(sizeof(int32_t) * 3 * (sh[2] > 0 ? sh[2] : 1));
       if (!st[i].args || read_full(cli, st[i].args, sizeof(int32_t) * 3 * sh[2])) {{ ++read; break; }}
       // Resident arguments name buffers the stage's process maps; the DSP takes their fds.
@@ -1121,40 +1146,41 @@ static int serve(int cli, unsigned char op, int* running) {{
     if (id >= 0) {{
       uint8_t* p = (uint8_t*)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, (int)size);
       int fd = p ? rpcmem_to_fd(p) : -1;
-      // Mapped into every process of `procs`, or into none.
-      uint32_t mapped = 0;
-      for (int q = 0; p && fd >= 0 && q < g_processes; ++q) {{
+      struct session_buffer* b = &g_buffers[id];
+      b->ptr = p; b->fd = fd; b->size = size; b->procs = 0;
+      b->streamed = streamed; b->recycle = recycle;
+      int ok = p && fd >= 0 && procs;
+      for (int q = 0; ok && q < g_processes; ++q) {{
         if (!(procs >> q & 1)) continue;
-        if (recycle) {{
-          if ({iface}_stream(g_handles[q], fd, (uint32_t)size, writable) != AEE_SUCCESS) break;
-        }} else if (streamed) {{
-          if (register_stream(q, fd, p, (uint32_t)size, writable)) break;
-        }} else if (fastrpc_mmap(g_domains[q], fd, p, 0, size, FASTRPC_MAP_FD) != 0) break;
-        mapped |= 1u << q;
+        if (!recycle && fastrpc_mmap(g_domains[q], fd, p, 0, size,
+                                    streamed ? FASTRPC_MAP_FD_DELAYED : FASTRPC_MAP_FD)) break;
+        // release is idempotent for a missing descriptor. Include this PD
+        // even if the stream RPC registered it but lost its reply.
+        b->procs |= 1u << q;
+        if (streamed) ok = {iface}_stream(g_handles[q], fd, (uint32_t)size, writable) == AEE_SUCCESS;
       }}
-      if (!p || fd < 0 || !procs || mapped != procs) {{
-        for (int q = 0; q < g_processes; ++q)
-          if (mapped >> q & 1) {{
-            if (streamed) {iface}_release(g_handles[q], fd);
-            if (!recycle) fastrpc_munmap(g_domains[q], fd, p, size);
-          }}
-        if (p) rpcmem_free(p);
+      if (!ok || b->procs != procs) {{
+        if (free_buffer(id)) {{
+          id = {_ROLLBACK_ERROR};
+          write_full(cli, &id, 4);
+          return 1;
+        }}
         id = -1;
       }} else {{
         memset(p, 0, size);
-        g_buffers[id].ptr = p; g_buffers[id].fd = fd; g_buffers[id].size = size; g_buffers[id].procs = procs;
-        g_buffers[id].streamed = streamed; g_buffers[id].recycle = recycle;
-        ++g_buffers[id].generation;
+        ++b->generation;
       }}
     }}
     return write_full(cli, &id, 4);
   }}
   if (op == {_OP_STAGES} || op == {_OP_EDGES}) return serve_stages(cli, op == {_OP_EDGES});
-  if (op == {_OP_FREE}) {{
+  if (op == {_OP_FREE} || op == {_OP_FREE_STREAM}) {{
     int32_t id;
-    if (read_full(cli, &id, 4)) return 1;
-    free_buffer(id);
-    return 0;
+    if (read_full(cli, &id, 4) || id < 0 || id >= MAX_BUFFERS || !g_buffers[id].ptr ||
+        g_buffers[id].streamed != (op == {_OP_FREE_STREAM})) return 1;
+    int failed = free_buffer(id) != 0;
+    if (op == {_OP_FREE_STREAM} && reply(cli, failed, 0, 0)) return 1;
+    return failed;
   }}
   if (op == {_OP_WRITE} || op == {_OP_READ} || op == {_OP_LOAD}) {{
     int32_t id; uint64_t offset, size;
@@ -1225,6 +1251,8 @@ static int serve_session(int port, int connect_timeout_ms) {{
 }}
 
 int main(int argc, char** argv) {{
+  // A lost release acknowledgement must still reach the PD close loop.
+  signal(SIGPIPE, SIG_IGN);
   // The port to listen on, 0 for one the kernel picks, which it reports.
   int port = argc > 1 ? atoi(argv[1]) : 0;
   int connect_timeout_ms = argc > 4 ? atoi(argv[4]) : 30000;
@@ -1232,17 +1260,19 @@ int main(int argc, char** argv) {{
     return 1;
   int opened = 0, result = 1;
   while (opened < g_processes && !open_process(opened)) ++opened;
-  if (opened == g_processes && (g_multiple_domains || open_turn() == 0))
+  if (opened == g_processes && (g_processes == 1 || g_multiple_domains || open_turn() == 0))
     result = serve_session(port, connect_timeout_ms);
-  for (int i = 0; i < MAX_BUFFERS; ++i) free_buffer(i);
+  for (int i = 0; i < MAX_BUFFERS; ++i)
+    if (free_buffer(i)) result = 1;
   if (g_inputs) rpcmem_free(g_inputs);
   if (g_outputs) rpcmem_free(g_outputs);
   if (g_turn) {{
-    for (int p = 0; p < g_turn_mapped; ++p) {{
-      {iface}_release(g_handles[p], g_turn_fd);
-      fastrpc_munmap(g_domains[p], g_turn_fd, g_turn, TURN_BYTES);
-    }}
-    rpcmem_free(g_turn);
+    int failed = 0;
+    for (int p = 0; p < g_turn_mapped; ++p)
+      if ({iface}_release(g_handles[p], g_turn_fd) ||
+          fastrpc_munmap(g_domains[p], g_turn_fd, g_turn, TURN_BYTES)) failed = 1;
+    if (failed) result = 1;
+    else rpcmem_free(g_turn);
   }}
   int close_status = 0;
   for (int p = 0; p < opened; ++p) {{
@@ -1863,7 +1893,9 @@ class Session:
         if getattr(self, "_closed", True):
             return
         self._closed = True
+        streamed = False
         for allocation in getattr(self, "_allocations", {}).values():
+            streamed |= allocation.streamed
             allocation.alive = False
         self._allocations = {}
         with contextlib.suppress(Exception):
@@ -1874,8 +1906,11 @@ class Session:
             if getattr(self, "_sock", None) is not None:
                 if not getattr(self, "_broken", False):
                     try:
-                        self._sock.sendall(bytes([_OP_SHUTDOWN]))
+                        self._sock.sendall(bytes([_OP_CLOSE_STREAM if streamed else _OP_SHUTDOWN]))
                         shutdown_sent = True
+                        if streamed:
+                            self._sock.settimeout(10)
+                            self._check_release()
                     except Exception as error:
                         close_error = RuntimeError(f"Hexagon session shutdown request failed: {error}")
                 with contextlib.suppress(Exception):
@@ -1887,7 +1922,7 @@ class Session:
                         self._proc.stdin.close()
                 try:
                     exit_code = self._proc.wait(timeout=10)
-                    if shutdown_sent and exit_code:
+                    if shutdown_sent and exit_code and close_error is None:
                         close_error = RuntimeError(f"Hexagon session agent exited ({exit_code}) during normal close")
                 except Exception as error:
                     if shutdown_sent:
@@ -2116,8 +2151,6 @@ class Session:
         recycle = self._recycle_iova and any(record.streamed for record in records)
         if control is not None and not edges:
             raise ValueError("control requires gang stages or a ring")
-        # The grouped protocol has a separate abort line for peers that
-        # lose a FastRPC call before the DSP can publish its failed turn.
         grouped = self._multiple_domains or len(groups) != len(stages) or any(record.streamed for record in records)
         if not grouped:
             # Preserve the original resident pipeline frame, including stage order.
@@ -2160,7 +2193,9 @@ class Session:
                 self._sock.sendall(b"".join(wire))
                 self._status("a pipeline", grouped=grouped)
         except (OSError, RuntimeError) as exc:
-            if (edges or recycle) and self._closed and not isinstance(exc, _KernelError):
+            if self._closed and not isinstance(exc, _KernelError):
+                if isinstance(exc, TimeoutError) and not (edges or recycle):
+                    raise TimeoutError(f"Hexagon pipeline timed out, DSP state unknown: {exc}") from exc
                 raise RuntimeError(f"Hexagon pipeline stopped, DSP state unknown: {exc}") from exc
             raise
         finally:
@@ -2216,6 +2251,8 @@ class Session:
         with self._exchange():
             self._sock.sendall(request)
             (bid,) = struct.unpack("<i", self._recv(4))
+            if bid == _ROLLBACK_ERROR:
+                raise RuntimeError("Hexagon session: allocation rollback unconfirmed, buffer quarantined, closing the session")
             if bid < 0:
                 raise _KernelError(f"Hexagon session: could not allocate and map {nbytes} bytes")
             if bid >= _MAX_BUFFERS or bid in self._allocations:
@@ -2230,9 +2267,15 @@ class Session:
             self._allocations[bid] = allocation
             return DeviceBuffer(self, bid, nbytes, processes=allocation.processes, _allocation=allocation)
 
+    def _check_release(self) -> None:
+        if self._recv(1)[0]:
+            raise RuntimeError("Hexagon session: streamed release unconfirmed, buffer quarantined, closing the session")
+
     def _free(self, bid: int, allocation: _BufferAllocation) -> None:
         with self._exchange():
-            self._sock.sendall(bytes([_OP_FREE]) + struct.pack("<i", bid))
+            self._sock.sendall(struct.pack("<Bi", _OP_FREE_STREAM if allocation.streamed else _OP_FREE, bid))
+            if allocation.streamed:
+                self._check_release()
             allocation.alive = False
             del self._allocations[bid]
 

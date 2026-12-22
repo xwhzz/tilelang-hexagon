@@ -77,9 +77,10 @@ stages in order. By default each step finishes before the next begins.
   all decode tokens still run in strict turns. Omit `--overlap` and keep
   `--domains 3,4` for a strict comparison with the same layer split.
 - `--streamed` uses one process and maps each stage's packed weights on
-  demand. It keeps KV resident when possible. At 4096 positions Qwen3-8B
-  uses four stages of nine layers. For longer contexts where no such plan
-  fits, it also streams each stage's K and V. Use `--streamed-kv` to force
+  demand. It keeps KV resident when possible. At 4096 positions with
+  512-row prefill, Qwen3-8B uses four stages of nine layers. For longer
+  contexts where no such plan fits, it also streams each stage's K and V.
+  Use `--streamed-kv` to force
   this placement even for a small model. Both keep the embedding, head,
   rotary tables and scratch resident.
 - `--tensor-parallel` runs a single gang stage on SA8650 domains 3 and 4.
@@ -102,6 +103,15 @@ On v79, decode reads the prefix by DMA and stores only the new position
 through cache. Each stage declares the 32-position tile containing that
 token in every K head and V panel for flush and invalidation. Prefill
 retains whole-buffer maintenance.
+
+For each candidate cut the Qwen3 and FP16 planners charge whole 4 KiB
+pages for weights, KV, scratch, temporary allocations and control pages,
+plus the peak streamed window. A shared buffer counts in each process
+that maps it. The process VA allowance is 3960 MiB. On SA8650 the planner
+also allows 3584 MiB per IOVA bank, assuming one bank per FastRPC session
+even on the same cDSP. The recycler separately limits streamed grants to
+3072 MiB per domain by default. A plan can fit these limits and still
+fail if device memory is fragmented.
 
 On v79 the planner allows 3072 MiB total when streaming writable KV. This
 leaves address space for the runtime and for gaps between mappings. The

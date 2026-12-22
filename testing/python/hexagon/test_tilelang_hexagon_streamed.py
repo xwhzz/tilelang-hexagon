@@ -115,7 +115,15 @@ def test_stage_mapper_on_host(tmp_path, arch):
     source = tmp_path / "stream.cc"
     wait = skel[skel.index("#define TL_TURN_SPINS") : skel.index("#define TL_STAGE_PARAMS")]
     wait = wait.replace("tl_turn_wait(", "test_wait(").replace('asm volatile("pause(#255)")', "(void)0")
-    source.write_text(harness.read_text().replace("// GENERATED_WAIT", wait).replace("// GENERATED_STREAM", dispatch + scheduling))
+    addresses = skel[skel.index("// The DSP address") : skel.index("// A pipeline's turn word")]
+    cleanup = skel[skel.index("AEEResult stream_test_release(") : skel.index("// The worker pool's capacity")]
+    resident = skel[skel.index("AEEResult stream_test_pipeline(") : skel.rindex("#ifdef __cplusplus")]
+    source.write_text(
+        harness.read_text()
+        .replace("// GENERATED_ADDRESSES", addresses)
+        .replace("// GENERATED_WAIT", wait)
+        .replace("// GENERATED_STREAM", dispatch + scheduling + cleanup + resident)
+    )
     exe = tmp_path / "stream"
     subprocess.run(
         [
@@ -135,6 +143,7 @@ def test_stage_mapper_on_host(tmp_path, arch):
         check=True,
         timeout=30,
     )
+    subprocess.run([str(exe), "inline", "roots"], check=True, timeout=5)
     for mode in ("inline", "ahead"):
         for fault in (
             "none",
@@ -154,6 +163,7 @@ def test_stage_mapper_on_host(tmp_path, arch):
             "cache",
             "invalidate",
             "unmap",
+            "stuck",
             "peer",
             "timeout",
             "create",
@@ -162,5 +172,25 @@ def test_stage_mapper_on_host(tmp_path, arch):
                 continue
             subprocess.run([str(exe), mode, fault], check=True, timeout=5)
         if arch == "v73":
-            for fault in ("none", "first", "next", "kernel", "cache", "invalidate", "unmap", "iova_timeout"):
+            for fault in ("none", "first", "next", "kernel", "cache", "invalidate", "unmap", "stuck", "iova_timeout"):
                 subprocess.run([str(exe), mode, fault, "recycle"], check=True, timeout=5)
+
+
+@DEVICE
+def test_streamed_free_device():
+    """Acknowledge both unused and retired fds before reusing the slot."""
+    with session.Session.of_lowered(_kernels(), streamed_budget=4096) as s:
+        state = s.buffer(128)
+        unused = s.buffer(4096, streamed=True)
+        slot = unused.id
+        unused.free()
+        for value in (17, 43):
+            weight = s.buffer(4096, streamed=True).at(128, 128)
+            assert weight.id == slot
+            weight.write(struct.pack("<i", value))
+            state.write(bytes(128))
+            s.pipeline([(s.kernels[0], 0, [weight, state, s.STEP])], 1)
+            assert struct.unpack("<i", state.read(4)) == (value,)
+            weight.free()
+            with pytest.raises(ValueError, match="no longer live"):
+                weight.read(4)

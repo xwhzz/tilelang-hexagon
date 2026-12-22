@@ -174,10 +174,52 @@ def test_qwen3_long_streamed_plan(capacity, rows, lengths):
     assert resident + plan.streamed_budget <= plan.budget
 
 
+@pytest.mark.parametrize(
+    ("arch", "options", "rows", "last_fit"),
+    [
+        ("v73", {"domains": [3, 4]}, 512, 16896),
+        ("v73", {"domains": [3, 3]}, 512, 16896),
+        ("v73", {"overlap": True}, 512, 16640),
+        ("v73", {"tensor_parallel": True}, None, 17152),
+        ("v73", {"tensor_parallel": True}, 512, 16896),
+        ("v79", {"domains": [3, 3]}, 512, 22016),
+    ],
+)
+def test_8b_resident_mapping_boundary(arch, options, rows, last_fit):
+    c = _wide(36)
+    header = _header(c)
+    target = {"kind": "hexagon", "mcpu": f"hexagon{arch}"}
+
+    def plan(capacity):
+        return stages.plan_qwen3(c, header, capacity, "auto", capacity, target=target, rows=rows, **options)[1]
+
+    fits = plan(last_fit)
+    assert fits.budget == (3584 if arch == "v73" else 3960) << 20
+    assert max(fits.check()) <= fits.budget < sum(fits.check())
+    assert fits.turn_bytes == (0 if options.get("tensor_parallel") else 4096)
+    with pytest.raises(ValueError, match="v73 IOVA bank budget" if arch == "v73" else "process VA budget"):
+        plan(last_fit + 256)
+
+
+@pytest.mark.parametrize(("arch", "resident", "streamed"), [("v73", [11, 14, 11], [3] * 12), ("v79", [18, 18], [4, 5] * 4)])
+def test_8b_budget_changes_cut_before_open(arch, resident, streamed):
+    c = _wide(36)
+    h = _header(c)
+    target = {"kind": "hexagon", "mcpu": f"hexagon{arch}"}
+    parts, plan = stages.plan_qwen3(c, h, 20480, "auto", 20480, target=target, rows=512)
+    assert [len(s.layers) for s in parts] == resident
+    parts, plan = stages.plan_qwen3(c, h, 12288, "auto", 12288, target=target, rows=512, streamed=True)
+    assert [len(s.layers) for s in parts] == streamed
+    assert not plan.buffers[0, "kv_k"].streamed  # try finer cuts before streaming KV
+    assert plan.turn_bytes == (4096 if arch == "v73" else 0)
+    pinned = sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)
+    assert plan.check() == [pinned + plan.streamed_budget + plan.turn_bytes]
+
+
 def test_qwen3_forced_streamed_kv_budget():
     c = _wide(36)
     header = _header(c)
-    for arch, budget, split in (("v79", 3072 << 20, [4] * 9), ("v73", decode_fp16.PROCESS_BUDGET, [5] * 6 + [6])):
+    for arch, budget, split in (("v79", 3072 << 20, [4] * 9), ("v73", 3584 << 20, [4, 5] * 4)):
         parts, plan = stages.plan_qwen3(
             c, header, 33024, 1, 33024, streamed_kv=True, rows=512, workers=4, target={"kind": "hexagon", "mcpu": f"hexagon{arch}"}
         )

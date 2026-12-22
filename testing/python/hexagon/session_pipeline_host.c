@@ -25,7 +25,7 @@ static int64_t g_last_run_ns;
 static struct {
   void *ptr;
   int fd;
-  unsigned procs, held, retired;
+  unsigned procs, held;
   int recycle;
   uint64_t size;
 } g_buffers[MAX_BUFFERS];
@@ -70,23 +70,33 @@ static void counted_free(void *p) {
 }
 static int tl_session_x_sync(remote_handle64 h, int fd, uint32_t offset,
                              uint32_t size, int writeback) {
-  assert(fd == g_turn_fd && offset == 0 && size == 128 && writeback == 0);
+  assert(fd == g_turn_fd && offset == 0 && size == 256 && writeback == 0);
   assert(h == (remote_handle64)sync_calls && atomic_load(&launched) == 0);
-  assert(turn_storage[0] == 0);
+  assert(turn_storage[0] == 0 && turn_storage[32] == 0);
   return sync_calls++ == fail_sync ? 123 : AEE_SUCCESS;
 }
 static AEEResult tl_session_x_pipeline(remote_handle64 h, int kernel,
                                        const int32_t *args, int args_len,
                                        int steps, int stage, int stages,
                                        int turn_fd) {
-  assert(sync_calls == g_processes && fail_sync < 0);
+  assert(sync_calls == (stages == 1 ? 0 : g_processes) && fail_sync < 0);
   assert(h == (remote_handle64)stage && kernel == 7 && stages == g_processes);
   assert(args_len == 6 && args[0] == TEST_RESIDENT && args[1] == 100 + stage &&
          args[2] == 128 && args[3] == TEST_STEP && args[4] == 0 &&
          args[5] == 0);
-  assert(steps == 4 && turn_fd == g_turn_fd && turn_storage[0] == 0);
+  assert(steps == 4 && turn_fd == (stages == 1 ? -1 : g_turn_fd));
   assert((stages == 1) == !!pthread_equal(pthread_self(), caller));
   atomic_fetch_add(&launched, 1);
+  if (injected[stage] == -1) {
+    // Peer failed in transport before the skel could set TL_TURN_FAILED.
+    for (int n = 0; n < 2000; ++n) {
+      if (__atomic_load_n(turn_storage + 32, __ATOMIC_ACQUIRE))
+        return TEST_TURN_GAVE_UP;
+      struct timespec pause = {0, 1000000};
+      nanosleep(&pause, NULL);
+    }
+    abort();
+  }
   return injected[stage];
 }
 
@@ -124,6 +134,7 @@ static void run_case(int processes, int sync_failure, int a, int b, int c,
   injected[1] = b;
   injected[2] = c;
   turn_storage[0] = UINT32_MAX; // Every attempt must initialize the turn anew.
+  turn_storage[32] = UINT32_MAX;
   caller = pthread_self();
   wire[0] = processes;
   wire[1] = 4;
@@ -143,7 +154,36 @@ static void run_case(int processes, int sync_failure, int a, int b, int c,
   assert(wire_read == wire_size && replies == 1 && reply_status == expected);
   assert(allocations == processes && frees == allocations);
   assert(atomic_load(&launched) == (sync_failure < 0 ? processes : 0));
-  assert(sync_calls == (sync_failure < 0 ? processes : sync_failure + 1));
+  assert(sync_calls == (processes == 1     ? 0
+                        : sync_failure < 0 ? processes
+                                           : sync_failure + 1));
+  if (processes == 1)
+    assert(turn_storage[0] == UINT32_MAX && turn_storage[32] == UINT32_MAX);
+}
+
+static void check_resident_deadline(void) {
+  // No RPC publishes a failed turn. The agent watchdog must wake both
+  // waiters, join them and close the connection without a kernel status.
+  struct stage st[2] = {0};
+  g_processes = 2;
+  sync_calls = replies = allocations = frees = 0;
+  fail_sync = -1;
+  atomic_store(&launched, 0);
+  for (int i = 0; i < g_processes; ++i) {
+    injected[i] = -1;
+    int32_t args[] = {TEST_RESIDENT, 100 + i, 128, TEST_STEP, 0, 0};
+    st[i].args = counted_malloc(sizeof(args));
+    memcpy(st[i].args, args, sizeof(args));
+    st[i].kernel = 7;
+    st[i].process = st[i].index = i;
+    st[i].n = st[i].stages = 2;
+    st[i].steps = 4;
+    st[i].turn = g_turn_fd;
+    st[i].deadline_ms = 6100;
+  }
+  assert(launch_pipeline(42, st, 2, 1) == 1);
+  assert(!replies && allocations == frees && turn_storage[32] == 1);
+  assert(atomic_load(&launched) == 2);
 }
 
 int main(int argc, char **argv) {
@@ -151,7 +191,7 @@ int main(int argc, char **argv) {
   if (argc == 2) {
     assert(strcmp(argv[1], "sync") == 0 || strcmp(argv[1], "giveup") == 0);
     if (strcmp(argv[1], "sync") == 0)
-      run_case(1, 0, 0, 0, 0, 255);
+      run_case(2, 0, 0, 0, 0, 255);
     else
       run_case(1, -1, TEST_TURN_GAVE_UP, 0, 0, 255);
     return 0;
@@ -159,7 +199,7 @@ int main(int argc, char **argv) {
   assert(argc == 1);
   run_case(1, -1, 0, 0, 0, 0);
   run_case(3, -1, 0, 0, 0, 0);
-  run_case(1, 0, 0, 0, 0, 255);
+  run_case(2, 0, 0, 0, 0, 255);
   run_case(3, 1, 0, 0, 0, 255);
   run_case(3, 2, 0, 0, 0, 255);
   run_case(1, -1, TEST_TURN_GAVE_UP, 0, 0, 255);
@@ -169,10 +209,11 @@ int main(int argc, char **argv) {
            TEST_KERNEL_STATUS_BASE + 8, 7);
   run_case(3, -1, TEST_KERNEL_STATUS_BASE + 8, TEST_TURN_GAVE_UP,
            TEST_KERNEL_STATUS_BASE + 7, 8);
-  run_case(3, -1, TEST_TURN_GAVE_UP, 123, 0, 255);
+  run_case(3, -1, -1, 123, -1, 255);
+  check_resident_deadline();
   // Failures must not retain request allocations or poison the next request.
   run_case(1, -1, 0, 0, 0, 0);
   run_case(3, -1, 0, 0, 0, 0);
-  puts("13 generated pipeline cases passed");
+  puts("14 generated pipeline cases passed");
   return 0;
 }

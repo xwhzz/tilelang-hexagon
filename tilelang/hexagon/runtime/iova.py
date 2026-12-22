@@ -40,9 +40,7 @@ static int service_iova(int p, int32_t request, uint64_t* used, uint32_t budget)
   if (drop) {
     // A retirement proves the registration was DSP-mapped and unmapped.
     if (bytes > *used) return -1;
-    g_buffers[id].retired |= bit;
     if (fastrpc_munmap(g_domains[p], fd, ptr, size)) return -1;
-    g_buffers[id].retired &= ~bit;
     g_buffers[id].held &= ~bit;
     *used -= bytes;
   } else {

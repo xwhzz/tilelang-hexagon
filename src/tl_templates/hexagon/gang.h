@@ -58,7 +58,8 @@ static inline result wait(page control, page counter, uint32_t epoch) {
       asm volatile("pause(#64)");
 #endif
     } else {
-      qurt_sleep(20);
+      // Shorter requests can return immediately and starve the peer.
+      qurt_sleep(QURT_TIMER_MIN_DURATION);
     }
   }
 }

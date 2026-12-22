@@ -433,6 +433,38 @@ def test_streamed_window_wrap_and_handle_limit():
         plan.check()
 
 
+def test_turn_and_recycler_pages_count_as_resident_mappings():
+    for count, streamed in ((1, False), (2, False), (1, True)):
+        plan = stages.BufferPlan.for_target(count, "v73", streamed=streamed)
+        for i in range(255):
+            plan.add(i, 1)
+        turn = count == 2 or streamed
+        assert plan.check() == [(255 + turn) * 4096] * count
+        plan.add(255, 1)
+        if turn:
+            with pytest.raises(ValueError, match="resident mapping limit"):
+                plan.check()
+        else:
+            assert plan.check() == [256 * 4096]
+
+
+def test_v73_peak_charges_whole_pages_and_separate_grant_limit():
+    plan = stages.BufferPlan.for_target(1, "v73", streamed=True)
+    plan.temporary[0] = 1
+    plan.add("pinned", (512 << 20) - 8192)
+    for i in range(2):
+        plan.add(i, (1536 << 20) - 1, stream_stage=i)
+    assert plan.streamed_budget == plan.grant_limit == 3 << 30
+    assert plan.check() == [3584 << 20]  # exactly including temporary and turn page
+    plan.buffers["pinned"].nbytes += 1
+    with pytest.raises(ValueError, match="IOVA bank budget"):
+        plan.check()
+    del plan.buffers["pinned"]
+    plan.buffers[0].nbytes += 2
+    with pytest.raises(ValueError, match="domain IOVA grant budget"):
+        plan.check()
+
+
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_streamed_kv_schedules(model, host_session, monkeypatch, arch):
     from tilelang.hexagon import target
@@ -530,6 +562,28 @@ def no_build(monkeypatch):
     monkeypatch.setattr(runtime, "device_worker_capacity", fail)
     for entry in ("__init__", "of_lowered", "_open"):
         monkeypatch.setattr(runtime.Session, entry, fail)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"domains": [3, 4]},
+        {"streamed": True},
+        {"streamed_kv": True},
+        {"overlap": True},
+        {"tensor_parallel": True},
+        {"tensor_parallel": True, "w8a8": False},
+    ],
+)
+def test_bank_limit_rejects_every_placement_before_lowering(model, no_build, monkeypatch, options):
+    from tilelang.hexagon import target
+    from tilelang.hexagon.runtime import config
+
+    monkeypatch.setattr(config, "hlos", lambda: "linux")
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: "v73")
+    monkeypatch.setattr(stages, "V73_BANK_LIMIT", 4096)
+    with pytest.raises(ValueError, match="v73 IOVA bank budget 4096 bytes"):
+        Decoder(model, max_pos=512, max_tokens=512, **options)
 
 
 def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, no_build):

@@ -4,9 +4,19 @@ from dataclasses import dataclass
 
 from model import Config
 
+# Plan one SA8650 Linux context bank per FastRPC session,
+# including additional sessions opened on the same cDSP.
+V73_BANK_LIMIT = 3584 << 20
 # A 3734 MiB peak on v79 failed to map the next stage's V at 33024
 # positions. Allow space for runtime allocations and gaps between mappings.
 V79_STREAMED_KV_LIMIT = 3072 << 20
+
+
+def target_arch(target=None) -> str:
+    from tilelang.backend.target import determine_target
+    from tilelang.hexagon.target import hexagon_arch
+
+    return hexagon_arch(target) or hexagon_arch(determine_target("hexagon", return_object=True))
 
 
 @dataclass(frozen=True)
@@ -15,7 +25,7 @@ class Placement:
     domains: tuple[int, ...] | None
     streamed: bool
     streamed_kv: bool
-    streamed_kv_limit: int | None
+    arch: str | None
     overlap: bool
     tensor_parallel: bool
     rows: int | None
@@ -178,12 +188,11 @@ def normalize_placement(
         )
 
     workers = prefill_workers
+    # Offline plans naming the second cDSP describe the board even when
+    # generated in the phone SDK environment.
     arch = None
-    if streamed or (not offline and (qwen3 or workers is not None)):
-        from tilelang.backend.target import determine_target
-        from tilelang.hexagon.target import hexagon_arch
-
-        arch = hexagon_arch(target if target is not None else determine_target("hexagon", return_object=True))
+    if qwen3 or workers is not None:
+        arch = "v73" if offline and target is None and domains and 4 in domains else target_arch(target)
     if qwen3 and rows:
         from prefill_qwen3 import schedule
 
@@ -214,7 +223,7 @@ def normalize_placement(
         domains=domains,
         streamed=streamed,
         streamed_kv=streamed_kv,
-        streamed_kv_limit=V79_STREAMED_KV_LIMIT if streamed and arch == "v79" else None,
+        arch=arch,
         overlap=overlap,
         tensor_parallel=tensor_parallel,
         rows=rows,

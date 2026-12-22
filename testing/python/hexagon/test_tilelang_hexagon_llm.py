@@ -932,6 +932,15 @@ def test_fp16_stage_plan_includes_placeholders_scratch_and_embedding_part(fp16_b
     assert bufs[1, "kinds"].write.call_args.args[0].tolist() == prefill_fp16.kinds_table(c, 512, range(1, 2))
 
 
+@pytest.mark.parametrize(("arch", "budget"), [("v73", 3584), ("v79", 3960)])
+def test_fp16_target_mapping_limit(fp16_bundle, arch, budget):
+    header = bundle.read_header(fp16_bundle("lfm3"))
+    c = Config.from_dict(header["config"])
+    _, plan, _ = stages.plan_fp16(c, header, 512, 2, 64, 128, target={"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+    assert plan.budget == budget << 20
+    assert plan.turn_bytes == plan.page_size == 4096
+
+
 def test_fp16_planning_falls_back_before_opening_a_session(fp16_bundle, monkeypatch):
     from tilelang.hexagon.runtime.session import Session
 

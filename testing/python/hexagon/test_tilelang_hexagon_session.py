@@ -916,7 +916,7 @@ def test_a_pipeline_stage_runs_its_steps_in_turns():
     source = session.gen_dsp("tl_session_x", [("fill_kernel", "int32_t fill_kernel(float* a) { return 0; }", plans)])
     stage = source[source.index("AEEResult tl_session_x_pipeline(") :]
     assert (
-        stage.index("tl_turn_wait(word, mine)")
+        stage.index("tl_turn_wait(word, mine, word + 32)")
         < stage.index("tl_session_dispatch_run(kernel, a)")
         < stage.index("tl_turn_write(word, mine + 1)")
     )
@@ -960,7 +960,8 @@ def test_session_agent_maps_a_buffer_into_the_processes_it_names():
     assert '"%s%s&_session=%d", tl_session_x_URI, d->uri, session' in linux
     assert "mapped = domain_id | session << 16;" in linux
     assert "g_domains[p] = mapped;" in agent
-    assert "fastrpc_mmap(g_domains[q], fd, p, 0, size, FASTRPC_MAP_FD)" in agent
+    assert "fastrpc_mmap(g_domains[q], fd, p, 0, size," in agent
+    assert "streamed ? FASTRPC_MAP_FD_DELAYED : FASTRPC_MAP_FD" in agent
     # A host access syncs the lines every process caches.
     assert "if (ok) ok = sync_buffer(id, offset, size, 1) == AEE_SUCCESS;" in agent
 
@@ -1624,7 +1625,7 @@ def test_resident_writes_keep_large_contiguous_storage_and_preserve_byte_order()
     "operation,phase",
     [
         (op, phase)
-        for op in ("run", "pipeline", "write", "read", "load", "timing", "allocate", "free", "sequence")
+        for op in ("run", "pipeline", "write", "read", "load", "timing", "allocate", "free", "stream_free", "sequence")
         for phase in ("send", "reply")
         if (op, phase) != ("free", "reply")
     ],
@@ -1636,6 +1637,7 @@ def test_interrupted_wire_operation_invalidates_session_and_buffers(operation, p
     sock = _WireSocket(prefix, failure("interrupted exchange"), phase == "send")
     instance, buffer = _wire_session(sock)
     kernel = instance.kernels[0]
+    buffer._allocation.streamed = operation == "stream_free"
     invoke = {
         "run": lambda: kernel(),
         "pipeline": lambda: instance.pipeline([(kernel, 0, [])], 1),
@@ -1645,9 +1647,11 @@ def test_interrupted_wire_operation_invalidates_session_and_buffers(operation, p
         "timing": instance.last_run_seconds,
         "allocate": lambda: instance.buffer(128),
         "free": buffer.free,
+        "stream_free": buffer.free,
         "sequence": lambda: instance.run_sequence([session.Run(kernel, ())]),
     }[operation]
-    with pytest.raises(failure, match="interrupted exchange"):
+    unknown = operation == "pipeline" and failure is TimeoutError
+    with pytest.raises(failure, match="DSP state unknown.*interrupted exchange" if unknown else "interrupted exchange"):
         invoke()
     assert instance._closed and sock.closed
     assert len(sock.sent) == 1  # Do not append SHUTDOWN to an incomplete frame.

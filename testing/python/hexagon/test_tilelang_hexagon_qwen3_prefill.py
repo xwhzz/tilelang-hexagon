@@ -164,7 +164,8 @@ def test_prefill_8b_placements():
     for capacity, options, split in (
         (4096, {}, [18, 18]),
         (4096, {"domains": [3, 4]}, [18, 18]),
-        (4096, {"streamed": True}, [9] * 4),
+        (4096, {"streamed": True, "target": {"kind": "hexagon", "mcpu": "hexagonv79"}}, [9] * 4),
+        (4096, {"streamed": True, "target": {"kind": "hexagon", "mcpu": "hexagonv73"}}, [7, 7, 7, 7, 8]),
         (32768, {}, [11, 14, 11]),
     ):
         parts, plan = stages.plan_qwen3(c, h, capacity, "auto", 4096, rows=1024, workers=4, profile=True, **options)

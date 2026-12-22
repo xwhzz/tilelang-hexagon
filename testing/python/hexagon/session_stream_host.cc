@@ -8,13 +8,15 @@
 #include <vector>
 
 using qurt_addr_t = uintptr_t;
+using remote_handle64 = uint64_t;
+using uint64 = uint64_t;
+using int32 = int32_t;
 enum {
   HAP_PROT_READ = 1,
   HAP_PROT_WRITE = 2,
   QURT_MEM_CACHE_FLUSH_INVALIDATE = 3,
   QURT_MEM_DCACHE = 4,
-  QURT_MEM_CACHE_INVALIDATE = 5,
-  TL_SESSION_MAPS = 256
+  QURT_MEM_CACHE_INVALIDATE = 5
 };
 static int qurt_thread_get_priority(qurt_thread_t) { return 240; }
 
@@ -90,6 +92,10 @@ static int unmap_page(void *ptr, int bytes) {
       continue;
     assert((fd == 2) == cleaned);
     cleaned = false;
+    if (failure == "stuck" && fd == 1) {
+      ++unmaps;
+      return -1;
+    }
     if (failure == "unmap" && !unmaps++)
       return -1;
     --live;
@@ -107,10 +113,15 @@ static int unmap_page(void *ptr, int bytes) {
 #endif
 
 alignas(128) static uint32_t turn[1024];
-static uint8_t *tl_session_address(int fd) {
-  assert(fd == 9);
-  return (uint8_t *)turn;
+static int roots[256], gets, puts_count;
+static int HAP_mmap_get(int fd, void **p, uint64 *) {
+  assert(fd == 9 || (fd >= 100 && fd < 356));
+  *p = fd == 9 ? (void *)turn : (void *)(roots + (fd - 100));
+  ++gets;
+  return 0;
 }
+static void HAP_mmap_put(int) { ++puts_count; }
+// GENERATED_ADDRESSES
 #define TL_TURN_FAILED UINT32_MAX
 static uint32_t tl_turn_read(volatile uint32_t *word) { return *word; }
 static uint64_t ticks;
@@ -126,6 +137,7 @@ static uint64_t HAP_perf_get_qtimer_count() {
 static volatile uint32_t *publish_on_sleep;
 static int sleeps;
 static void qurt_sleep(int us) {
+  assert(us >= QURT_TIMER_MIN_DURATION);
   if (publish_on_sleep) {
     // A sub-minimum request can return without yielding to the peer.
     assert(us == QURT_TIMER_MIN_DURATION);
@@ -154,7 +166,7 @@ static void check_turn_wait() {
   publish_on_sleep = nullptr;
 }
 static int tl_turn_wait(volatile uint32_t *word, uint32_t mine,
-                        volatile uint32_t *cancel, bool bounded) {
+                        volatile uint32_t *cancel, bool bounded = false) {
   assert(word == turn && cancel == turn + 32);
   seen.push_back(mine);
   if (failure == "peer" && mine == 2)
@@ -170,6 +182,10 @@ static void tl_turn_write(volatile uint32_t *word, uint32_t value) {
 
 static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
   assert(resources_live && owner == std::this_thread::get_id());
+  if (failure == "roots") {
+    assert(p == roots + fd && step == 0);
+    return 0;
+  }
   assert(p == (int32_t *)(mapped[fd] + 128));
   assert(step == 17 + calls / 4);
   assert(cached[fd] == backing[fd]);
@@ -234,6 +250,18 @@ int main(int argc, char **argv) {
   ahead = std::string(argv[1]) == "ahead";
   assert(tl_session_dispatch_open() == 0);
   failure = argv[2];
+  if (failure == "roots") {
+    // Exercise the real address table and single-stage pipeline at 255
+    // and 256 resident roots. No slot or cache access for the turn page.
+    for (int i = 0; i < 256; ++i) {
+      int args[] = {TL_RESIDENT, 100 + i, 0, TL_SCALAR, i, 0, TL_STEP, 0, 0};
+      assert(!stream_test_pipeline(0, 0, args, 9, 1, 0, 1, -1));
+      assert(gets == i + 1 && tl_session_nmaps == gets && seen.empty());
+    }
+    assert(!tl_session_address(9)); // table is full
+    assert(!stream_test_close(0) && puts_count == 256);
+    return 0;
+  }
   ranges = failure.find("range") == 0;
   for (int fd = 1; fd <= 3; ++fd)
     assert(tl_stream_register(fd, 256, fd == 2) == 0);
@@ -261,7 +289,16 @@ int main(int argc, char **argv) {
   if (service.joinable()) {
     stop = true;
     service.join();
-    assert(grants == drops + (failure == "first" || failure == "next"));
+    assert(grants == drops + (failure == "first" || failure == "next" ||
+                              failure == "stuck"));
+  }
+  if (failure == "stuck") {
+    assert(rc && unmaps == 2 && live == 1 && mapped[1]);
+    assert(stream_test_release(0, 1) && unmaps == 3);
+    assert(tl_stream_find(1)->base == mapped[1] && live == 1);
+    assert(stream_test_close(0) && unmaps == 4 && live == 1);
+    assert(!resources_live && opened == closed);
+    return 0;
   }
   assert(!live && peak <= 2 && !resources_live);
   if (ranges) {
@@ -331,6 +368,6 @@ int main(int argc, char **argv) {
     assert(calls == expected);
   }
   failure = "none";
-  assert(tl_session_dispatch_close() == 0);
+  assert(!stream_test_close(0) && gets == puts_count);
   assert(created == joined && !semaphores && opened == closed);
 }

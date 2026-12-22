@@ -83,6 +83,8 @@ int rpcmem_to_fd(void *p) {
 void rpcmem_free(void *p) {
   for (int i = 0; i < 1024; ++i)
     if (memory[i].host == p) {
+      if (getenv("TL_TEST_RELEASE_TRACE"))
+        TRACE("free %d\n", memory[i].fd);
       free(memory[i].host);
       for (int p = 0; p < MAX_PROCESSES; ++p) {
         assert(!memory[i].mapped[p]);
@@ -107,6 +109,8 @@ int fastrpc_mmap(int d, int fd, void *p, int offset, uint64_t n, int flags) {
   assert(m && m->host == p && m->size == n && !offset && !m->mapped[i]);
   if (fd == g_turn_fd && i == 1 && getenv("TL_TEST_FAIL_TURN_MAP"))
     return -1;
+  if (i == 1 && flags == FASTRPC_MAP_FD_DELAYED && getenv("TL_TEST_SECOND_MAP"))
+    return -1;
   if (m->recycle[i]) {
     assert(flags == FASTRPC_MAP_FD_DELAYED);
     if (getenv("TL_TEST_IOVA_REGISTER"))
@@ -126,8 +130,11 @@ int fastrpc_munmap(int d, int fd, void *p, uint64_t n) {
   assert(by_fd(fd)->host == p && by_fd(fd)->size == n);
   int i = process_for(d);
   assert(by_fd(fd)->mapped[i] && by_fd(fd)->delayed[i] != 2);
-  if (by_fd(fd)->recycle[i] && getenv("TL_TEST_IOVA_RETIRE"))
-    return -1; // one failure, then cleanup after descriptor release
+  if ((by_fd(fd)->recycle[i] && getenv("TL_TEST_IOVA_RETIRE")) ||
+      (by_fd(fd)->delayed[i] && getenv("TL_TEST_HOST_UNREGISTER"))) {
+    TRACE("failed unmap %d %d\n", fd, d);
+    return -1;
+  }
   TRACE("unmap %d %d\n", fd, d);
   by_fd(fd)->mapped[i] = 0;
   return 0;
@@ -145,22 +152,27 @@ int seq_test_close(remote_handle64 h) {
   TRACE("close %d\n", (int)h);
   assert(!lease && acquires == releases);
   assert(threads_created == threads_joined);
-  if (getenv("TL_TEST_IOVA_NO_MAP")) {
-    // Driver registration succeeded but HAP_mmap failed. Verify the
-    // untouched driver entry stays alive until process teardown, then
-    // model kernel reclamation here for the native harness.
-    struct allocation *m = by_fd(g_buffers[0].fd);
-    assert(m && m->host && m->mapped[h] && m->delayed[h]);
-    assert(!m->recycle[h] && !g_buffers[0].retired);
-    m->mapped[h] = 0;
-    rpcmem_free(m->host);
+  // Only quarantined storage can survive through the last PD close.
+  for (int i = 0; i < 1024; ++i) {
+    if (!memory[i].host)
+      continue;
+    struct session_buffer *b = g_buffers;
+    while (b != g_buffers + MAX_BUFFERS && b->ptr != memory[i].host)
+      ++b;
+    assert(b != g_buffers + MAX_BUFFERS && b->quarantined);
+    TRACE("retained %d at close %d\n", b->fd, (int)h);
+    if (getenv("TL_TEST_IOVA_NO_MAP") || getenv("TL_TEST_IOVA_RETIRE"))
+      assert(b->held && memory[i].mapped[h] && !memory[i].recycle[h]);
   }
-  for (int i = 0; i < 1024; ++i)
-    assert(!memory[i].host);
   return getenv("TL_TEST_CLOSE_ERROR") ? 0x1005 : 0;
 }
 int seq_test_release(remote_handle64 h, int32_t fd) {
   struct allocation *m = by_fd(fd);
+  if (getenv("TL_TEST_RELEASE_TRACE") && fd != g_turn_fd)
+    TRACE("release %d %d\n", fd, (int)h);
+  if (m && (m->recycle[h] || m->delayed[h]) &&
+      (getenv("TL_TEST_DSP_RELEASE") || (h == 0 && getenv("TL_TEST_ROLLBACK"))))
+    return AEE_EBADPARM;
   if (m && m->recycle[h]) {
     m->recycle[h] = 0;
     return 0;
@@ -168,7 +180,7 @@ int seq_test_release(remote_handle64 h, int32_t fd) {
   assert(m && m->mapped[h]);
   if (m->delayed[h]) {
     assert(m->delayed[h] == 2);
-    m->delayed[h] = 0;
+    m->delayed[h] = 1;
   }
   return 0;
 }
@@ -184,6 +196,8 @@ int seq_test_stream(remote_handle64 h, int32_t fd, uint32_t bytes,
   assert(m && m->delayed[h] == 1 && m->size == bytes);
   assert(writable == 0 || writable == 1);
   m->delayed[h] = 2;
+  if (h == 1 && (getenv("TL_TEST_SECOND_STREAM") || getenv("TL_TEST_ROLLBACK")))
+    return AEE_EBADPARM; // installed metadata, lost the success reply
   return 0;
 }
 

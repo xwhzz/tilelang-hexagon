@@ -518,7 +518,10 @@ barrier and does not release resources or drain DMA. See the
   - **Stage order and budget.** `s.pipeline([(kernel, process, args), ...], steps)`
     permits repeated process indices. Each process runs its stages in list order
     within each step. For ordinary stages the global turn is `step * stage_count + stage_index`.
-    A single participating process needs no peer wait. The Session option
+    A lone resident stage uses no turn slot in the DSP's 256-entry
+    address table. Multiple strict participants reserve one entry per PD
+    for the shared 4 KiB page. Linux v73 recycling uses that page even
+    with one participant. The Session option
     `streamed_budget` defaults to 512 MiB per process, separate from resident
     buffers and runtime overhead. Before sending the pipeline, the host checks
     the union of each local stage's streamed allocations and the next local
@@ -531,7 +534,11 @@ barrier and does not release resources or drain DMA. See the
     Set `prefetch=False` on the Session or an individual pipeline to map inline.
     Both modes use the same budget. After workers and DMA complete, the process
     retires unneeded mappings. A failed map ends the pipeline and closes the
-    Session.
+    Session. Streamed `free()` and normal shutdown with live streams wait
+    for an acknowledgement. If DSP release, host unregistration or rollback
+    cannot be confirmed, the agent stops accepting calls, closes the PDs
+    and leaves the affected allocation for process exit. It never frees or
+    reuses that storage while the PD may still own a mapping.
   - **SA8650 IOVA recycling.** On Linux v73, the BSP retains an I/O virtual
     address (IOVA) after `HAP_munmap`. Each process requests a delayed
     registration from the agent just before mapping a streamed fd. The
@@ -552,7 +559,9 @@ barrier and does not release resources or drain DMA. See the
     `streamed_budget=208 << 20, iova_budget=208 << 20` when each stage
     streams one weight. Leave additional space for resident buffers,
     other Sessions and runtime mappings. Fragmentation or other users of
-    the context bank can still cause a mapping failure.
+    the context bank can still cause a mapping failure. The
+    [LLM stage planner](../examples/hexagon/llm/README.md#qwen3) checks a
+    separate total for each FastRPC session, including resident mappings.
   - **Arguments.** Each parameter takes, per call, a `DeviceBuffer`, a tensor (copied
     inline), or a by-value int32, uint32 or float32 scalar. A uint32 argument accepts Python
     integers from 0 through 2³² − 1. The host converts a Python coefficient
@@ -619,10 +628,13 @@ barrier and does not release resources or drain DMA. See the
   - **Cross-domain pipelines.** The two cDSPs have independent VTCM, addresses
     and caches. Use `T.annotate_dma_only` for buffers exchanged by kernels.
     By default stages execute one at a time in global order across domains.
-    Only a pipeline with multiple participants needs a shared turn page in
-    a mixed-domain Session. A DSP waiting 30 seconds for its turn signals
-    abort. The Session closes on the resulting fatal reply. A stuck kernel or
-    FastRPC operation may still prevent a reply. To run independent kernels
+    A participant waiting 30 seconds for a cross-domain turn signals abort.
+    The Session closes on the resulting fatal reply. Same-domain resident
+    turns have no per-turn limit. For all multi-participant pipelines, a
+    caller that fails before DSP entry signals peers on a separate abort
+    line. The agent also bounds the entire call by the Session timeout.
+    A stuck kernel or FastRPC operation may still prevent a reply.
+    To run independent kernels
     concurrently from two threads, use two Sessions, one per domain.
 
 ### Gang stages and overlapped steps on SA8650
@@ -687,6 +699,9 @@ ring_depth=2)`. The runtime enforces these dependencies. The caller must
 match kernel indexing and buffer sizes to the declared depth.
 
 Each cross-device wait in these schedules has a five-second DSP deadline.
+Gang barriers, ring dependencies and IOVA acknowledgements poll briefly,
+then request at least `QURT_TIMER_MIN_DURATION` per sleep (100 µs on the
+tested SDK).
 Each member publishes its own epoch on a separate cache line. Failure
 signals abort to the other participants. The agent reserves five seconds
 for cleanup and one for the reply within the Session timeout. If a FastRPC

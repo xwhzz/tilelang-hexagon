@@ -17,7 +17,7 @@ import torch
 
 import bundle
 from model import Config
-from placement import Placement, normalize_placement
+from placement import V73_BANK_LIMIT, V79_STREAMED_KV_LIMIT, Placement, normalize_placement, target_arch
 
 if TYPE_CHECKING:
     from tilelang.hexagon.runtime.session import DeviceBuffer, Session
@@ -92,14 +92,41 @@ class Buffer:
 class BufferPlan:
     """One entry per allocation. Shared buffers count once in each mapping."""
 
-    def __init__(self, processes: int, budget: int, *, page_size: int = 1):
+    def __init__(self, processes: int, budget: int, *, page_size: int = 1, turn_bytes: int = 0):
         self.budget = budget
+        self.limit = "process VA"
+        self.turn_bytes = turn_bytes
+        self.grant_limit = None
         self.processes = processes
         self.page_size = page_size
         self.buffers: dict[str | tuple, Buffer] = {}
         self.views = {}
         # Extra allocations with disjoint lifetimes, outside the resident set.
         self.temporary = [0] * processes
+
+    @classmethod
+    def for_target(cls, processes, arch, *, streamed=False, streamed_kv=False, gang=False):
+        """Budget a candidate before choosing the layer cut.
+
+        Each PD has its own VA and (on SA8650) context bank. The Linux
+        recycler also caps outstanding *streamed* grants across a domain.
+        Only P2 uses that channel, always with just one PD.
+        """
+        import decode_fp16 as fp
+        from tilelang.hexagon.runtime.session import _DEFAULT_IOVA_BUDGET, _TURN_BYTES
+
+        recycle = arch == "v73" and streamed
+        # P3 also decodes in strict turns. P4 only uses its explicit gang
+        # control buffer. A lone v73 recycler uses the page for grants.
+        turn = recycle or (processes > 1 and not gang)
+        plan = cls(processes, fp.PROCESS_BUDGET, page_size=4096, turn_bytes=_TURN_BYTES if turn else 0)
+        if arch == "v73" and plan.budget > V73_BANK_LIMIT:
+            plan.budget, plan.limit = V73_BANK_LIMIT, "v73 IOVA bank"
+        if arch == "v79" and streamed_kv and plan.budget > V79_STREAMED_KV_LIMIT:
+            plan.budget, plan.limit = V79_STREAMED_KV_LIMIT, "v79 streamed KV"
+        if recycle:
+            plan.grant_limit = _DEFAULT_IOVA_BUDGET
+        return plan
 
     def add(self, key, nbytes: int, processes=None, fill=None, *, stream_stage: int | None = None, writable: bool = False) -> None:
         if key in self.buffers or key in self.views:
@@ -150,13 +177,17 @@ class BufferPlan:
 
     def check(self) -> list[int]:
         """Check all mappings before opening a session or allocating a buffer."""
-        # Views share the agent handle of their root. The DSP's separate
-        # address table also holds the turn word in multi-process sessions.
-        if len(self.buffers) + int(any(self.temporary)) > 256:
+        from tilelang.hexagon.runtime.session import _MAX_BUFFERS
+
+        # Views share the agent handle of their root. A turn page consumes
+        # one resident address-table slot, but no agent buffer ID.
+        if len(self.buffers) + int(any(self.temporary)) > _MAX_BUFFERS:
             raise ValueError("stage plan exceeds the session buffer limit")
-        handles = [int(self.processes > 1) + int(bool(n)) for n in self.temporary]
+        handles = [int(bool(self.turn_bytes)) + int(bool(n)) for n in self.temporary]
         streamed = self.streamed_budget
-        totals = [n + streamed for n in self.temporary]
+        if self.grant_limit is not None and streamed > self.grant_limit:
+            raise ValueError(f"streamed window needs {streamed} bytes, domain IOVA grant budget {self.grant_limit} bytes")
+        totals = [self._mapped(n) + self.turn_bytes + streamed for n in self.temporary]
         for key, buf in self.buffers.items():
             if not 0 < buf.nbytes < 1 << 31:
                 raise ValueError(f"buffer {key} needs {buf.nbytes} bytes, expected a positive size below 2 GiB")
@@ -168,12 +199,12 @@ class BufferPlan:
                     handles[p] += 1
                     totals[p] += self._mapped(buf.nbytes)
         for p, total in enumerate(totals):
-            if handles[p] > 256:
+            if handles[p] > _MAX_BUFFERS:
                 raise ValueError(f"process {p} exceeds the resident mapping limit")
             if self.temporary[p] >= 1 << 31:
                 raise ValueError(f"process {p} needs a temporary buffer of {self.temporary[p]} bytes, expected below 2 GiB")
             if total > self.budget:
-                raise ValueError(f"process {p} needs {total} bytes including scratch, budget {self.budget} bytes")
+                raise ValueError(f"process {p} needs {total} bytes including scratch, {self.limit} budget {self.budget} bytes")
         return totals
 
     def allocate(self, session: Session, path: str, device_path: str | None) -> dict:
@@ -213,12 +244,14 @@ def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, 
     return seconds
 
 
-def _fp16_buffers(c: Config, header: dict, max_pos: int, max_tokens: int, rows: int | None, stages: list[Stage], row_major: bool):
+def _fp16_buffers(
+    c: Config, header: dict, max_pos: int, max_tokens: int, rows: int | None, stages: list[Stage], row_major: bool, arch: str
+):
     """FP16's resident set and initializers, in the original request order."""
     import decode_fp16 as fp
     import prefill_fp16
 
-    plan = BufferPlan(len(stages), fp.PROCESS_BUDGET)
+    plan = BufferPlan.for_target(len(stages), arch)
     D, F, HD = c.dim, c.ff, c.head_dim
 
     def tensor(key, name, processes=None, start=0, count=None):
@@ -280,7 +313,7 @@ def _fp16_buffers(c: Config, header: dict, max_pos: int, max_tokens: int, rows: 
     return plan
 
 
-def plan_fp16(c: Config, header: dict, max_pos: int, processes, max_tokens: int, rows: int | None):
+def plan_fp16(c: Config, header: dict, max_pos: int, processes, max_tokens: int, rows: int | None, *, target=None):
     """Choose the first placement whose actual FP16 allocations fit.
 
     Prefer the row-major copy, but in a single process drop it before
@@ -291,12 +324,13 @@ def plan_fp16(c: Config, header: dict, max_pos: int, processes, max_tokens: int,
     def cost(layers):
         return fp.stage_bytes(c, header, max_pos, layers)
 
+    arch = target_arch(target)
     failure = None
     for stages in placements(c.layers, processes, cost):
         ranges = [s.layers for s in stages]
         preferred = fp.row_major_embedding(c, header, max_pos, ranges)
         for row_major in (True, False) if preferred and len(stages) == 1 else (preferred,):
-            plan = _fp16_buffers(c, header, max_pos, max_tokens, rows, stages, row_major)
+            plan = _fp16_buffers(c, header, max_pos, max_tokens, rows, stages, row_major, arch)
             try:
                 plan.check()
             except ValueError as error:
@@ -353,8 +387,8 @@ def open_fp16(c: Config, header: dict, path: str, device_path: str | None, max_p
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.runtime.session import Session
 
-    stages, plan, row_major = plan_fp16(c, header, max_pos, processes, max_tokens, rows)
     target = determine_target("hexagon", return_object=True)
+    stages, plan, row_major = plan_fp16(c, header, max_pos, processes, max_tokens, rows, target=target)
     kernels = [(fp.make_decode(c, max_pos, max_tokens, st.layers, row_major_embedding=row_major), []) for st in stages]
     if rows:
         kernels += [
@@ -477,6 +511,7 @@ def _qwen3_buffers(
     stages: list[Stage],
     streamed: bool,
     *,
+    arch: str,
     streamed_kv=False,
     tensor_parallel=False,
     overlap=False,
@@ -488,7 +523,7 @@ def _qwen3_buffers(
     import decode_fp16 as fp
     import decode_qwen3 as q
 
-    plan = BufferPlan(1 if streamed else len(stages), fp.PROCESS_BUDGET, page_size=4096)
+    plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed, streamed_kv=streamed_kv, gang=tensor_parallel)
     first, last = stages[0].process, stages[-1].process
 
     def tensor(name, st=None):
@@ -511,8 +546,6 @@ def _qwen3_buffers(
         if rows:
             from prefill_int8 import PROFILE_WORDS
 
-            # SA8650 has about 3.5 GiB of IOVA in each cDSP's context bank.
-            plan.budget = min(plan.budget, 3584 << 20)
             plan.add("batch_x", rows * c.dim * 4)
             # Attention and SwiGLU publish into the same shared rows, with
             # the O exchange between them. Only local columns need partials.
@@ -627,7 +660,17 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
     if placement.tensor_parallel:
         parts = [Stage(p, range(c.layers), p, first=True, last=True) for p in range(2)]
         plan = _qwen3_buffers(
-            c, header, max_pos, max_tokens, parts, False, tensor_parallel=True, rows=rows, workers=workers, profile=profile
+            c,
+            header,
+            max_pos,
+            max_tokens,
+            parts,
+            False,
+            arch=placement.arch,
+            tensor_parallel=True,
+            rows=rows,
+            workers=workers,
+            profile=profile,
         )
         if placement.profile_decode:
             import decode_profile as prof
@@ -669,14 +712,13 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
             max_tokens,
             parts,
             streamed,
+            arch=placement.arch,
             streamed_kv=stream_cache,
             overlap=overlap,
             rows=rows,
             workers=workers,
             profile=profile,
         )
-        if stream_cache and placement.streamed_kv_limit is not None:
-            plan.budget = min(plan.budget, placement.streamed_kv_limit)
         try:
             plan.check()
         except ValueError as error:

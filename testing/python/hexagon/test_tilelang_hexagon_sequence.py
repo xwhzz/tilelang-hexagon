@@ -113,9 +113,10 @@ def agent(native_agent, request):
     domains = tuple(processes) if isinstance(processes, list) else (3,) * processes
     processes = len(domains)
     env = os.environ.copy()
-    if len(set(domains)) > 1:
+    if len(set(domains)) > 1 or isinstance(fault, str):
         env["TL_TEST_TRACE"] = "1"
     if isinstance(fault, str):
+        env["TL_TEST_RELEASE_TRACE"] = "1"
         env[f"TL_TEST_{fault}"] = "1"
     elif fault is not None:
         env["TL_TEST_FAIL_CREATE_AFTER"] = str(fault)
@@ -149,7 +150,8 @@ def agent(native_agent, request):
         instance.close()
         error = proc.stderr.read().decode()
         proc.stderr.close()
-        assert proc.returncode == (124 if fault in ("HUNG_RPC", "HUNG_IOVA") else 0), error
+        quarantined = fault in ("DSP_RELEASE", "HOST_UNREGISTER", "ROLLBACK", "IOVA_NO_MAP", "IOVA_RETIRE")
+        assert proc.returncode == (124 if fault in ("HUNG_RPC", "HUNG_IOVA") else int(quarantined)), error
         assert "ERROR:" not in error and "runtime error:" not in error, error
 
 
@@ -770,6 +772,54 @@ def test_streamed_host_update_requires_every_process(agent, tmp_path):
     assert weight.read(3) == b"new"
 
 
+@pytest.mark.parametrize(("agent", "registered"), [(([3, 4], "SECOND_MAP"), 1), (([3, 4], "SECOND_STREAM"), 2)], indirect=["agent"])
+def test_stream_registration_rolls_back_before_reusing_slot(agent, registered):
+    with pytest.raises(RuntimeError, match="could not allocate"):
+        agent.buffer(128, streamed=True)
+    replacement = agent.buffer(128, [0], streamed=True)
+    assert replacement.id == 0 and replacement._allocation.generation == 1
+    replacement.free()
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert sum(line.startswith("map 100 ") for line in trace) == registered
+    for p in range(registered):
+        assert trace.index(f"release 100 {p}") < trace.index(f"unmap 100 {3 + p}") < trace.index("free 100")
+    assert trace.index("free 100") < trace.index("map 101 3 1")
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "ROLLBACK")], indirect=True)
+def test_failed_stream_rollback_quarantines_and_closes(agent):
+    with pytest.raises(RuntimeError, match="rollback unconfirmed.*quarantined"):
+        agent.buffer(128, streamed=True)
+    assert agent._closed
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace.count("release 100 0") == 1 and "unmap 100 3" not in trace
+    assert trace.index("release 100 1") < trace.index("unmap 100 4")
+    assert "free 100" not in trace and trace[-1] == "retained 100 at close 1"
+
+
+@pytest.mark.parametrize(("agent", "host"), [(([3, 4], "DSP_RELEASE"), False), (([3, 4], "HOST_UNREGISTER"), True)], indirect=["agent"])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_unconfirmed_stream_release_invalidates_session(agent, host, explicit):
+    weight = agent.buffer(128, streamed=True)
+    other = agent.buffer(128)
+    agent.pipeline([(agent.kernels[0], 0, [weight, 1])], 1)
+    with pytest.raises(RuntimeError, match="streamed release unconfirmed.*quarantined"):
+        if explicit:
+            weight.free()
+        else:
+            agent.close()
+    assert agent._closed and not weight._allocation.alive and not other._allocation.alive
+    with pytest.raises(ValueError, match="closed"):
+        agent.buffer(128)
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert "free 100" not in trace and "free 101" in trace
+    for p in range(2):
+        assert trace.count(f"release 100 {p}") == 1 and f"unmap 100 {3 + p}" not in trace
+        assert trace.index(f"release 100 {p}") < trace.index(f"close {p}") < trace.index(f"retained 100 at close {p}")
+        assert trace.count(f"failed unmap 100 {3 + p}") == int(host)
+
+
 def test_streamed_buffers_require_stages_and_explicit_writes(agent):
     k = agent.kernels[0]
     ro = agent.buffer(128, streamed=True)
@@ -933,13 +983,25 @@ def test_streamed_iova_validation(agent):
     agent.pipeline([stage(b), stage(b, 1)], 2)  # reuse after local validation errors
 
 
-@pytest.mark.parametrize("agent", [(1, "IOVA_REGISTER"), (1, "IOVA_RETIRE"), (1, "IOVA_NO_MAP")], indirect=True)
-def test_recycle_driver_error_closes_session(agent):
+@pytest.mark.parametrize(
+    ("agent", "registered", "unregisters"),
+    [((1, "IOVA_REGISTER"), False, 0), ((1, "IOVA_RETIRE"), True, 1), ((1, "IOVA_NO_MAP"), True, 0)],
+    indirect=["agent"],
+)
+def test_recycle_driver_error_closes_session(agent, registered, unregisters):
     agent._recycle_iova = True
     weight = agent.buffer(128, streamed=True)
     with pytest.raises(RuntimeError, match="mapping or RPC failed"):
         agent.pipeline([(agent.kernels[0], 0, [weight, 1])], 1)
     assert agent._closed
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace.count("map 100 3 1") == int(registered)
+    assert trace.count("failed unmap 100 3") == unregisters
+    if registered:
+        assert "free 100" not in trace and trace[-1] == "retained 100 at close 0"
+        assert "unmap 100 3" not in trace
+    else:
+        assert "free 100" in trace
 
 
 @pytest.mark.parametrize("agent", [(1, "HUNG_IOVA")], indirect=True)

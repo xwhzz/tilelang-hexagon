@@ -24,7 +24,9 @@ static int qurt_mem_cache_clean(qurt_addr_t, int, int, int) { abort(); }
 static int HAP_munmap(void *, int) { abort(); }
 static void *HAP_mmap(void *, int, int, int, int, int) { abort(); }
 static qurt_sem_t *tl_stage_wake;
+#define QURT_TIMER_MIN_DURATION 100uL
 static void qurt_sleep(int us) {
+  assert(us >= QURT_TIMER_MIN_DURATION);
   std::this_thread::sleep_for(std::chrono::microseconds(us));
 }
 static uint64_t HAP_perf_get_qtimer_count() {
