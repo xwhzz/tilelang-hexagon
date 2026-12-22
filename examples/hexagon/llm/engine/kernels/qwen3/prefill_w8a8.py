@@ -20,7 +20,7 @@ from ...weights.w8a8 import SIGMOID_MIN_INPUT
 from ..common.attention import KEYS, LOG2E, flash_softmax, flash_stamp, normalize_flash_head
 from ..common.gang import gang_barrier
 from ..common.kv import POS_BLOCK, kv_layouts, kv_plan
-from ..common.profile import (
+from ..common.profile_prefill import (
     COUNTERS,
     EPILOGUE,
     FALLBACK_CHUNKS,

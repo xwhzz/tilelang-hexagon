@@ -14,7 +14,7 @@ from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
 from ...model.config import is_lfm2
 from ..common.attention import KEYS, LOG2E, flash_kv_head, flash_stamp, normalize_flash_head
-from ..common.profile import (
+from ..common.profile_prefill import (
     COUNTERS,
     EPILOGUE,
     FALLBACK_CHUNKS,

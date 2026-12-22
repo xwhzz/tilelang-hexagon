@@ -28,8 +28,8 @@ import time
 
 import torch
 
-from engine.kernels.common import decode_profile as prof
-from engine.kernels.common.profile import COUNTERS, PHASES
+from engine.kernels.common import profile_decode as prof
+from engine.kernels.common.profile_prefill import COUNTERS, PHASES
 from engine.weights import bundle
 from engine.runtime.decoder import Decoder
 from engine.runtime.cli import add_placement_arguments, add_prefill_arguments, placement_options, prefill_options

@@ -6,8 +6,8 @@ import torch
 
 from .. import kernels as dispatch
 from ..kernels import make_decode
-from ..kernels.common import decode_profile as prof, kv
-from ..kernels.common.profile import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
+from ..kernels.common import profile_decode as prof, kv
+from ..kernels.common.profile_prefill import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
 from ..kernels.common.q4 import NW
 from ..kernels.lfm.decode_q4 import rope_tables
 from ..kernels.lfm.prefill_q4 import make_prefill

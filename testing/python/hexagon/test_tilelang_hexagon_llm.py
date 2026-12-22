@@ -1,6 +1,6 @@
 """LFM2 and LFM3 on Hexagon (examples/hexagon/llm): the reference, the
 bundles, and the 4-bit decode and prefill kernels, on small random models
-with the real ones' structures (tiny.py)."""
+with the real ones' structures (engine/model/tiny.py and engine/weights/tiny_q4.py)."""
 
 import json
 import math
@@ -42,7 +42,7 @@ from engine.weights.evaluate import BundleModel, StreamedBundleModel, perplexity
 from engine.weights.q4 import build_tensors  # noqa: E402
 from engine.model.tiny import random_weights, tiny_lfm3  # noqa: E402
 from engine.weights.rtn import rtn  # noqa: E402
-from engine.weights.tiny import tiny, tiny_qwen3  # noqa: E402
+from engine.weights.tiny_q4 import tiny, tiny_qwen3  # noqa: E402
 
 DEVICE = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
 FP16_SOURCE_TARGET = {"kind": "hexagon", "mcpu": "hexagonv79"}
@@ -1970,7 +1970,7 @@ int main(int argc, char **argv) {
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_token_batch_gate_scale_guard_on_simulator(arch, tmp_path):
     import numpy as np
-    from engine.kernels.common.profile import COUNTERS, FALLBACK_CHUNKS, FAST_CHUNKS
+    from engine.kernels.common.profile_prefill import COUNTERS, FALLBACK_CHUNKS, FAST_CHUNKS
     from engine.kernels.lfm.prefill_w8a8 import gate_epilogue, gate_scales, swiglu
     from engine.weights.w8a8 import backend_half_tables
 
@@ -2295,7 +2295,7 @@ def test_bench_reports_the_prefill_it_runs(w8a8, fp16, rows, workers, expected):
 def test_token_batch_adaptive_profile(n, count):
     from types import SimpleNamespace
 
-    from engine.kernels.common.profile import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
+    from engine.kernels.common.profile_prefill import COUNTERS, PHASES, PROFILE_WORDS, profile_batches
 
     decoder = Decoder.__new__(Decoder)
     decoder.adaptive_prefill = decoder.profile_prefill = True
@@ -2383,7 +2383,7 @@ def test_token_batch_prefill_lowering(tiny_bundle, rows, workers, profile):
 @pytest.mark.parametrize("rows", [128, 1024])
 def test_token_batch_prefill_state_and_continuation(tiny_bundle, rows, tmp_path, monkeypatch):
     from engine.weights import q4 as quantize
-    from engine.kernels.common.profile import COUNTERS, PHASES
+    from engine.kernels.common.profile_prefill import COUNTERS, PHASES
     from tilelang.hexagon.target import hexagon_arch
 
     c, weights, codes, path = tiny_bundle

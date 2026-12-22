@@ -60,7 +60,7 @@ prefill equal the decode's.
   totals agree to 0.1%, and runs agree to about 0.5%: the steadiest
   measure.
 - **Correctness gates.**
-  - The tiny model (`engine/model/tiny.py`) against the reference, in the device tests.
+  - The tiny model (`engine/weights/tiny_q4.py`) against the reference, in the device tests.
   - On LFM2-1.2B, the prefill's KV cache against the decode's (a token a
     step) and the 16 tokens generated after it.
   - `ppl.py` on the device against `quantize.py --eval` on the host.

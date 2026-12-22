@@ -17,7 +17,7 @@ from tilelang.hexagon import language as T
 
 from ...model.config import FULL, Config
 from ...weights.panels import TILE
-from ..common import decode_profile as prof
+from ..common import profile_decode as prof
 from ..common.attention import attend
 from ..common.gang import gang_barrier
 from ..common.kv import POS_BLOCK, kv_layouts

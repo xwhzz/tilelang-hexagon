@@ -2,7 +2,7 @@
 
 from tilelang.hexagon import language as T
 
-from . import decode_profile as prof
+from . import profile_decode as prof
 
 
 @T.macro

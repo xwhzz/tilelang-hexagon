@@ -20,6 +20,7 @@ The LFM kernel factories accept `cooperative=False` to reproduce those builds.
 | `quantize.py`, `engine/weights/gptq.py`, `engine/weights/q4.py`, `engine/weights/evaluate.py` | GPTQ for LFM2, RTN bundle packing and streamed Qwen3 decode and prefill references. |
 | `convert.py`, `engine/weights/fp16.py` | The fp16 bundle of an LFM2 or LFM3 checkpoint: its projections in HMX's Crouton tiles. |
 | `engine/weights/bundle.py` | The bundle file: one header and every tensor the kernels read, in their layouts. |
+| `engine/kernels/common/profile_prefill.py`, `engine/kernels/common/profile_decode.py` | W8A8 prefill and tensor-parallel decode counters. |
 | `engine/kernels/common/stream.py` | The weight streams of the kernels (4-bit panels or fp16 Crouton tiles), and the decode's w4a16 GEMV blocks. |
 | `engine/kernels/lfm/decode_q4.py`, `engine/runtime/decoder.py` | LFM2's Q4 decode kernel and the `Decoder` interface for all three models. |
 | `engine/kernels/lfm/decode_fp16.py` | The fp16 decode kernel for LFM2 and LFM3, one token per call and one kernel per stage. |
@@ -36,7 +37,8 @@ The LFM kernel factories accept `cooperative=False` to reproduce those builds.
 | `bench.py` | Prompt processing and token generation on the device, in the style of llama-bench. |
 | `ppl.py` | The bundle's perplexity on the device. |
 | `passkey.py` | Passkey retrieval at a long context on the device. |
-| `engine/model/tiny.py`, `engine/weights/tiny.py` | Small random LFM2, LFM3 and Qwen3 models for tests. |
+| `engine/model/tiny.py` | Small random fp32 models for tests. |
+| `engine/weights/tiny_q4.py` | RTN-quantized LFM2 and Qwen3 test fixtures. |
 | `OPTIMIZATION.md` | How the decode and the prefill got fast: each step's measured gain, what did not help, where the time goes, and what is left. |
 
 ## Qwen3-8B

@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..kernels.common import decode_profile as prof, kv, rope as rotary
-from ..kernels.common.profile import PROFILE_WORDS
+from ..kernels.common import profile_decode as prof, kv, rope as rotary
+from ..kernels.common.profile_prefill import PROFILE_WORDS
 from ..kernels.lfm import decode_fp16 as fp, prefill_fp16
 from ..kernels.qwen3 import decode_q4 as q, prefill_w8a8
 from ..model.config import Config

@@ -3,7 +3,7 @@
 from tilelang.hexagon import language as T
 
 from ...weights.panels import TILE
-from . import decode_profile as prof
+from . import profile_decode as prof
 from .kv import POS_BLOCK
 
 

@@ -28,7 +28,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
-from . import decode_profile as prof
+from . import profile_decode as prof
 
 
 @dataclass

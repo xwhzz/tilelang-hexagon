@@ -9,7 +9,7 @@ from engine.weights import bundle
 from engine.model.config import FULL, Config
 from engine.weights.q4 import build_tensors
 from engine.model.tiny import random_weights
-from engine.weights.tiny import tiny_qwen3
+from engine.weights.tiny_q4 import tiny_qwen3
 
 
 def _header(c):

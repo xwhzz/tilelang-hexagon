@@ -18,7 +18,7 @@ from engine.weights import bundle  # noqa: E402
 from engine.kernels.qwen3 import prefill_w8a8 as pp  # noqa: E402
 from engine.weights import evaluate as quantize  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
-from engine.weights.tiny import tiny_qwen3  # noqa: E402
+from engine.weights.tiny_q4 import tiny_qwen3  # noqa: E402
 from qwen3_test_utils import _header, _shapes, _wide, _write_model  # noqa: E402
 
 
@@ -588,7 +588,7 @@ def test_tensor_parallel_prefill_device(tmp_path, wide):
 
 @device
 def test_exact_width_prefill_device(tmp_path):
-    from engine.kernels.common.profile import PHASES, COUNTERS
+    from engine.kernels.common.profile_prefill import PHASES, COUNTERS
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
 

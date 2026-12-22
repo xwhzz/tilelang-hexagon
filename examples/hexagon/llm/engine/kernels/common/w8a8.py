@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from tilelang.hexagon import language as T
 
-from .profile import HIDDEN_PEAK, HIDDEN_SUBMIT, PREPARE, WEIGHT_SUBMIT, finish, start
+from .profile_prefill import HIDDEN_PEAK, HIDDEN_SUBMIT, PREPARE, WEIGHT_SUBMIT, finish, start
 
 B = R = 64
 ATT = 128

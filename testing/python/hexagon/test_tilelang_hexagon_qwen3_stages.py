@@ -18,7 +18,7 @@ from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
 from engine.runtime import stages  # noqa: E402
 from engine.runtime.decoder import Decoder  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
-from engine.weights.tiny import tiny_qwen3  # noqa: E402
+from engine.weights.tiny_q4 import tiny_qwen3  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -227,7 +227,7 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
 
 def test_qwen3_tensor_parallel_prefill_binding(model, host_session, capsys):
     from bench import print_qwen3_prefill_profile
-    from engine.kernels.common.profile import PHASES, PROFILE_WORDS
+    from engine.kernels.common.profile_prefill import PHASES, PROFILE_WORDS
 
     d = Decoder(model, max_pos=1536, max_tokens=1536, tensor_parallel=True, profile_decode=True, profile_prefill=True)
     try:
@@ -278,7 +278,7 @@ def test_qwen3_tensor_parallel_prefill_binding(model, host_session, capsys):
 
 def test_qwen3_decode_profile(model, host_session, capsys):
     import bench
-    from engine.kernels.common import decode_profile as prof
+    from engine.kernels.common import profile_decode as prof
 
     with pytest.raises(ValueError, match="--profile-decode requires --tensor-parallel"):
         Decoder(model, profile_decode=True)
@@ -795,7 +795,7 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
 
 def test_qwen3_prefill_summary(monkeypatch, capsys):
     import bench
-    from engine.kernels.common.profile import PHASES, COUNTERS
+    from engine.kernels.common.profile_prefill import PHASES, COUNTERS
 
     # Two batches, uneven stages, two workers. Phase maxima on different
     # workers must not count the same time twice. Waits can be nested.
@@ -891,7 +891,7 @@ def test_qwen3_tensor_parallel_device(model):
     reason="requires both SA8650 cDSPs",
 )
 def test_qwen3_tensor_parallel_profile_device(model):
-    from engine.kernels.common import decode_profile as prof
+    from engine.kernels.common import profile_decode as prof
 
     single = _device_result(model, domains=[3])
     d = Decoder(model, max_pos=256, max_tokens=32, tensor_parallel=True, profile_decode=True)
@@ -920,7 +920,7 @@ def test_qwen3_tensor_parallel_profile_device(model):
     ],
 )
 def test_qwen3_batch_pipeline(model, host_session, monkeypatch, rows, options):
-    from engine.kernels.common.profile import PHASES, PROFILE_WORDS
+    from engine.kernels.common.profile_prefill import PHASES, PROFILE_WORDS
 
     class BatchSession(HostSession):
         def pipeline(self, calls, steps):
