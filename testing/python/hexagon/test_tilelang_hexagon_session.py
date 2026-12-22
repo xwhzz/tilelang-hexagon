@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 from threading import Barrier
 import time
 from types import SimpleNamespace
@@ -1006,9 +1007,11 @@ def test_session_dispatch_lifecycle_on_host(tmp_path):
             subprocess.run([str(executable), mode, failure], check=True, timeout=10)
 
 
-def test_session_pipeline_error_propagation_on_host(tmp_path):
+@pytest.fixture(scope="module")
+def pipeline_agent(tmp_path_factory):
     from tilelang.engine.param import KernelParam
 
+    tmp_path = tmp_path_factory.mktemp("pipeline-agent")
     compiler = shutil.which("cc")
     if compiler is None:
         pytest.skip("a host C compiler is required for the pipeline error test")
@@ -1056,7 +1059,45 @@ def test_session_pipeline_error_propagation_on_host(tmp_path):
         check=True,
         timeout=30,
     )
-    subprocess.run([str(executable)], check=True, timeout=10)
+    return executable
+
+
+def test_session_pipeline_error_propagation_on_host(pipeline_agent):
+    subprocess.run([pipeline_agent], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("mode", ["default", "sleep", "unpinned"])
+def test_dynamic_poll_mode(pipeline_agent, monkeypatch, mode):
+    if mode == "default":
+        monkeypatch.delenv("TL_HEXAGON_SERVICE_POLL", raising=False)
+    else:
+        monkeypatch.setenv("TL_HEXAGON_SERVICE_POLL", mode)
+    subprocess.run([pipeline_agent, "poll", mode], check=True, timeout=5)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux CPU affinity")
+def test_dynamic_service_cpu(pipeline_agent, tmp_path):
+    def selected():
+        return int(subprocess.check_output([pipeline_agent, "cpu", tmp_path], timeout=5))
+
+    # Only CPUs 1 and 3 are allowed. CPU 0 is smaller than both.
+    for cpu, freq in enumerate([100, 400, 200, 800]):
+        path = tmp_path / f"cpu{cpu}" / "cpufreq"
+        path.mkdir(parents=True)
+        (path / "cpuinfo_max_freq").write_text(str(freq))
+    assert selected() == 1
+    for cpu, capacity in enumerate([10, 100, 20, 50]):
+        (tmp_path / f"cpu{cpu}" / "cpu_capacity").write_text(str(capacity))
+    assert selected() == 3
+    capacity = tmp_path / "cpu3/cpu_capacity"
+    capacity.write_text("100")
+    assert selected() == -1
+    capacity.write_text("invalid")
+    assert selected() == 1  # Retry the full set using frequency.
+    frequency = tmp_path / "cpu1/cpufreq/cpuinfo_max_freq"
+    frequency.unlink()
+    frequency.mkdir()  # Read fails even under a privileged test runner.
+    assert selected() == -1
 
 
 class _LocalAgent:

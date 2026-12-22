@@ -70,13 +70,16 @@ def test_a_linux_session_does_not_require_adb(monkeypatch):
     monkeypatch.setenv("TILELANG_HEXAGON_HLOS", "linux")
     monkeypatch.setenv("TILELANG_HEXAGON_SSH_HOST", "root@board")
     monkeypatch.setenv("TILELANG_HEXAGON_DOMAIN", "4")
+    monkeypatch.setenv("TL_HEXAGON_SERVICE_POLL", "unpinned")
     monkeypatch.setattr(device.AdbConnection, "list_devices", lambda: pytest.fail("SSH must not discover ADB devices"))
     monkeypatch.setattr(build, "build_cmake_fastrpc", lambda *a, **kw: build.FastRPCArtifacts("skel", agent_exe="agent"))
     monkeypatch.setattr(session.Session, "_start", lambda *a: None)
     with session.Session.of_lowered([], sdk=FakeSDK()) as instance:
         assert instance._conn.ssh_host == "root@board"
         assert instance._conn.serial is None
-        assert instance._domain == 4
+        assert instance.domain == 4
+        monkeypatch.setattr(instance._conn, "start_shell", lambda command: command)
+        assert "export TL_HEXAGON_SERVICE_POLL=unpinned;" in instance._conn.start_host_binary("/private/agent", [])
 
 
 @pytest.mark.parametrize("legacy", ["0", "1"])

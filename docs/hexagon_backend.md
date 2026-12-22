@@ -758,6 +758,16 @@ One agent thread forwards events, checks for cancellation and services
 any IOVA requests. Socket backpressure can fill the rings. Event traffic
 does not extend the call deadline.
 
+While a dynamic call is running, the service thread stays runnable and
+yields on idle polls to avoid periodic wakeups that slow memory-bound DSP
+kernels on v79. It can use a full CPU core. The agent tries to pin this
+thread to a lowest-capacity allowed CPU, using maximum frequency when
+capacity is unavailable. Set either option on the host before opening
+the Session.
+
+- `TL_HEXAGON_SERVICE_POLL=sleep` restores the unpinned 20 µs idle sleep.
+- `TL_HEXAGON_SERVICE_POLL=unpinned` keeps yielding and disables pinning.
+
 Dynamic replies use little-endian frames. An event frame has a `<BBH`
 header (type 1, process, count) and 1–256 `<IIii` records (step, stage,
 tag, value). After all callers return, the agent drains remaining events

@@ -281,6 +281,9 @@ class AdbConnection(HexagonConnection):
         # Preserve stdin on fd 3: POSIX shells otherwise give a background
         # command /dev/null before its redirections are applied.
         command = self._host_command(exe_remote_path, args)
+        poll = self._transport_env.get("TL_HEXAGON_SERVICE_POLL")
+        if poll in ("sleep", "unpinned"):
+            command = f"export TL_HEXAGON_SERVICE_POLL={poll}; {command}"
         # Android mksh can reflect a watcher's untrapped TERM to its process
         # group. Stop only this read watchdog with KILL, then reap it; preserve
         # the agent's saved status and its existing TERM/EOF cancellation.

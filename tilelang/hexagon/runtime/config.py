@@ -92,6 +92,9 @@ def cache_identity() -> dict:
         "remote_dir": remote_dir(hlos()),
         "dsp_library_path": current_environment().get("TILELANG_HEXAGON_DSP_LIBRARY_PATH"),
     }
+    poll = current_environment().get("TL_HEXAGON_SERVICE_POLL")
+    if poll in ("sleep", "unpinned"):
+        identity["service_poll"] = poll
     host = ssh_host() if identity["hlos"] == "linux" else None
     if host is not None:
         identity["transport"] = {
@@ -143,6 +146,7 @@ _SETTINGS = (
     "CMAKE_ROOT_PATH",
     "TILELANG_HEXAGON_REMOTE_DIR",
     "TILELANG_HEXAGON_DSP_LIBRARY_PATH",
+    "TL_HEXAGON_SERVICE_POLL",
     "PATH",
     "TILELANG_HEXAGON_LINUX_RPC_LIB_DIR",
     "TILELANG_HEXAGON_LINUX_CC",

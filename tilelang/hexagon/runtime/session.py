@@ -1354,6 +1354,7 @@ static int serve_session(int port, int connect_timeout_ms) {{
 }}
 
 int main(int argc, char** argv) {{
+  configure_service();
   // A lost release acknowledgement must still reach the PD close loop.
   signal(SIGPIPE, SIG_IGN);
   // The port to listen on, 0 for one the kernel picks, which it reports.

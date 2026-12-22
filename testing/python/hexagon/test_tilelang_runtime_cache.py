@@ -12,6 +12,7 @@ from tilelang.hexagon.runtime.kernel_cache import HexagonKernelCache
 
 @pytest.fixture
 def cache(monkeypatch):
+    monkeypatch.delenv("TL_HEXAGON_SERVICE_POLL", raising=False)
     for name in list(os.environ):
         if name.startswith("TILELANG_HEXAGON_") or name == "HEXAGON_DSP_ARCH":
             monkeypatch.delenv(name)
@@ -36,6 +37,7 @@ def key(cache):
         ("HEXAGON_DSP_ARCH", "v79"),
         ("TILELANG_HEXAGON_DEVICE", "phone"),
         ("TILELANG_HEXAGON_DOMAIN", "4"),
+        ("TL_HEXAGON_SERVICE_POLL", "sleep"),
         ("TILELANG_HEXAGON_DSP_LIBRARY_PATH", "/custom/dsp"),
         ("TILELANG_HEXAGON_SSH_HOST", "root@other"),
         ("TILELANG_HEXAGON_REMOTE_DIR", "/other/remote"),
@@ -54,6 +56,15 @@ def test_configuration_changes_invalidate_key(cache, monkeypatch, name, value):
     assert key(cache) == original
     monkeypatch.setenv(name, value)
     assert key(cache) != original
+
+
+@pytest.mark.parametrize("mode", ["sleep", "unpinned"])
+def test_agent_captures_service_poll_override(monkeypatch, mode):
+    monkeypatch.setenv("TL_HEXAGON_SERVICE_POLL", mode)
+    conn = device.AdbConnection()
+    monkeypatch.delenv("TL_HEXAGON_SERVICE_POLL")
+    monkeypatch.setattr(conn, "start_shell", lambda command: command)
+    assert f"export TL_HEXAGON_SERVICE_POLL={mode};" in conn.start_host_binary("/private/agent", [])
 
 
 def test_automatic_device_selection_is_part_of_key(cache, monkeypatch):

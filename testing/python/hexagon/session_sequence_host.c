@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 // Execute the generated ARM agent natively with a cache-aware fake DSP.
 // Each allocation has distinct CPU and DSP bytes. Omitting either side of
 // Copy's cache protocol corrupts the resident recurrence tested by Python.

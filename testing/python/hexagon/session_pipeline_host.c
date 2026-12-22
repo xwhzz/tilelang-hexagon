@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <unistd.h>
 // Exercise the generated ARM pipeline handler, with real pthread launch/join.
@@ -5,6 +6,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -187,11 +189,21 @@ static AEEResult tl_session_x_stages(remote_handle64 h, const int32_t *schedule,
   return injected[p];
 }
 
+static int sleeps, yields;
+static int count_sleep(const struct timespec *delay, struct timespec *rem) {
+  assert(delay->tv_sec == 0 && delay->tv_nsec == 20000);
+  ++sleeps;
+  return nanosleep(delay, rem);
+}
+#define nanosleep count_sleep
+#define sched_yield() (++yields, sched_yield())
 #define malloc counted_malloc
 #define calloc counted_calloc
 #define free counted_free
 #define recv(...) (errno = EAGAIN, -1)
 // GENERATED_PIPELINE_LAUNCH
+#undef sched_yield
+#undef nanosleep
 static int serve_pipeline(int cli, unsigned char op) {
   // GENERATED_PIPELINE_HANDLER
   return 1;
@@ -420,6 +432,23 @@ static void check_words(void) {
 }
 
 int main(int argc, char **argv) {
+  configure_service();
+  if (argc == 3 && !strcmp(argv[1], "poll")) {
+    int sleep = !strcmp(argv[2], "sleep");
+    assert((service_cpu == -1) == !!strcmp(argv[2], "default"));
+    service_idle(1);
+    assert(sleeps == sleep && yields == !sleep);
+    service_idle(0); // A blocked final drain still backs off.
+    assert(sleeps == sleep + 1 && yields == !sleep);
+    return 0;
+  }
+#ifdef __linux__
+  if (argc == 3 && !strcmp(argv[1], "cpu")) {
+    uint64_t allowed[TL_CPU_WORDS] = {(1u << 1) | (1u << 3)};
+    printf("%d\n", smallest_cpu(argv[2], allowed));
+    return 0;
+  }
+#endif
   // Isolate either fault when checking that an older handler fails this test.
   if (argc == 2) {
     assert(strcmp(argv[1], "sync") == 0 || strcmp(argv[1], "giveup") == 0);
