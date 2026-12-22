@@ -240,10 +240,11 @@ multi-kernel programs. The board must allow loopback TCP forwarding for the
 agent connection.
 
 The SA8650 has two cDSPs, domains 3 and 4. `TILELANG_HEXAGON_DOMAIN` selects the
-cDSP that compiled kernels and sessions use by default. A program that uses
-both opens a session on each with `Session(..., domain=3)` and
-`Session(..., domain=4)`; see Sessions in the
-[backend guide](hexagon_backend.md).
+cDSP that compiled kernels and sessions use by default. For a pipeline
+across both, use `Session(kernels, processes=2, domains=[3, 4])`.
+Independent callers can open separate Sessions with `domain=3` and
+`domain=4`. See [Sessions](hexagon_backend.md#sessions) and the
+[Qwen3-8B board commands](../examples/hexagon/llm/README.md#board-commands-sa8650-linux-v73).
 
 For a local environment, set the captured runtime directory as well.
 

@@ -92,19 +92,16 @@ These are the decisions that keep the adaptation small and the code navigable.
   Crouton matrices), `hvx_gemm.h` and `hmx_gemm.h` (the GEMMs that are functions of
   their own), `worker.h` (the HW-thread pool).
 - **Layer 5** — `tilelang/hexagon/runtime/`: `session.py` builds kernels into one
-  skel and runs them through an Android or Linux agent that holds their FastRPC session
-  and device-resident buffers, over a socket forwarded by ADB or SSH. A session can span up
-  to four DSP processes per domain (`Session(..., processes=P)`), each with its
-  own 4 GB of addresses. A buffer maps into the processes it names. A kernel runs on
-  the one it is called on. Each process caches its own lines of a buffer, so data
-  that crosses processes moves by DMA (`T.annotate_dma_only`). `Session.pipeline`
-  runs ordered stages with one FastRPC call per participating process. The
-  processes pass a turn word on the DSP. Within one cDSP a handoff during
-  polling costs about 0.2 µs. After 512 misses the waiter requests the QuRT
-  minimum sleep (100 µs) between polls to leave hardware threads available
-  to the running stage. A FastRPC call costs about 300 µs. When VTCM changes
-  hands, the resource manager zeroes it in about 72 µs for the 8 MiB on a v79, and this
-  firmware does not let a client turn the zeroing off. `build.py`/`env.py`
+  skel and runs them through an Android or Linux agent. The agent holds the
+  FastRPC handles and device buffers. The host reaches it over a forwarded
+  socket. A Session can span up to four DSP processes per domain, each with
+  its own 4 GiB address space.
+  [Sessions](#sessions) can keep buffers resident or map them for selected
+  stages. `Session.pipeline` uses one pipeline FastRPC per participating
+  process. Strict stages take turns, gangs run together on two cDSPs,
+  and a ring of handoff slots lets successive steps overlap.
+  On v79 a FastRPC call costs about 300 µs. When VTCM changes hands,
+  the resource manager zeroes 8 MiB in about 72 µs. `build.py`/`env.py`
   drive the Hexagon SDK build, and `fastrpc.py` holds the pieces of a project the
   skels share. `adapter.py` is `tilelang.compile`'s: on both Android and Linux, a
   compiled kernel uses a resident session of one kernel. Android uses ADB; Linux
@@ -455,192 +452,296 @@ barrier and does not release resources or drain DMA. See the
   allocated outputs. Supplying every output returns `None`. Kernels can read the
   initial values of supplied outputs. Writable views must have distinct elements
   and separate address ranges from other inline arguments.
-- **Sessions** (`tilelang.hexagon.runtime.session.Session`) serve models.
-  - **Kernels.** Several kernels build into one skel and share one agent and one
-    FastRPC session: one persistent worker pool per DSP process. Each lowers under its
-    own pass configs (`T.annotate_pass_configs`), as `tilelang.compile` lowers it, so a
-    prefill can have fast math while the decode beside it keeps its arithmetic. Lowered
-    sources are cached on disk (`$TILELANG_CACHE_DIR/hexagon_lowered`), keyed by the
-    kernel's script, the target, its pass configs and the compiler (tilelang's version,
-    native libraries and Python sources): the LFM2 decode lowers in 36 s, and in 2 s
-    from the cache.
-  - **Connection ownership.** One control socket owns the resident agent. Socket
-    EOF or a truncated request releases its buffers and FastRPC handles and
-    exits, including over legacy Linux ADB where shell stdin may remain open.
-    An executing synchronous FastRPC call must return before EOF is observed;
-    this does not preempt a stuck kernel. Before the first control connection,
-    the agent waits at most `ready_timeout` seconds (30 by default). Each Session
-    uses a private device directory, including concurrent Android sessions.
-    An interrupted or failed wire exchange closes the Session and invalidates
-    its buffers; a complete kernel-error reply remains recoverable. No partial
-    exchange is retried on the same stream.
-  - **Resources.** Each run takes and gives the process's cached VTCM/HMX context,
-    on the execution thread after workers finish, including kernel errors. DSP
-    power votes, execution threads, the worker pool, and resident DDR retain their
-    Session lifetime. The context's VTCM address stays fixed; its contents are not
-    preserved between runs. Cached take/give is the only resource lifecycle;
-    there is no separate resource-lifetime setting. A cooperative kernel also gives
-    the context back and takes it again within a run, at a checkpoint where a
-    release request is pending, and restores its VTCM.
-  - **Resident buffers.** A `DeviceBuffer` is rpcmem, uncached on the CPU and mapped
-    into the DSP once (`fastrpc_mmap` with `FASTRPC_MAP_FD`). Kernels reach it by fd
-    (`HAP_mmap_get`, resolved once), so a 512 MB resident argument adds no per-call
-    cost. The host writes a buffer, or has the agent read a byte range of a file on
-    the device into it (512 MB in 0.12 s). A buffer is under 2 GiB (`rpcmem_alloc`
-    takes an `int`), and the DSP's 4 GB of addresses fragment under large ones: seven
-    of 512 MiB map, while LFM3-1.7B's 3.5 GB of weights map as a buffer per tensor,
-    the largest first. Before a host write, the DSP writes its cached lines of the
-    bytes back and drops them, so a dirty line a kernel left cannot overwrite the
-    host's bytes later; before a host read, it writes them back.
-  - **Streamed buffers.** `s.buffer(nbytes, streamed=True)` allocates the same
-    zeroed, uncached rpcmem. Android registers each fd once per named process
-    with `FASTRPC_MAP_FD_DELAYED`. Linux v73 registers it on demand.
-    Use it in `s.pipeline` stages. Ordinary kernel calls
-    and sequence Runs require resident buffers. Host reads, writes and file loads
-    work between calls. Streamed weights are read-only on the DSP by default.
-    Set `writable=True` for streamed outputs and in-place updates, including
-    writes that the kernel signature does not describe. The skel flushes and
-    invalidates writable data before unmapping. No streamed VA survives a call.
-    DSP cache lines can outlive a mapping. Each process invalidates the initial
-    zero-filled allocation on first use. It also tracks
-    host writes and file loads, invalidating the range spanning those changes
-    on the next map. Unchanged weights incur no repeated cache maintenance.
-    For a writable allocation private to one process, a kernel may call
-    `tl_stream_cache_range(base, offset, bytes, stride)` through `T.call_extern`
-    once from one worker. This promises that **all** cached reads and writes
-    by all workers and views of that allocation lie in the indicated byte
-    range of each stride. Use the allocation base and a stride dividing the
-    allocation size. DMA reads may extend outside these ranges. Use full
-    maintenance (omit the declaration) for DMA writes outside them.
-    The skel uses the ranges only on successful single-process dispatch
-    when retiring a mapping used by just that stage. Missing, duplicate
-    or invalid declarations fall back to whole-buffer maintenance.
-  - **Stage order and budget.** `s.pipeline([(kernel, process, args), ...], steps)`
-    permits repeated process indices. Each process runs its stages in list order
-    within each step. For ordinary stages the global turn is `step * stage_count + stage_index`.
-    A lone resident stage uses no turn slot in the DSP's 256-entry
-    address table. Multiple strict participants reserve one entry per PD
-    for the shared 4 KiB page. Linux v73 recycling uses that page even
-    with one participant. The Session option
-    `streamed_budget` defaults to 512 MiB per process, separate from resident
-    buffers and runtime overhead. Before sending the pipeline, the host checks
-    the union of each local stage's streamed allocations and the next local
-    stage's, including the wrap between steps. Views of one allocation count
-    once at its full size. Allocate separate buffers for independent windows.
-    Each process's encoded stage list can occupy at most 1 MiB.
-  - **Mapping lifetime.** The skel maps whole fds at offset zero with
-    `HAP_mmap2` on v79 or `HAP_mmap` on v73. One QuRT helper per active process
-    maps missing data for the next local stage while the current kernel runs.
-    Set `prefetch=False` on the Session or an individual pipeline to map inline.
-    Both modes use the same budget. After workers and DMA complete, the process
-    retires unneeded mappings. A failed map ends the pipeline and closes the
-    Session. Streamed `free()` and normal shutdown with live streams wait
-    for an acknowledgement. If DSP release, host unregistration or rollback
-    cannot be confirmed, the agent stops accepting calls, closes the PDs
-    and leaves the affected allocation for process exit. It never frees or
-    reuses that storage while the PD may still own a mapping.
-  - **SA8650 IOVA recycling.** On Linux v73, the BSP retains an I/O virtual
-    address (IOVA) after `HAP_munmap`. Each process requests a delayed
-    registration from the agent just before mapping a streamed fd. The
-    agent releases it with `fastrpc_munmap` only after the DSP confirms
-    successful unmap. Unused allocations need no driver registration.
-    The process can run its next kernel during release. Its next map
-    waits for the release and registration acknowledgements. In prefetch
-    mode the helper does this work for the next stage. Each acknowledgement
-    has a five-second DSP deadline. The agent drains the last requests
-    before replying, including their cost in `last_run_seconds()`.
-  - **SA8650 IOVA budget.** Both Session constructors accept `iova_budget`
-    in bytes (default 3 GiB per domain) for streamed buffers on Linux v73.
-    The host rounds each whole allocation up to 4 KiB, takes the largest
-    adjacent union per process, and sums those peaks by domain. A pending
-    release still counts until the agent confirms it. Views share a charge
-    within a process. Separate PDs each count the allocation. For example,
-    a 44-stage run with 104 MiB weights in one process can use
-    `streamed_budget=208 << 20, iova_budget=208 << 20` when each stage
-    streams one weight. Leave additional space for resident buffers,
-    other Sessions and runtime mappings. Fragmentation or other users of
-    the context bank can still cause a mapping failure. The
-    [LLM stage planner](../examples/hexagon/llm/README.md#qwen3) checks a
-    separate total for each FastRPC session, including resident mappings.
-  - **Arguments.** Each parameter takes, per call, a `DeviceBuffer`, a tensor (copied
-    inline), or a by-value int32, uint32 or float32 scalar. A uint32 argument accepts Python
-    integers from 0 through 2³² − 1. The host converts a Python coefficient
-    to FP32 and sends the resulting bits, including signed zero, in one wire word. Pipeline
-    stages accept constant coefficients. `Session.STEP` requires an integer parameter.
-  - **Imported C.** By default the Session compiles all kernels in one C++
-    translation unit. Include guards can share static state across kernels.
-    Use `Session(kernels, isolate_imports=True)` when imported private helpers
-    or macros belong to each kernel individually. The Session compiles each
-    generated kernel with C imports in its own translation unit. Static
-    variables become local to that unit. Public symbols follow C++ linkage,
-    and the kernels share the Session's DSP resources. `Session.of_lowered`
-    accepts the same option with sources from `lower_kernels`.
-  - **Resident sequences.** `Session.run_sequence` accepts an explicit, finite list
-    of `Run(kernel, args)` and `Copy(src, dst, nbytes, src_offset=0, dst_offset=0)`
-    descriptors, imported from `tilelang.hexagon.runtime.session`. It sends the list
-    in one round trip; the ARM agent invokes FastRPC separately for each Run and
-    takes/gives the cached VTCM/HMX context for each invocation. The sequence API
-    does not preempt a long Run or provide a 5 ms scheduling guarantee.
-    Socket operations, including waiting for the entire sequence's reply,
-    default to a 600-second timeout. Use `run_sequence(..., timeout=seconds)`
-    for a longer sequence; the timeout must be finite and positive. A timeout
-    closes the Session without replaying the list, and the ordinary socket
-    timeout is restored after a completed sequence.
-    Each Run targets process 0 and supplies every parameter, using resident buffers
-    and int32, uint32 or float32 scalars. A Run buffer remains 128-byte aligned and must
-    contain the kernel's full static extent. Copy uses arbitrary byte offsets
-    relative to its views, checks cache synchronization in every mapping process, and supports overlap
-    via `memmove`. No loop, branch, automatic retry, or model logic is implicit.
-    Both Python and the agent validate the entire list before execution (at most
-    4096 operations and a 1 MiB encoded payload). Invalid Python descriptors raise
-    `ValueError` without sending the sequence. `SequenceError` reports the failed
-    operation index, unsigned `raw_status`, failure stage, and partial result.
-    `failed_index` is `None` when validation fails for the entire frame, such as a
-    sequence-level allocation failure. A Run's `raw_status` preserves the FastRPC
-    return value, including the dispatcher's `0x1000 + TL_ERR_*` encoding of kernel
-    errors. Even the failed operation may have partial side effects. No effects are
-    rolled back. Validation failure executes nothing. Transport or
-    malformed-response errors close the Session because execution may be unknown.
-    `SequenceResult.runs` gives each attempted Run's operation/kernel indices and
-    ARM FastRPC nanoseconds; `arm_call_ns_sum` sums these. `board_wall_ns` times
-    execution of the entire sequence, including Copy and cache maintenance but
-    excluding validation, allocation, and the host round trip. A failed Run has a
-    timing entry but is excluded from `completed_operations`. Caller-measured host
-    wall time also includes encoding, transport, validation, response decoding, and
-    Python overhead; it is a separate measurement, not the reported board time.
-    All Session operations must be serialized by the caller. Freeing any buffer
-    view invalidates every view of that allocation, even if the agent later reuses
-    its numeric ID. Closing the Session invalidates all buffers.
-  - **Cost.** A call costs ~2.4 ms with resident arguments, of which the FastRPC call
-    is 0.25–0.4 ms. `Session.last_run_seconds()` reports the agent's timing of the
-    last call.
-  - **Domains.** By default every process runs on `TILELANG_HEXAGON_DOMAIN`
-    (default 3). Set `domain=d` for the whole Session or supply one entry per
-    process with `domains`. For example, on SA8650 Linux,
-    `Session(kernels, processes=3, domains=[3, 4, 3])` opens two PDs on cDSP0
-    and one on cDSP1 in a single agent. Both constructors accept this placement.
-    `s.domains` is the tuple in process order. `s.domain` and `s.worker_capacity`
-    refer to process 0. `s.worker_capacity_for(p)` caches the answer for p, and
-    `s.worker_capacities` queries all processes, even those on the same domain.
-    `s.buffer(nbytes, processes=[0, 1])` shares one fd across both cDSPs in
-    this example. Use process indices in buffer lists, kernel calls and
-    pipeline stages. The agent synchronizes host accesses in each affected PD.
-  - **Cross-domain pipelines.** The two cDSPs have independent VTCM, addresses
-    and caches. Use `T.annotate_dma_only` for buffers exchanged by kernels.
-    By default stages execute one at a time in global order across domains.
-    A participant waiting 30 seconds for a cross-domain turn signals abort.
-    The Session closes on the resulting fatal reply. Same-domain resident
-    turns have no per-turn limit. For all multi-participant pipelines, a
-    caller that fails before DSP entry signals peers on a separate abort
-    line. The agent also bounds the entire call by the Session timeout.
-    A stuck kernel or FastRPC operation may still prevent a reply.
-    To run independent kernels
-    concurrently from two threads, use two Sessions, one per domain.
+### Sessions
+
+`tilelang.hexagon.runtime.session.Session` builds several kernels into one
+skel and runs them through one agent. Each DSP process loads the skel and
+has its own FastRPC handle and persistent worker pool. Each kernel lowers
+with its own pass configs (`T.annotate_pass_configs`), so prefill can use
+fast math while decode keeps its arithmetic. The disk cache under
+`$TILELANG_CACHE_DIR/hexagon_lowered` keys the generated sources by kernel
+script, target, pass configs and compiler (version, libraries and Python
+sources). For example, the LFM2 decode took 36 s to lower and 2 s to
+retrieve from the cache.
+
+- **Connection ownership.** One control socket owns the resident agent.
+  On EOF or a truncated request the agent cleans up its buffers and FastRPC
+  handles and exits. This includes legacy Linux ADB where shell stdin may
+  remain open. An executing synchronous FastRPC call must return before
+  the agent can observe EOF. Before the first control connection the
+  agent waits at most `ready_timeout` seconds (30 by default). Each Session
+  uses a private device directory, including concurrent Android sessions.
+  An interrupted or failed wire exchange closes the Session and invalidates
+  its buffers. A complete kernel-error reply remains recoverable.
+  No partial exchange is retried on the same stream.
+- **Resources.** Each invocation takes the process's cached VTCM/HMX
+  context and gives it back on the execution thread after the workers
+  finish, including on kernel errors. DSP power votes, execution threads,
+  the worker pool and resident DDR retain their Session lifetime. The
+  context keeps its VTCM address across runs but may lose the contents.
+  Within a run, a cooperative kernel can yield the context at a checkpoint
+  on a pending release request, then reacquire it and restore its VTCM.
+- **Resident buffers.** A resident `DeviceBuffer` is CPU-uncached rpcmem,
+  mapped once in each named process (`fastrpc_mmap` with `FASTRPC_MAP_FD`).
+  Kernels reach it by fd (`HAP_mmap_get`, resolved once). The host can write
+  a buffer or have the agent load a byte range from a device file (512 MB
+  in 0.12 s on the phone). Large buffers can fragment the address space.
+  On v79 seven 512 MiB buffers map. LFM3-1.7B maps 3.5 GB of weights by
+  allocating the largest tensors first. Before a host write, each mapping
+  process flushes and invalidates the affected lines. Before a host read,
+  each writes its cached data back.
+- **Arguments.** An ordinary kernel call accepts a resident `DeviceBuffer`,
+  an inline tensor, or a by-value int32, uint32 or float32 scalar. A uint32
+  accepts Python integers from 0 through 2³² − 1. The host converts a Python
+  coefficient to fp32 and sends its bits, including signed zero, in one
+  wire word. Pipeline stages accept constant coefficients too.
+  `Session.STEP` requires an integer parameter.
+- **Imported C.** By default the Session compiles all kernels in one C++
+  translation unit. Include guards can share static state across kernels.
+  Use `Session(kernels, isolate_imports=True)` to compile each kernel
+  with C imports in its own translation unit. Static variables become local
+  to that unit. Public symbols follow C++ linkage, and the kernels share
+  the Session's DSP resources. `Session.of_lowered` accepts the same option
+  with sources from `lower_kernels`.
+
+#### Domains and process indices
+
+Both `Session` and `Session.of_lowered` accept `processes` (default 1).
+Use `domain=d` for all processes, or `domains=[...]` with exactly one entry
+per process. The default is `TILELANG_HEXAGON_DOMAIN` (3). Each domain
+supports up to four processes. Android requires domain 3 for multiple
+processes. Mixed-domain Sessions use domains 3 and 4 on SA8650 Linux.
+
+```python
+from tilelang.hexagon.runtime.session import Session
+
+s = Session(kernels, processes=3, domains=[3, 4, 3])
+shared = s.buffer(nbytes, processes=[0, 1])
+private = s.buffer(nbytes, processes=[2])
+```
+
+Here process indices 0 and 2 select different user protection domains
+(PDs) on cDSP0. Process 1 runs on cDSP1. Kernel calls, pipeline stages and
+buffer mappings use these **process indices**. Each PD has its own 4 GiB
+address space. The cDSPs have independent VTCM and caches. The agent maps
+the same file descriptor (fd) for `shared` into both named PDs. Omit the
+buffer's `processes` argument to map it into all PDs.
+
+`s.domains` records the placement in process order. `s.domain` and
+`s.worker_capacity` refer to process 0. `s.worker_capacity_for(p)` caches
+the capacity for process *p* and `s.worker_capacities` queries every PD.
+Serialize all calls on one Session, including buffer operations. For
+independent callers on different cDSPs, open one Session per domain.
+
+#### Pipeline steps and turns
+
+`s.pipeline(stages, steps)` sends one schedule to the agent. A step executes
+all stages in list order by default. Each ordinary stage is a
+`(kernel, process, args)` triple and invokes the kernel once per step.
+A process may appear in several stages. The agent makes **one pipeline
+FastRPC per participating process** for all its stages and steps. Each
+invocation still acquires and releases the process's VTCM/HMX resources.
+
+```python
+produce, consume = s.kernels[:2]
+s.pipeline([(produce, 0, [shared, s.STEP]), (consume, 1, [shared, s.STEP])], steps=64)
+```
+
+For kernels taking a shared buffer and an integer index, this runs 128
+kernel invocations in 64 steps and two pipeline FastRPCs. Pass every
+argument explicitly as a device buffer or scalar. `s.STEP` starts at
+zero on each call. `s.STEP + k` continues indexing at *k*. The encoded
+local schedule is limited to 1 MiB per process. Use DMA for data passed
+between PDs. Mark payloads accessed only by DMA with `T.annotate_dma_only`
+and finish the writes before handoff. Ordering the kernels alone does
+not make ordinary cached accesses coherent.
+
+For strict turns, the global turn number is
+`step * stage_count + stage_index`. A single resident stage skips the
+turn page and uses no slot for it in the DSP's 256-entry address table.
+Strict pipelines with multiple participating processes use one shared
+4 KiB page and one slot per PD. The Linux v73 IOVA recycler also uses
+this page, even with just one PD. Gang and ring scheduling uses a
+separate control buffer.
+
+A waiter polls with `pause(#255)` for 512 misses, then requests
+`QURT_TIMER_MIN_DURATION` (100 µs on the tested SDK) between polls.
+Shorter sleep requests can return immediately and starve the active
+grid when several PDs share a cDSP. In a mixed-domain Session with
+multiple participants, or during Linux v73 IOVA recycling, a strict peer
+wait has a 30-second DSP deadline. Same-domain resident turns have no
+per-turn deadline. If an RPC fails before DSP entry, its caller signals
+peers on a separate abort line that a finishing stage cannot overwrite.
+
+The agent watches the entire call for all multi-participant pipelines
+and for calls using the recycler. Within the default 600-second Session
+timeout it reserves five seconds for cleanup after abort and one second
+for the reply. If a FastRPC caller still has not returned by the end of
+cleanup, the agent exits with status 124. A timeout cannot preempt a
+kernel or driver. Treat a timeout or lost connection as unknown DSP
+state and confirm recovery before further work.
+
+`s.last_run_seconds()` reports the agent's elapsed time for the last
+execution. For a pipeline this includes launching and joining the callers,
+their concurrent FastRPCs and any IOVA service. It excludes the host round
+trip and setup such as initializing the turn page. The
+[Qwen3 runner](../examples/hexagon/llm/README.md#kernel-invocations-pipeline-steps-and-agent-calls)
+sums those times when it splits a long run across calls. For scale, an
+ordinary phone call with resident arguments took about 2.4 ms from the
+host, including 0.25–0.4 ms in FastRPC.
+
+#### Streamed buffers
+
+`s.buffer(nbytes, streamed=True)` allocates zeroed, CPU-uncached rpcmem
+for the lifetime of the allocation. Pass it to `s.pipeline`. Direct kernel
+calls and `run_sequence` require resident device buffers. Host reads,
+writes and file loads work between calls. A streamed buffer is read-only
+on the DSP by default. Use `streamed=True, writable=True`
+for **every** DSP write, including in-place updates that the kernel
+signature does not describe. Both resident and streamed allocations
+share the agent's 256 buffer handles. Each must be smaller than 2 GiB.
+Views share a handle. Kernel arguments must start at a 128-byte boundary
+and cover the parameter's static extent.
+
+The default `streamed_budget` is 512 MiB per process, separate from
+resident buffers and runtime overhead. For each process, the host checks
+the union of the current and next **local** stage's streamed allocations.
+A repeated allocation counts once at full size even if the stages use
+different views. Include the last-to-first pair when there is another
+step. For example, three stages using distinct 100, 200 and 300 MiB
+buffers on one process need a 500 MiB budget. To stream part of a larger
+tensor at a time, put each part in its own allocation.
+
+Outside Linux v73, the agent registers the fd once per named process
+with `FASTRPC_MAP_FD_DELAYED`. The skel maps whole fds from offset zero
+with `HAP_mmap2` on v79 or `HAP_mmap` on v73. By default a QuRT helper
+maps missing buffers for the next local stage while the current kernel
+runs. Set `prefetch=False` on the Session or a pipeline call to map
+inline. Both modes check the same adjacent pairs.
+
+After workers and DMA finish, the skel retires mappings that the next
+local stage will not need. A process handing off to a peer retires
+writable mappings used by the current stage even if it needs them again
+on its next turn. Gang and ring schedules do this at each stage.
+A successful call retires all remaining streamed DSP mappings before
+returning. A mapping failure aborts the pipeline and closes the Session.
+
+##### Release and quarantine
+
+Streamed `free()` and normal Session shutdown with live streamed buffers
+wait for an acknowledgement. For persistent registrations, the agent
+confirms DSP release in each PD before unregistering that PD's mapping.
+If release, unregistration or allocation rollback cannot be confirmed,
+the agent quarantines the entire allocation. It stops accepting calls,
+closes the PDs and leaves that storage for process exit. It cannot free
+the memory or reuse the buffer slot while a mapping may still be live.
+The client invalidates the Session and its buffer views. A confirmed
+rollback leaves the Session usable.
+
+##### Cache maintenance at retirement
+
+Each PD invalidates the zero-filled allocation on first use. Host writes
+and file loads mark the span of changed bytes for invalidation on the
+next map. This applies to writable buffers too, since clean lines can
+outlive a mapping. Unchanged read-only weights need no repeated flush.
+
+The default for a writable mapping is to flush and invalidate the
+whole allocation before unmapping. For a buffer private to one process,
+one worker can declare the allocation's cached accesses once per
+invocation through `T.call_extern`.
+
+```python
+if w == 0:
+    T.evaluate(T.call_extern("void", "tl_stream_cache_range", cache.data, offset, size, stride))
+```
+
+Use the **allocation base**. All sizes and offsets are bytes. In every
+`stride` bytes, the interval `[offset, offset + size)` must cover every
+cached read and write by every worker and view. The stride must divide
+the allocation size and the interval must be nonempty and fit in the
+stride. DMA reads can extend beyond it. Omit the declaration for DMA
+writes outside it. The caller is responsible for coverage.
+
+The skel honors ranges only for a successful pipeline dispatch with
+one participating process and one use of that mapping. Retained mappings,
+failed dispatches and missing, duplicate or invalid declarations use
+whole-buffer maintenance. For example, Qwen3 v79 decode declares the
+new token's tile in each K head and V panel. Prefill uses the default.
+
+##### SA8650 IOVA recycling
+
+On Linux v73 the driver retains the I/O virtual address (IOVA) after
+`HAP_munmap`. An agent service thread registers each streamed fd on
+demand with `FASTRPC_MAP_FD_DELAYED`. After the DSP confirms successful
+unmap, the agent releases the registration with `fastrpc_munmap`.
+A kernel can run during release, but the next map waits for outstanding
+release and registration acknowledgements. Each acknowledgement has a
+five-second DSP deadline. The agent drains the service before replying.
+
+Both Session constructors accept `iova_budget` in bytes (default 3 GiB
+**per domain**). The host rounds each streamed allocation up to 4 KiB,
+finds the largest adjacent union per PD and sums these peaks by domain.
+An fd shared across PDs counts in each. A grant remains charged until
+`fastrpc_munmap` succeeds. A grant still held after the service thread
+joins causes quarantine. The agent does not retry an unconfirmed release.
+
+The [LLM planner](../examples/hexagon/llm/README.md#context-and-mapping-limits)
+checks a separate 3584 MiB total per FastRPC session on v73, including
+resident mappings, alongside the 3960 MiB process VA limit.
+
+For a single PD with 44 stages streaming one 104 MiB allocation per
+stage, both `streamed_budget` and `iova_budget` can be `208 << 20`.
+Allow headroom for resident mappings, other Sessions and
+fragmentation in the same context bank. These checks cannot guarantee
+a driver mapping will succeed. On this BSP releasing 512 MiB took about
+41 ms, so the cost of recycling can dominate a streamed pipeline.
+
+#### Resident sequences
+
+`Session.run_sequence` accepts an explicit, finite list
+of `Run(kernel, args)` and `Copy(src, dst, nbytes, src_offset=0, dst_offset=0)`
+descriptors, imported from `tilelang.hexagon.runtime.session`. It sends the list
+in one round trip. The ARM agent invokes FastRPC separately for each Run and
+takes/gives the cached VTCM/HMX context for each invocation. The sequence API
+does not preempt a long Run or provide a 5 ms scheduling guarantee.
+Socket operations, including waiting for the entire sequence's reply,
+default to a 600-second timeout. Use `run_sequence(..., timeout=seconds)`
+for a longer sequence. The timeout must be finite and positive. A timeout
+closes the Session without replaying the list, and the ordinary socket
+timeout is restored after a completed sequence.
+
+Each Run targets process 0 and supplies every parameter, using resident buffers
+and int32, uint32 or float32 scalars. A Run buffer remains 128-byte aligned and must
+contain the kernel's full static extent. Copy uses arbitrary byte offsets
+relative to its views, checks cache synchronization in every mapping process, and supports overlap
+via `memmove`. No loop, branch, automatic retry, or model logic is implicit.
+Both Python and the agent validate the entire list before execution (at most
+4096 operations and a 1 MiB encoded payload). Invalid Python descriptors raise
+`ValueError` without sending the sequence. `SequenceError` reports the failed
+operation index, unsigned `raw_status`, failure stage, and partial result.
+`failed_index` is `None` when validation fails for the entire frame, such as a
+sequence-level allocation failure. A Run's `raw_status` preserves the FastRPC
+return value, including the dispatcher's `0x1000 + TL_ERR_*` encoding of kernel
+errors. Even the failed operation may have partial side effects. No effects are
+rolled back. Validation failure executes nothing. Transport or
+malformed-response errors close the Session because execution may be unknown.
+
+`SequenceResult.runs` gives each attempted Run's operation/kernel indices and
+ARM FastRPC nanoseconds. `arm_call_ns_sum` sums these. `board_wall_ns` times
+execution of the entire sequence, including Copy and cache maintenance but
+excluding validation, allocation, and the host round trip. A failed Run has a
+timing entry but is excluded from `completed_operations`. Caller-measured host
+wall time also includes encoding, transport, validation, response decoding, and
+Python overhead.
+
+Freeing any buffer view invalidates every view of that allocation, even
+if the agent later reuses its numeric ID. Closing the Session invalidates
+all buffers.
 
 ### Gang stages and overlapped steps on SA8650
 
-A list of member triples in one stage is a gang. Two members must use
-different cDSPs. Both wait for admission, run concurrently and join before
+A stage can contain a gang of two member triples on distinct cDSPs.
+Both members wait for admission, run concurrently and join before
 the next stage consumes their results. One Session still has one caller.
 For example, with processes 0 and 1 on domains 3 and 4, the following is
 one stage with two members.
@@ -651,11 +752,12 @@ members = [(left, 0, [control, a, b]), (right, 1, [control, b, a])]
 s.pipeline([members], steps=64, control=control)
 ```
 
-Use a dedicated resident buffer starting at offset zero, mapped by every
-participant. Pass the same buffer both as `control=` and to each kernel
-that uses the barrier. `s.control_bytes(number_of_stages)` returns at least
-4096 bytes. The agent resets the counters each call. Without an in-kernel
-barrier, omit `control=` to allocate and free a temporary page automatically.
+Here `a` and `b` are payload buffers shared by both PDs. Use a dedicated
+resident control buffer at offset zero, mapped by every participant. Pass
+it as `control=` and to each kernel that uses the barrier.
+`s.control_bytes(number_of_stages)` returns at least 4096 bytes. The
+agent resets the counters each call. Without an in-kernel barrier, omit
+`control=` to allocate and free a temporary page automatically.
 Gang and ring schedules support up to 1024 stages.
 
 The Session includes `tl_templates/hexagon/gang.h`. A cooperative kernel
@@ -680,9 +782,11 @@ on error. Synchronize again before reusing a payload within the same kernel.
 The barrier orders completed DMA transfers. Ordinary cached loads of payload
 data have no cross-cDSP coherence guarantee.
 
-For a pipelined handoff, specify the outgoing `ring_depth` on **every**
-nonfinal stage. The final stage has no outgoing ring. Kernels receive the
-full handoff buffer and index slot `step % ring_depth` with `s.STEP`.
+By default the last stage of a step finishes before the next step starts.
+To overlap steps across both cDSPs, specify a positive outgoing
+`ring_depth` on **every** nonfinal stage. The final stage has no outgoing
+ring. Kernels receive the full handoff buffer and index slot
+`step % ring_depth` with `s.STEP`.
 Allocate the slots explicitly and keep all other inter-step state independent.
 
 ```python
@@ -698,23 +802,20 @@ across steps, even across PDs. A stage can wrap a gang with `s.Stage(members,
 ring_depth=2)`. The runtime enforces these dependencies. The caller must
 match kernel indexing and buffer sizes to the declared depth.
 
-Each cross-device wait in these schedules has a five-second DSP deadline.
-Gang barriers, ring dependencies and IOVA acknowledgements poll briefly,
-then request at least `QURT_TIMER_MIN_DURATION` per sleep (100 µs on the
-tested SDK).
-Each member publishes its own epoch on a separate cache line. Failure
-signals abort to the other participants. The agent reserves five seconds
-for cleanup and one for the reply within the Session timeout. If a FastRPC
-caller still has not returned after abort, the agent exits with status 124.
-This cannot preempt a driver or kernel. Treat a timeout or lost connection
-as unknown DSP state and confirm recovery before further work.
+Gang and ring waits use epoch counters on separate cache lines. The
+barrier, ring dependencies and IOVA acknowledgements each have a
+five-second DSP deadline. After 512 polls with `pause(#64)`, waiters
+request `QURT_TIMER_MIN_DURATION` (100 µs on the tested SDK) between
+polls. Expiry signals abort to the other participants. The
+[whole-call watchdog](#pipeline-steps-and-turns) also applies.
 
 ---
 
 ## 9. Status
 
-**Device-validated on v79** (the Hexagon test suite with device tests enabled, about 730
-tests, and the examples), and on **v73** (SA8650, Linux):
+The following features have device coverage on v79 and on v73 (SA8650
+Linux). See the [device test notes](../examples/hexagon/README.md#device-tests)
+for the separate stress, timing and board probe opt-ins.
 
 - `T.gemm` on HMX: fp16 into fp16 or fp32, any shape from M = 2 (zero-padded tiles off
   multiples of 32), transposes, and K loops
@@ -727,7 +828,9 @@ tests, and the examples), and on **v73** (SA8650, Linux):
   of row-major regions, whole panels and whole Crouton tiles.
 - Worker pools (`T.Kernel(num_workers=N)`), and `T.sync_grid()` between programs that run
   together.
-- Sessions that keep weights and state resident across calls and kernels.
+- Sessions with resident and streamed buffers, strict pipelines, and on the
+  dual-cDSP board, gang stages and overlapped steps. See the
+  [Qwen3-8B commands and measurements](../examples/hexagon/llm/README.md#qwen3-8b).
 
 Unrecoverable device conditions (a VTCM grant too small, a DMA error, too few workers for
 a grid) reach the host as an error naming the kernel's status, not as silent wrong

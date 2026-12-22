@@ -5,14 +5,14 @@ v79 cDSP, every operation a TileLang kernel, at batch 1. LFM3-1.7B
 (`LiquidAI/LFM3-1.7B`) runs unquantized
 ([#179](https://github.com/xwhzz/tilelang-hexagon/issues/179)): its reference,
 its fp16 bundle, its decode and its prefill are here (see [LFM3](#lfm3)). The
-[Qwen3](#qwen3) section covers its Q4 stages. The other
-sections are LFM2's.
+[Qwen3-8B](#qwen3-8b) section covers Q4 on the phone and SA8650 Linux
+board. The other sections cover LFM2.
 
 The kernels yield the DSP's compute resources at cooperative checkpoints by
 default ([#262](https://github.com/xwhzz/tilelang-hexagon/pull/262), see
-[LFM3](#lfm3)). Unless a section says otherwise, its measurements predate them;
-every kernel factory takes `cooperative=False` to build the kernel they were
-measured with.
+[LFM3](#lfm3)). The Qwen3 measurements include checkpoints.
+The LFM measurements predate them unless stated otherwise.
+The LFM kernel factories accept `cooperative=False` to reproduce those builds.
 
 | File | |
 |---|---|
@@ -23,6 +23,7 @@ measured with.
 | `stream.py` | The weight streams of the kernels (4-bit panels or fp16 Crouton tiles), and the decode's w4a16 GEMV blocks. |
 | `decode.py` | LFM2's Q4 decode kernel and the `Decoder` interface for all three models. |
 | `decode_fp16.py` | The fp16 decode kernel for LFM2 and LFM3, one token per call and one kernel per stage. |
+| `placement.py` | Model, target and placement checks before lowering. |
 | `stages.py` | Layer placement, buffer planning and execution for fp16 and Qwen3 Q4. |
 | `prefill_qwen3.py` | Sliced Q4 panels, W8A8 HMX and grouped flash attention for Qwen3. |
 | `decode_qwen3.py` | Qwen3 Q4 decode with fp16 tiled KV, one token per stage call. |
@@ -38,93 +39,266 @@ measured with.
 | `tiny.py` | Small random LFM2, LFM3 and Qwen3 models for tests. |
 | `OPTIMIZATION.md` | How the decode and the prefill got fast: each step's measured gain, what did not help, where the time goes, and what is left. |
 
-## Qwen3
+## Qwen3-8B
 
-`Decoder` prefills an untied Qwen3 Q4 bundle in batches of 512 tokens by
-default. Generation leaves the last prompt token for decode. Both kernels
-use the same fp16 tiled KV, including after an unaligned prefix. The host
-can use a header copy when the device has the full bundle.
+Use **two resident processes** on a v79 phone for a 4096-position context,
+or **one process with streamed KV** for a 32K prompt. On the SA8650 Linux
+board, **tensor parallelism** uses both v73 cDSPs for every batch and token.
+All placements use the same Q4 bundle. The host tokenizes text. The DSP
+runs prefill, decode and sampling.
 
-    python generate.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B \
-        --prompt "Why is the sky blue?" --no-think --show-ids --max-new 32
-    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024 --tg 0 --processes 2
-    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024,2048,4096 --tg 0 --domains 3,4 --overlap
-    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 512,1024,2048,4096 --tg 128 --tensor-parallel
-    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 1024 --tg 0 --prefill-rows 1024 --profile-prefill
-    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --pp 0 --tg 128 --streamed --prefill-rows none
-    python bench.py qwen3.header /data/local/tmp/qwen3.bundle --streamed-kv --max-pos 33024 --depth 32768 --pp 0 --tg 128
-    python ppl.py qwen3.header /data/local/tmp/qwen3.bundle Qwen3-8B --text wikitext2_test.txt --windows 1
+### Prepare the bundle and header
 
-Qwen3 W8A8 uses six workers on v79 and four on v73. Use `--workers 4`
-for a smaller grid on v79. A 1024-row batch uses four workers on either
-target. For decode only, pass `--no-w8a8` or set `w8a8=False` or
-`prefill_rows=None` in Python. `bench.py` also accepts `--prefill-rows none`.
-`ppl.py` always scores with forced decode.
+Follow the [Hexagon setup guide](../../../docs/hexagon_env_setup.md) for the
+target. Run the commands on the host from `examples/hexagon/llm`. Set
+`MODEL` to a local `Qwen/Qwen3-8B` checkpoint with `config.json` and the
+safetensors shards. The writer needs CPU PyTorch, TileLang and `safetensors`.
+Round-to-nearest (RTN) packing reads one layer at a time and needs no
+calibration text.
 
-Each pipeline step passes one batch or one decode token through the
-stages in order. By default each step finishes before the next begins.
+    MODEL=/path/to/Qwen3-8B
+    B=qwen3-8b-rtn.bundle
+    H=qwen3-8b-rtn.header
+    python quantize.py --model "$MODEL" --rtn --out "$B"
+    python - "$B" "$H" <<'PY'
+    import sys
+    import bundle
 
-- By default the planner uses the fewest processes that fit the context,
-  with one resident stage each. For Qwen3-8B this gives 18/18 layers at
-  4096 positions and 11/14/11 at `--max-pos 32768`. Use `--processes N`
-  to request a count. On a dual-cDSP Linux board, `--domains 3,4` places
-  two processes on separate cDSPs. The list determines the process count.
-- `--overlap` selects two resident stages on SA8650 domains 3 and 4.
-  During W8A8 prefill, domain 3 starts batch k+1 while domain 4 finishes
-  batch k. The stages alternate between two DMA-only residual slots.
-  Domain 3 waits for domain 4 to finish batch k before reusing its slot
-  for k+2. Each stage keeps its own KV and scratch. A single batch and
-  all decode tokens still run in strict turns. Omit `--overlap` and keep
-  `--domains 3,4` for a strict comparison with the same layer split.
-- `--streamed` uses one process and maps each stage's packed weights on
-  demand. It keeps KV resident when possible. At 4096 positions with
-  512-row prefill, Qwen3-8B uses four stages of nine layers. For longer
-  contexts where no such plan fits, it also streams each stage's K and V.
-  Use `--streamed-kv` to force
-  this placement even for a small model. Both keep the embedding, head,
-  rotary tables and scratch resident.
-- `--tensor-parallel` runs a single gang stage on SA8650 domains 3 and 4.
-  Each cDSP holds half the output rows of every projection, half the KV
-  heads with their query groups, and half the padded vocabulary for both
-  embedding and classification. By default both cDSPs prefill each 512-token
-  batch together using W8A8, four workers per cDSP and the same weight
-  shards and KV as decode. Use `--tensor-parallel --no-w8a8` for decode only.
-  Use a 4096-position context for Qwen3-8B. Both halves stay resident, so
-  a 32K cache exceeds the per-process budget.
+    source, header = sys.argv[1:]
+    size = bundle.read_header(source)["data_offset"]
+    with open(source, "rb") as src, open(header, "wb") as dst:
+        dst.write(src.read(size))
+    PY
 
-In Python, pass `processes=2`, `domains=[3, 4]`, `overlap=True`, `streamed=True`,
-`streamed_kv=True` or `tensor_parallel=True` to `Decoder`. The planner
-checks the mapping budget before opening a session. With streamed KV,
-each stage has a read-only weight allocation and two writable cache
-allocations shared by prefill and decode. The current and next stage must
-fit together, including the wrap between steps. The full cache still
-occupies device memory. The runtime flushes writable data before unmapping.
-On v79, decode reads the prefix by DMA and stores only the new position
-through cache. Each stage declares the 32-position tile containing that
-token in every K head and V panel for flush and invalidation. Prefill
-retains whole-buffer maintenance.
+The 4.94 GB bundle stores signed 4-bit projections with one fp16 scale per
+64 columns. The embedding and untied output head each use int8 weights
+with one scale per row. The head has 152064 rows for 151936 tokens.
+Sampling and scoring exclude the 128 padding rows.
 
-For each candidate cut the Qwen3 and FP16 planners charge whole 4 KiB
-pages for weights, KV, scratch, temporary allocations and control pages,
-plus the peak streamed window. A shared buffer counts in each process
-that maps it. The process VA allowance is 3960 MiB. On SA8650 the planner
-also allows 3584 MiB per IOVA bank, assuming one bank per FastRPC session
-even on the same cDSP. The recycler separately limits streamed grants to
-3072 MiB per domain by default. A plan can fit these limits and still
-fail if device memory is fragmented.
+Copy the **full bundle** to a file readable by the device agent. Set `D` to
+that absolute path on the target, for example `/data/local/tmp/qwen3-8b-rtn.bundle`.
+Keep the matching header on the host (4096 bytes for this bundle).
+The first argument to each device example can also be the full host bundle.
+The second is always the device file. Regenerate the header when repacking.
 
-On v79 the planner allows 3072 MiB total when streaming writable KV. This
-leaves address space for the runtime and for gaps between mappings. The
-weights-only plan keeps its existing budget. With 512-row W8A8 prefill,
-Qwen3-8B uses nine four-layer stages at both 32768 and 33024 positions.
-Use 33024 positions for tg128 after a 32768-token prefix to allow room for
-generation and the 256-position alignment.
+- `bench.py` needs only the header as model input on the host.
+- `generate.py` and `ppl.py` also need `tokenizers`, `jinja2` and the
+  checkpoint's `tokenizer.json` and `tokenizer_config.json`. Keep
+  `chat_template.jinja` and `special_tokens_map.json` if supplied separately.
+  The original weight shards are unnecessary after packing.
+- Host reference evaluation with `quantize.py --eval` reads the full bundle.
 
-Qwen3 has no initial BOS. The generation benchmark starts from token 0.
-Perplexity scores tokens 1 through 1023 in each 1024-token text window.
+### Phone commands (Android, v79)
 
-The first prefill stage embeds. All stages read and update a shared DMA-only
-fp32 residual `[tb, dim]` for the batch. The last stage stops there. Each worker keeps
+Use the phone environment with domain 3. Run one command at a time.
+Set `H` and `MODEL` as above. The first run builds and deploys the kernels
+and can take several minutes.
+
+    D=/data/local/tmp/qwen3-8b-rtn.bundle
+    python generate.py "$H" "$D" "$MODEL" --processes 2 --no-think --show-ids --max-new 32 \
+        --prompt "Explain why the sky looks blue during the day in two short paragraphs."
+
+    # P1, two resident processes on one cDSP
+    python bench.py "$H" "$D" --processes 2 --pp 512,1024 --tg 128
+
+    # P2, one process with streamed weights and resident KV
+    python bench.py "$H" "$D" --streamed --pp 512,1024 --tg 128
+
+    # P2, one process with streamed weights and KV
+    python bench.py "$H" "$D" --streamed-kv --max-pos 33024 --pp 32768 --tg 0 --runs 1
+    python bench.py "$H" "$D" --streamed-kv --max-pos 33024 --depth 32768 --pp 0 --tg 128 --runs 1
+
+    # P1, the resident comparison at the same depth
+    python bench.py "$H" "$D" --processes 3 --max-pos 33024 --depth 32768 --pp 0 --tg 128 --runs 1
+
+**P1** splits the 36 layers into contiguous stages. One process holds
+each stage's weights and KV. The default `--processes auto` chooses the
+fewest resident processes that fit. At 4096 positions the split is 18/18.
+At 32768 and 33024 it is 11/14/11. Stages take strict turns.
+
+**P2** maps the current and next stages in one process. `--streamed`
+keeps KV resident when it fits (four stages of nine layers at 4096
+positions with 512-row prefill).
+Otherwise K and V follow the weights. `--streamed-kv` forces both to
+stream even at short contexts. With 512-row prefill at 33024 positions
+this gives nine stages of four layers. Both modes keep the embedding,
+head, RoPE tables and scratch resident.
+
+### Board commands (SA8650 Linux, v73)
+
+In the board environment set `H` to the same host header and `D` to the
+bundle's location on the board. Domain 3 is cDSP0 and domain 4 is cDSP1.
+Each command opens one process on each cDSP.
+
+    H=qwen3-8b-rtn.header
+    D=/path/on/board/qwen3-8b-rtn.bundle
+
+    # P1, strict turns across both cDSPs
+    python bench.py "$H" "$D" --domains 3,4 --pp 512,1024,2048,4096 --tg 128
+
+    # P3, overlap successive prefill batches
+    python bench.py "$H" "$D" --domains 3,4 --overlap --pp 512,1024,2048,4096 --tg 128
+
+    # P4, tensor-parallel prefill and decode
+    python bench.py "$H" "$D" --domains 3,4 --tensor-parallel --pp 512,1024,2048,4096 --tg 128
+
+**P1** runs the first 18 layers on domain 3, then the last 18 on domain 4.
+**P3** uses the same split. Domain 3 can start batch *k+1* while domain 4
+finishes batch *k*. Two DMA-only residual slots alternate. Domain 3 waits
+for the consumer of batch *k* before reusing its slot for *k+2*. A single
+batch and all decode tokens still run in strict turns.
+
+**P4** runs one gang stage with two members. Each cDSP holds half the
+output rows of each projection, half the KV heads with their query groups,
+and half the vocabulary for embedding and classification. The two ranks
+exchange vectors within each layer. P3 and P4 each require two resident
+processes on domains 3 and 4. They cannot be combined with each other or
+with streaming.
+
+### Measured throughput
+
+Rates are in tokens/s for one sequence. On both devices the TileLang
+results at 4096 positions are medians of five `bench.py` runs on commit
+`d4342502`. W8A8 prefill used 512 rows per batch with six workers on the
+phone and four on the board.
+
+`ppN` measures prefill of a random N-token prompt. `tg128` measures 128
+greedy decode steps starting with token ID 0. Decode starts at position
+zero unless `--depth` specifies a prefix. `bench.py` times pipeline execution
+and FastRPC on the agent. It excludes setup, tokenization and the host
+round trip.
+
+**Snapdragon 8 Elite phone (v79)**
+
+| Placement | Decode depth | pp512 | pp1024 | Prefix prefill | tg128 |
+|---|---:|---:|---:|---:|---:|
+| P1, two processes | 0 | 1758.7 | 1658.2 | — | 13.8 |
+| P2, streamed weights, resident KV | 0 | 1768.4 | 1660.7 | — | 13.7 |
+| llama.cpp Q4_0, two virtual sessions | 0 | 1709 | 1582 | — | 10.95 |
+| llama.cpp Q4_0, one windowed session | 0 | 1740 | 1569 | — | 10.58 |
+| P1, three processes (#572) | 16384 | — | — | 558.7 | 8.28 |
+| P2, streamed KV (#572) | 16384 | — | — | 539.2 | 8.26 |
+| P1, three processes (#566) | 32768 | — | — | 307.5 | 5.85 |
+| P2, streamed KV (#566) | 32768 | — | — | 302.6 | 5.92 |
+
+At 4096 positions P2 streamed four nine-layer stages. The llama.cpp rows
+are five-run `llama-bench` means from build `15fcfc7` with a Q4_0 GGUF,
+fp16 KV and a 1024-token microbatch. The weight formats, batch sizes
+and timing scopes differ.
+
+The 16K and 32K rows each report one run. Prefix prefill covers the
+entire prompt. `tg128` excludes that time and starts at the listed depth.
+In the separate 16K correctness check (`--strict`, #572), P1 (11/14/11
+layers) and P2 (5/5/5/5/5/5/6) matched bit for bit on the last 512-row
+prefill batch, all 151936 final logits, 216 KV probes and 128 greedy IDs.
+At 32K, all 128 greedy IDs agreed (#566).
+
+**SA8650 board (v73), domains 3 and 4**
+
+| Placement | pp512 | pp1024 | pp2048 | pp4096 | tg128 |
+|---|---:|---:|---:|---:|---:|
+| P1, strict | 880.6 | 814.4 | 706.3 | 558.1 | 10.5 |
+| P3, overlapped prefill, strict decode | 870.4 | 1021.7 | 1039.8 | 917.0 | 10.6 |
+| P4, tensor parallel | 1390.6 | 1307.3 | 1161.5 | 948.5 | 12.5 |
+
+On this board the llama.cpp Q4_0 tests failed to open the required FastRPC
+sessions in both the dual-cDSP and virtual-session configurations.
+
+### Context and mapping limits
+
+`--max-pos` sets the context and token capacity. It defaults to 4096 and
+must be a multiple of 256 up to 40960. A 32768-token prefix plus 128 decode
+steps needs 33024 positions after alignment.
+
+These **planner limits** use the RTN bundle, fixed placements, token slots
+equal to the context capacity and profiling off. Where enabled, W8A8
+prefill uses 512 rows and four workers. Each row gives the last capacity
+that fits and the next one the planner rejects.
+Actual device memory, driver reservations and fragmentation can reduce the
+usable context.
+
+| Target and fixed placement | Last fit | First rejection |
+|---|---:|---:|
+| Phone P1, two processes | 22016 | 22272 |
+| Board P1, two processes on domains 3,4 or 3,3 | 16896 | 17152 |
+| Board P3, overlapped prefill | 16640 | 16896 |
+| Board P4, tensor parallel with prefill | 16896 | 17152 |
+| Board P4, decode only (`--no-w8a8`) | 17152 | 17408 |
+
+Without a fixed process count or domain list, P1 can add a process.
+At 20480 positions the planner selects 11/14/11 on v73 and 18/18 on v79.
+At 33024 positions with streamed KV, P2 uses nine four-layer stages on
+v79 and eight stages alternating four and five layers on v73.
+
+The Qwen3 and fp16 planners check each candidate split before opening a
+Session. They charge whole 4 KiB pages for the weights, KV, scratch,
+temporary allocations and control pages. Shared buffers count in each
+process that maps them. For streaming, the peak includes the largest
+adjacent pair of stages, including the last-to-first transition.
+
+- Each DSP process has a **3960 MiB** virtual address budget.
+- On v73, every placement also has a **3584 MiB** total IOVA allowance
+  per FastRPC session. The planner assumes one I/O virtual address bank
+  per session even for two processes on one cDSP. The Linux recycler
+  separately limits outstanding streamed registrations to **3072 MiB**
+  per domain by default.
+- On v79, streaming writable KV lowers the **total** mapping budget to
+  **3072 MiB**. At 33024 positions P2 needs 1,300,221,952 resident bytes
+  and 1,902,387,200 streamed bytes. Only the latter is the Session's
+  `streamed_budget`. Streaming weights alone keeps the 3960 MiB limit.
+
+Streaming changes which buffers are mapped. The full weights and cache
+still occupy device memory. The 36 full-attention layers keep fp16 keys
+and values for every position (144 KiB per position in total). Allow
+about 9.2 GiB for allocations at 33024 positions, plus runtime headroom.
+
+Prefer resident stages on the board. [Recycling IOVA on Linux v73](../../../docs/hexagon_backend.md#sa8650-iova-recycling)
+cost about 80 µs/MiB to release a mapping on this BSP. A 4576 MiB synthetic
+workload took 273.5 ms/step with prefetch, against a 90.5 ms scaled
+resident estimate (#546).
+
+### Kernel invocations, pipeline steps and agent calls
+
+- A **kernel invocation** runs one stage member on one process.
+- A **pipeline step** covers all stages for one prefill batch or one decode
+  token. With 512-row batches, pp1024 takes two steps.
+- An **agent call** sends one [`Session.pipeline` schedule](../../../docs/hexagon_backend.md#pipeline-steps-and-turns).
+  The Qwen3 runner sends up to 128 steps at once. The agent issues one
+  pipeline FastRPC per participating process for the entire schedule.
+
+| One tg128 agent call at 4096 positions | Steps | Kernel invocations | Pipeline FastRPCs |
+|---|---:|---:|---:|
+| P1 or P3, two stages | 128 | 256 | 2 |
+| P2, four stages in one process | 128 | 512 | 1 |
+| P4, two concurrent members of one gang | 128 | 256 | 2 |
+
+`stages.run_pipeline` continues longer runs with `Session.STEP + s0` and
+sums the agent times. `generate.py` normally returns 16 tokens per chunk.
+It prefills all but the last prompt token, then feeds that token to decode.
+
+### Prefill options and scoring
+
+`generate.py` accepts the same placement flags as `bench.py`. In Python,
+pass `processes=2`, `streamed=True`, `streamed_kv=True`, `domains=[3, 4]`,
+`overlap=True` or `tensor_parallel=True` to `Decoder` as appropriate.
+W8A8 prefill defaults to 512 rows with six workers on v79 and four on v73.
+Use `--workers 4` for a smaller grid on v79. A 1024-row batch uses four
+workers on either target. To use forced decode for the prompt, pass
+`--no-w8a8` or `--prefill-rows none` (`w8a8=False` or `prefill_rows=None`).
+Overlap requires W8A8. `ppl.py` always uses forced decode. Qwen3 has no
+initial BOS, so positions 1 through 1023 contribute to each 1024-token window.
+
+For a phone run with a local WikiText-2 test file, the first command
+scores one window. The second profiles prefill on a synthetic prompt.
+
+    python ppl.py "$H" "$D" "$MODEL" --text wikitext2_test.txt --windows 1 --processes 2
+    python bench.py "$H" "$D" --processes 2 --pp 1024 --tg 0 --prefill-rows 1024 --profile-prefill
+
+### Qwen3 kernel details
+
+In the layer-split placements the first prefill stage embeds. The stages
+pass a DMA-only fp32 residual `[tb, dim]` for the batch. The last stage
+stops before the output head. Each worker keeps
 converted 64-channel panels across the batch. For the 8B model, each
 activation row gets two independent scales after RMSNorm. The down
 projection visits six slices in pairs and carries the fp32 sum through DDR.
@@ -154,8 +328,12 @@ uses the SDK simulator for binary16 math tables. The Qwen3 kernel and
 reference both zero the subnormal tail of sigmoid so that a very negative
 gate cannot amplify the fast sigmoid's minimum output.
 
-    python quantize.py --model Qwen3-8B --eval qwen3.bundle \
+    python quantize.py --model "$MODEL" --eval "$B" \
         --text wikitext2_test.txt --windows 1 --w8a8 --arch v79
+
+For the host decode reference, omit `--w8a8`. On 16 disjoint WikiText-2
+windows, host perplexity was 9.8812 from the bf16 checkpoint and 10.4336
+from the RTN bundle (#544).
 
 `decode.make_decode(c, shapes, max_pos, max_tokens, layers)` selects the
 Qwen3 kernel for untied Q4 bundles with full attention and 128-wide heads.
@@ -168,11 +346,10 @@ All FULL layers in a stage run in one loop. Each worker prefetches the next
 layer's QKV blocks while finishing the current layer, switching to the head
 on the last layer of the last stage.
 
-Each strict-turn stage takes `decode_qwen3.BUNDLE_ARGS` in order. Use `stage_shapes` for
-local extents and slice each entry of `STACKS` on the layer axis, including
+Each strict-turn stage takes `decode_qwen3.BUNDLE_ARGS` in order. Use
+`stage_shapes` for local extents and slice each entry of `STACKS` on the layer axis, including
 the scales. Supply `decode_fp16.rope_tables` and the stage's own tiled K and V,
-each logically `[kv_heads, len(layers) * max_pos, 128]`. Context capacity is
-a multiple of 256 up to 40960. For a direct call, use
+each logically `[kv_heads, len(layers) * max_pos, 128]`. For a direct call, use
 `Session.of_lowered([decode_qwen3.lower_stage(func)])`. This gives Session
 the minimum buffer spans for one layer while the compiler uses static
 layout bounds. The caller checks the full spans for all layers, token IDs
@@ -185,6 +362,11 @@ buffers, sampling parameters, then the DMA-only fp32 residual `xs` and
 logits and either scores a forced next token or generates it. The untied
 int8 head uses one scale per row across all columns. Padding never enters
 the softmax or the sampling distribution.
+
+With streamed KV, v79 decode reads the prefix by DMA. The new token's
+cached stores fall in one 32-position tile per K head and V panel of
+each local layer. The kernel declares these tiles for flush and
+invalidation before unmapping. Prefill retains whole-buffer maintenance.
 
 For tensor-parallel prefill, each rank embeds the rows it owns and converts
 its half of each projection once per batch. On 8B this takes 736 panels per
@@ -207,9 +389,11 @@ two local grid checkpoints. One final exchange publishes logits and proposals
 in vocabulary order. Rank zero scores or writes the next token before the
 pipeline joins the members. Only real logits are returned to the caller.
 
+### Tensor-parallel decode profile
+
 To profile a single P4 generation run on the board, use
 
-    python bench.py qwen3.header /path/on/board/qwen3.bundle --tensor-parallel \
+    python bench.py "$H" "$D" --tensor-parallel \
         --profile-decode --pp 0 --tg 128 --runs 1
 
 The tables show mean pcycles per token in the last run, summed over layers.
