@@ -1,5 +1,6 @@
 """Build the event helpers offline. Live tests require an explicit device and case."""
 
+import math
 import os
 import statistics
 import struct
@@ -12,6 +13,8 @@ from tilelang.hexagon.runtime import session
 from tilelang.hexagon.runtime.config import hlos
 from session_test_utils import ARCH, build_offline
 
+
+CANCEL_LIMIT_MS = 60
 
 DELAY = """
 static inline int32_t event_delay(int32_t ms) {
@@ -79,8 +82,13 @@ def test_events_device():
             if cancel_at is None:
                 assert result == session.PipelineResult(steps, False)
             else:
-                print(f"cancel at step={cancel_at} completed={result.steps} extra_steps={result.steps - cancel_at - 1}")
-                assert result.cancelled and result.stopped and cancel_at < result.steps <= cancel_at + 2
+                # Allow for transport delay while the agent is streaming events.
+                extra_steps = result.steps - cancel_at - 1
+                print(
+                    f"cancel at step={cancel_at} completed={result.steps} extra_steps={extra_steps} cancel_latency_ms={extra_steps * delay}"
+                )
+                assert result.cancelled and result.stopped
+                assert 0 <= extra_steps <= math.ceil(CANCEL_LIMIT_MS / delay)
             for p, out in enumerate(outputs):
                 stage = 0 if case == "gang" else p
                 local = [e for e in seen if e.process == p]

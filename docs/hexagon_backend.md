@@ -681,7 +681,12 @@ checks only the stop lines, so the step can finish. The earliest bound wins,
 with the same allowance for already admitted ring stages as a kernel stop.
 `cancelled` means the agent observed cancellation. A request after the last
 step starts can set this flag alone. A request arriving after the final
-drain is ignored. Delivery and scheduling delays can allow more steps to run.
+drain is ignored.
+
+For strict schedules, budget for transport latency plus up to one step
+to act on cancellation. With events streaming every 5 ms, adb forwarding
+on the tested phone added about 10–20 ms. On the board's TCP path,
+cancellation took at most one extra step in the same probes.
 
 Each process owns a 4 KiB ring of 256 records on the scheduling page.
 `tl_sched_emit` returns zero after publishing a record. It waits for space
