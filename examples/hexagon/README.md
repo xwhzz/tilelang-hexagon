@@ -64,7 +64,7 @@ TL_HEXAGON_DEVICE_TEST=1 TILELANG_HEXAGON_DEVICE_LOCK=/tmp/tl_hexagon_device.loc
 ```
 
 The regular device suite includes `test_three_process_prefill_device`
-in `test_tilelang_hexagon_qwen3_prefill.py`. It compares two and three
+in `test_tilelang_hexagon_llm_qwen3_prefill.py`. It compares two and three
 prefill batches in a single pipeline call against separate calls on
 three processes on the same cDSP. It checks the residual, KV, logits
 and greedy continuation.

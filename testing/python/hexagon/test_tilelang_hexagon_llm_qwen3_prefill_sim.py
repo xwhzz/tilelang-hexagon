@@ -10,7 +10,7 @@ import torch
 
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout, pack_panel
-from test_tilelang_hexagon_qwen3_decode_sim import _simulate
+from test_tilelang_hexagon_llm_qwen3_decode_sim import _simulate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
 from engine.kernels.qwen3 import prefill_w8a8 as pp  # noqa: E402
@@ -464,7 +464,7 @@ def test_stage_cut_quantization(arch, tmp_path):
 
     from tilelang.hexagon.runtime.session import lower_kernels
     from test_tilelang_hexagon_dequant_sim import _tool
-    from test_tilelang_hexagon_qwen3_decode import _shapes, _wide
+    from llm_test_utils import _shapes, _wide
 
     # A stand-alone pack_rows trace cannot catch a helper getting folded
     # back into the large worker. Extract both helpers from each real cut

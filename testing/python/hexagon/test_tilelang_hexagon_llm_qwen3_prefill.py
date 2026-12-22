@@ -19,7 +19,7 @@ from engine.kernels.qwen3 import prefill_w8a8 as pp  # noqa: E402
 from engine.weights import evaluate as quantize  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
 from engine.weights.tiny_q4 import tiny_qwen3  # noqa: E402
-from qwen3_test_utils import _header, _shapes, _wide, _write_model  # noqa: E402
+from llm_test_utils import _header, _shapes, _wide, _write_model  # noqa: E402
 
 
 def test_streamed_token_batch(tmp_path, monkeypatch):

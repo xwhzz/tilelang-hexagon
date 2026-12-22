@@ -17,7 +17,7 @@ from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
 from engine.runtime import stages  # noqa: E402
 from engine.kernels import make_decode  # noqa: E402
 from engine.weights.evaluate import StreamedBundleModel  # noqa: E402
-from qwen3_test_utils import _header, _shapes, _wide, _write_model  # noqa: E402
+from llm_test_utils import _header, _shapes, _wide, _write_model  # noqa: E402
 
 
 def test_qwen3_decode_weight_slices_and_endpoints():

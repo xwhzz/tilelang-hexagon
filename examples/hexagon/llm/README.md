@@ -577,10 +577,10 @@ arithmetic paths can accumulate across layers and affect their logits.
 
 The tiny-model Q4 regression tests use separate references and comparisons.
 
-- `test_decode_matches_the_reference` checks greedy tokens and final logits
+- [`test_decode_matches_the_reference`](../../../testing/python/hexagon/test_tilelang_hexagon_llm_lfm_decode.py) checks greedy tokens and final logits
   against `BundleModel`, with `rtol=1e-3` and an absolute tolerance of
   `1e-3 * max(abs(reference_logits))`.
-- `test_prefill_matches_the_reference` checks the 4-bit prefill's
+- [`test_prefill_matches_the_reference`](../../../testing/python/hexagon/test_tilelang_hexagon_llm_lfm_prefill.py) checks the 4-bit prefill's
   (`w8a8=False`) valid KV entries and convolution state against the plain `Model` using the bundle's dequantized weights, with
   `max(abs(actual - reference)) / max(abs(reference)) < 5e-3`, then checks
   continuation tokens against `BundleModel`.

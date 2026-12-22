@@ -815,7 +815,9 @@ polls. Expiry signals abort to the other participants. The
 
 The following features have device coverage on v79 and on v73 (SA8650
 Linux). See the [device test notes](../examples/hexagon/README.md#device-tests)
-for the separate stress, timing and board probe opt-ins.
+for the separate stress, timing and board probe opt-ins. The LLM example tests
+live in [`testing/python/hexagon/`](../testing/python/hexagon/) under
+`test_tilelang_hexagon_llm_*.py`.
 
 - `T.gemm` on HMX: fp16 into fp16 or fp32, any shape from M = 2 (zero-padded tiles off
   multiples of 32), transposes, and K loops
