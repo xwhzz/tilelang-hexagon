@@ -170,7 +170,6 @@ def test_bench_stream_decode_preserves_untimed_depth(monkeypatch, capsys):
     decoder.c.bos, decoder.c.vocab = 1, 2048
     decoder._stream_decode.return_value = iter([[3], [4]])
     decoder.last_run_seconds.return_value = 0.25
-    monkeypatch.setattr(bench.bundle, "read_header", lambda path: {"quant": {}})
     monkeypatch.setattr(bench, "Decoder", lambda *_, **kw: decoder)
     args = ["bench", "host", "device", "--pp", "0", "--depth", "9", "--tg", "2", "--runs", "1", "--stream-decode"]
     monkeypatch.setattr(sys, "argv", args)
@@ -181,11 +180,11 @@ def test_bench_stream_decode_preserves_untimed_depth(monkeypatch, capsys):
     assert "tg2 @ d9 | 250.0 | 8.0" in capsys.readouterr().out
 
 
-def test_bench_rejects_dynamic_lfm_q4(tiny_bundle, monkeypatch, capsys):
+def test_bench_requires_tg_for_stream_decode(monkeypatch, capsys):
     import bench
 
     monkeypatch.setattr(bench, "Decoder", lambda *a, **kw: pytest.fail("opened decoder"))
-    monkeypatch.setattr(sys, "argv", ["bench", tiny_bundle[-1], "device", "--stream-decode"])
+    monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--stream-decode", "--tg", "0"])
     with pytest.raises(SystemExit):
         bench.main()
-    assert "--stream-decode requires Qwen3 or LFM fp16" in capsys.readouterr().err
+    assert "--stream-decode requires a nonzero --tg" in capsys.readouterr().err

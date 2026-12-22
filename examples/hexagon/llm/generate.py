@@ -1,7 +1,7 @@
 """Chat with LFM2, LFM3 or Qwen3 on the device. The tokenizer and the chat template
 run on the host (``engine/model/text.py``); the prefill, the decode and the sampling run on
-the device. Qwen3 and LFM fp16 stream each token. Use `--chunk 16` for
-host chunks, the default for LFM2 Q4.
+the device. Each token streams to the host as it is sampled. Use
+`--chunk 16` for host chunks and the plain LFM2 Q4 decode kernel.
 
     python generate.py <bundle> <bundle on the device> <checkpoint dir> --prompt "What is the capital of France?"
     python generate.py <bundle> <bundle on the device> <checkpoint dir> --chat
@@ -99,7 +99,7 @@ def main():
     prompts = [(prompt, prepare(messages + [{"role": "user", "content": prompt}])) for prompt in args.prompt or []]
     t0 = time.time()
     try:
-        decoder = Decoder(args.bundle, args.device_bundle, **placement_options(args), **prefill_options(args))
+        decoder = Decoder(args.bundle, args.device_bundle, stream_q4=args.chunk is None, **placement_options(args), **prefill_options(args))
     except ValueError as error:
         p.error(str(error))
     try:

@@ -59,13 +59,19 @@ first `data_offset` bytes. Read the offset with `engine.weights.bundle.read_head
 
 `generate.py` uses [`engine/model/text.py`](../engine/model/text.py) to
 render the chat template and tokenize on the host. This requires
-`tokenizers` and `jinja2`. The DSP prefills the prompt and streams the
-reply in calls of 16 tokens. Use `--temperature` and `--seed` to sample.
+`tokenizers` and `jinja2`. The DSP prefills the prompt and sends each
+sampled token as it is produced. It stops at EOS, the template's
+end-of-turn ID or `--max-new`. The CLI hides a stop ID but counts its
+decode step. Use `--temperature` and `--seed` to sample. Use `--chunk 16`
+to select the plain kernel and check for stops on the host after each
+chunk. A bare `--chunk` also selects 16.
+
 Interactive `--chat` prefills the full conversation on each turn. Add
-`--reuse-prefix` to reuse tokens already consumed by the DSP. If EOS interrupted
-a decoded chunk, the decoder can resume at the prior prompt's convolution
-checkpoint. A changed chat template or an overwritten sliding window can
-require full replay. When both routes run one prefill tile, resuming partway
+`--reuse-prefix` to reuse tokens already consumed by the DSP. After a
+streamed turn these are the prompt and all predictions except the last.
+If the template changes the prefix or a host chunk ran past EOS, the
+decoder can restore the prior prompt's convolution checkpoint or replay
+the conversation. When both routes run one prefill tile, resuming partway
 through it can take longer on the DSP because the suffix reads earlier keys
 and values. The first token can still arrive sooner because restoring a device
 checkpoint avoids uploading zeroed convolution state. Skipping a whole tile
@@ -82,6 +88,8 @@ the context. [`engine/runtime/placement.py`](../engine/runtime/placement.py)
 checks these options. The fp16 path can [split layers across processes](placements.md).
 
 ### Greedy replies on v79
+
+These examples used the earlier host chunks.
 
     > What is 17 times 23?
     To find the product of 17 and 23, we can use the standard multiplication
@@ -164,6 +172,31 @@ nothing). And for every forced token it writes the log-probability the step
 gives it, the scores of `Decoder.score`.
 
 ### Streaming from the Q4 token loop
+
+Open `Decoder(path, device_path, stream_q4=True)` for token events. Each
+Session compiles one decode variant. The plain default is the reference
+path for `ppl.py`, `passkey.py` and `bench.py`. Compare fixed-length tg
+with and without `--stream-decode` to include event delivery with EOS
+disabled.
+
+    from contextlib import closing
+    from engine.runtime.decoder import Decoder
+
+    decoder = Decoder(path, device_path, stream_q4=True)
+    try:
+        with closing(decoder.stream(prompt, 64, stop_tokens=[decoder.c.eos])) as reply:
+            for token_ids in reply:
+                print(token_ids[0])
+    finally:
+        decoder.close()
+
+Each list includes one ID, including a matching stop ID. Exhausting the
+generator records the consumed prefix for `reuse=True`. Closing early
+requests cancellation, joins the worker and discards that prefix. On a
+streaming Decoder, `run`, `score` and fixed-length `generate` also use
+the dynamic pipeline, with an empty stop table. An explicit `chunk`
+groups the results and checks stops on the host. A plain Decoder uses
+16-token chunks by default.
 
 The low-level [LFM2 Q4 helper](../engine/runtime/lfm_q4.py) supports
 `open_q4(..., stream=True)`. The default keeps the direct decode call.

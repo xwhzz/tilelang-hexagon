@@ -117,7 +117,8 @@ and the [LFM3 stage splits](lfm3.md#long-contexts).
 
 - A **kernel invocation** runs one stage member on one process.
 - A **pipeline step** covers all stages for one prefill batch or one decode
-  token. With 512-row batches, pp1024 takes two steps.
+  token on Qwen3 and LFM fp16. With 512-row batches, pp1024 takes two
+  steps. LFM2 Q4 runs the entire decode loop inside one kernel invocation.
 - An **agent call** sends one [`Session.pipeline` schedule](../../../../docs/hexagon_backend.md#pipeline-steps-and-turns).
   Ordinary calls send up to 128 steps at once. The agent issues one
   pipeline FastRPC per participating process for the entire schedule.
@@ -129,8 +130,10 @@ and the [LFM3 stage splits](lfm3.md#long-contexts).
 | P4, two concurrent members of one gang | 128 | 256 | 384 | 2 |
 
 `engine.runtime.stages.run_pipeline` continues longer ordinary runs with
-`Session.STEP + s0` and sums the agent times. Prefill, forced scoring and
-the default `bench.py` run use this path.
+`Session.STEP + s0` and sums the agent times. On staged models, prefill,
+forced scoring and the default `bench.py` run use this path. LFM2 Q4
+tg128 uses one direct invocation by default, or one dynamic pipeline
+step with one invocation for `--stream-decode`.
 
 ## Token streaming
 
@@ -140,6 +143,13 @@ reads each prediction by DMA, emits a token event and stops on EOS, the
 template's end-of-turn ID or the requested count. Forced prompt tokens
 produce no events. The stage runs on the head's process, or on process
 0 after both P4 members finish. Decode always uses strict turns.
+
+On [LFM2 Q4](lfm2.md#streaming-from-the-q4-token-loop), the kernel emits
+tokens and checks stops inside its own loop. One dynamic pipeline step
+covers a whole token window. `generate.py` selects this variant by default.
+In Python, open `Decoder(..., stream_q4=True)` to select it. A plain
+LFM2 Q4 Decoder defaults to 16-token chunks. Each Session has one decode
+variant.
 
 `Decoder.stream(prompt, n_new, stop_tokens=[eos])` yields singleton lists
 including the stopping token. The CLI hides this token. Python callers
@@ -158,11 +168,11 @@ decoder restores a compatible prompt checkpoint or starts over.
 
 Use `generate.py --chunk 16` or `Decoder.stream(..., chunk=16)` to check
 stop IDs on the host after each chunk. Up to 15 extra steps can run.
-[LFM2 Q4](lfm2.md#decode) keeps this default because its decode loop
-runs inside one kernel. For very long requests, choose a chunk size
+`--chunk` opens the plain LFM2 Q4 kernel. Passing `chunk` to an already
+open Decoder keeps its kernel. For very long requests, choose a chunk size
 that fits the Session's 600 s call timeout. Token events do not extend it.
 
 `bench.py --stream-decode` measures a fixed number of steps with events
-and no stop IDs on Qwen3 or LFM fp16. Agent time includes the event
+and no stop IDs on all three model families. Agent time includes the event
 drain and excludes prompt preparation, the host round trip and printing.
 P2's `--streamed` and `--streamed-kv` independently control mappings.

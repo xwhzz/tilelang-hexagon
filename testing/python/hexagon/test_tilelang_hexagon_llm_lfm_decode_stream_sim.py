@@ -3,6 +3,7 @@
 from math import prod
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
@@ -18,6 +19,9 @@ from engine.runtime.lfm_q4 import DECODE  # noqa: E402
 from engine.weights import bundle  # noqa: E402
 from llm_test_utils import tiny_bundle as tiny_bundle  # noqa: E402
 from test_tilelang_hexagon_llm_lfm_decode_sim import _tool  # noqa: E402
+
+pytestmark = pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator")
+OUTPUTS = ("tokens", "scores", "logits", "kv_k", "kv_v", "conv_state")
 
 # Provide four standalone HVX threads and a barrier in place of QuRT. The
 # generated kernels, HVX arithmetic, scheduler page and ring are unchanged.
@@ -152,45 +156,32 @@ int main(int argc, char **argv) {
 """
 
 
-@pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator")
-def test_q4_loop_matches_exact_prefix(tiny_bundle, tmp_path):
-    c, _, _, path = tiny_bundle
-    h = bundle.read_header(path)
-    shapes = {k: tuple(v["shape"]) for k, v in h["tensors"].items()}
-    plain = make_decode(c, shapes, 64, 8)
-    stream = make_decode(c, shapes, 64, 8, stream=True).with_attr("global_symbol", "stream_decode")
+def _lower(tmp_path, kernel, func):
+    ((name, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagonv79"})
+    (tmp_path / f"{kernel}.cc").write_text(src)
+    return name, [func.buffer_map[p].name for p in func.params[:-3]]
+
+
+def _build(tmp_path, source, func, inputs):
     headers = tmp_path / "tl_templates/hexagon"
     headers.mkdir(parents=True)
     for name, text in (("worker", ""), ("vtcm", ""), ("dma", DMA), ("cooperative", WORKERS)):
         (headers / f"{name}.h").write_text(text)
     (tmp_path / "HAP_perf.h").write_text("static unsigned long long HAP_perf_get_qtimer_count() { return 0; }\n")
     (tmp_path / "qurt.h").write_text("#define QURT_TIMER_MIN_DURATION 1\nstatic void qurt_sleep(int) {}\n")
-    source = DRIVER
-    for kernel, func in (("plain", plain), ("stream", stream)):
-        ((name, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagonv79"})
-        (tmp_path / f"{kernel}.cc").write_text(src)
-        args = [func.buffer_map[p].name for p in func.params[:-3]]
-        source = source.replace(kernel.upper() + "_CALL", f"{name}({', '.join(args)}, 0, n, 2)")
-
     types = {"int4": "int8_t", "int8": "int8_t", "int32": "int32_t", "float16": "half", "float32": "float"}
     sizes = {}
     decls = []
-    for p in stream.params[:-3]:
-        buf = stream.buffer_map[p]
+    for p in func.params[:-3]:
+        buf = func.buffer_map[p]
         dtype = str(buf.dtype)
         size = prod(map(int, buf.shape)) // (2 if dtype == "int4" else 1)
         sizes[buf.name] = size
         decls.append(f"alignas(128) static {types[dtype]} {buf.name}[{size}];")
-    inputs, output, driver, exe = (tmp_path / f for f in ("in.bin", "out.bin", "sim.cc", "sim"))
-    with inputs.open("wb") as f:
-        for key in DECODE:
-            f.write(bundle.map_tensor(path, h, key).numpy().tobytes())
-        for t in rope_tables(c, 64):
-            f.write(t.numpy().tobytes())
-    outputs = ("tokens", "scores", "logits", "kv_k", "kv_v", "conv_state")
+    driver, exe = tmp_path / "sim.cc", tmp_path / "sim"
     source = source.replace("DECLARATIONS", "\n".join(decls))
-    source = source.replace("READS", "\n".join(f"if (!fread({a}, sizeof {a}, 1, in)) return 2;" for a in args[: len(DECODE) + 2]))
-    source = source.replace("WRITES", "\n".join(f"fwrite({a}, sizeof {a}, 1, out);" for a in outputs))
+    source = source.replace("READS", "\n".join(f"if (!fread({a}, sizeof {a}, 1, in)) return 2;" for a in inputs))
+    source = source.replace("WRITES", "\n".join(f"fwrite({a}, sizeof {a}, 1, out);" for a in OUTPUTS))
     driver.write_text(source)
     flags = [
         "-mv79",
@@ -205,13 +196,37 @@ def test_q4_loop_matches_exact_prefix(tiny_bundle, tmp_path):
         "-hexagon-insert=false",
     ]
     subprocess.run([_tool("hexagon-clang++"), *flags, "-I", tmp_path, "-I", ROOT / "src", driver, "-o", exe], check=True, timeout=180)
+    return sizes
+
+
+def _simulate(tmp_path):
+    exe, inputs, output = (tmp_path / f for f in ("sim", "in.bin", "out.bin"))
     subprocess.run(
         [_tool("hexagon-sim"), "-mv79", "--simulated_returnval", exe, "--", inputs, output], cwd=tmp_path, check=True, timeout=300
     )
-    with output.open("rb") as f:
+    return output
+
+
+def test_q4_loop_matches_exact_prefix(tiny_bundle, tmp_path):
+    c, _, _, path = tiny_bundle
+    h = bundle.read_header(path)
+    shapes = {k: tuple(v["shape"]) for k, v in h["tensors"].items()}
+    plain = make_decode(c, shapes, 64, 8)
+    stream = make_decode(c, shapes, 64, 8, stream=True).with_attr("global_symbol", "stream_decode")
+    source = DRIVER
+    for kernel, func in (("plain", plain), ("stream", stream)):
+        name, args = _lower(tmp_path, kernel, func)
+        source = source.replace(kernel.upper() + "_CALL", f"{name}({', '.join(args)}, 0, n, 2)")
+    sizes = _build(tmp_path, source, stream, args[: len(DECODE) + 2])
+    with (tmp_path / "in.bin").open("wb") as f:
+        for key in DECODE:
+            f.write(bundle.map_tensor(path, h, key).numpy().tobytes())
+        for t in rope_tables(c, 64):
+            f.write(t.numpy().tobytes())
+    with _simulate(tmp_path).open("rb") as f:
 
         def read(steps, streamed):
-            data = {a: np.fromfile(f, np.int32, sizes[a]) for a in outputs}
+            data = {a: np.fromfile(f, np.int32, sizes[a]) for a in OUTPUTS}
             count = int(np.fromfile(f, np.uint32, 1)[0])
             assert count == (steps - 1 if streamed else 0)
             records = np.fromfile(f, np.int32, count * 4).reshape(count, 4)
@@ -228,6 +243,97 @@ def test_q4_loop_matches_exact_prefix(tiny_bundle, tmp_path):
             reference = read(steps, False)
             for _ in range(2 if steps == 3 else 1):
                 actual = read(steps, True)
-                for name in outputs:
+                for name in OUTPUTS:
                     np.testing.assert_array_equal(actual[name], reference[name], err_msg=name)
         assert not f.read(1)
+
+
+# Each Decoder has its own executable. Carry its buffers through successive
+# calls, including across token windows. The host reads the ring after exit.
+ONE_CALL = """
+#include <assert.h>
+#include <hexagon_standalone.h>
+#include <stdio.h>
+#include <tl_templates/hexagon/schedule.h>
+#include "kernel.cc"
+alignas(128) static uint32_t page[tl_sched::bytes / 4];
+DECLARATIONS
+int main(int argc, char **argv) {
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out) return 1;
+  READS
+  int32_t params[3];
+  if (!fread(params, sizeof params, 1, in) || fgetc(in) != EOF) return 3;
+  tl_sched::active = {page};
+  if (CALL) return 4;
+  WRITES
+  unsigned count = tl_gang::load(tl_gang::line(page, tl_sched::writes));
+  assert(count < 8 && !*tl_gang::line(page, tl_sched::stops));
+  fwrite(page + 32 * tl_sched::rings, 16, count, out);
+  return fclose(out);
+}
+"""
+
+
+def test_q4_decoder_simulator(tiny_bundle, tmp_path, monkeypatch):
+    from tilelang.hexagon.runtime import session as runtime
+    from engine.runtime.decoder import Decoder
+    from test_tilelang_hexagon_llm_lfm_decoder_stream import Q4Session
+
+    class SimSession(Q4Session):
+        def __init__(self, kernels, *, target):
+            super().__init__(kernels, target=target)
+            ((func, _),) = kernels
+            self.work = tmp_path / ("stream" if self.stream else "plain")
+            self.work.mkdir()
+            name, args = _lower(self.work, "kernel", func)
+            call = f"{name}({', '.join(args)}, params[0], params[1], params[2])"
+            _build(self.work, ONE_CALL.replace("CALL", call), func, args)
+            self.outputs = [args.index(a) for a in OUTPUTS]
+
+        def run_sequence(self, operations):
+            for op in operations:
+                op.dst.write(op.src.read(op.nbytes, op.src_offset), op.dst_offset)
+
+        def _decode(self, args, on_event=None):
+            with (self.work / "in.bin").open("wb") as f:
+                for buf in args[:-3]:
+                    f.write(buf.read())
+                f.write(struct.pack("3i", *args[-3:]))
+            with _simulate(self.work).open("rb") as f:
+                for i in self.outputs:
+                    buf = args[i]
+                    data = f.read(buf.nbytes)
+                    assert len(data) == buf.nbytes
+                    buf.write(data)
+                for step, stage, tag, value in struct.iter_unpack("4i", f.read()):
+                    assert step == stage == tag == 0
+                    assert not on_event(runtime.PipelineEvent(0, step, stage, tag, value))
+            return runtime.PipelineResult(1, False)
+
+    def state(d):
+        return [buf.read() for buf in (d.kv_k, d.kv_v, d.conv_state, d.logits)]
+
+    monkeypatch.setattr(runtime, "Session", SimSession)
+    plain, stream = [Decoder(tiny_bundle[-1], max_pos=64, max_tokens=8, prefill_rows=None, stream_q4=s) for s in (False, True)]
+    prompt = [1, 523]
+    assert plain.score(prompt) == stream.score(prompt)
+    assert state(plain) == state(stream)
+    for d in (plain, stream):
+        d.reset()
+    assert plain.run(prompt, 0, 4, 2, 0.8, 17)[0] == stream.run(prompt, 0, 4, 2, 0.8, 17)[0]
+    assert state(plain) == state(stream)
+    expected = plain.generate(prompt, 2, 0.8, 17)
+    timings = []
+    assert list(stream.stream(prompt, 6, 0.8, 17, stop_tokens=[523, expected[-1]], timings=timings)) == [[x] for x in expected]
+    assert state(plain) == state(stream) and [n for _, n, _ in timings] == [3]
+    timings.clear()
+    assert list(stream.stream(prompt, 7, timings=timings)) == [[x] for x in plain.generate(prompt, 7)]
+    assert state(plain) == state(stream) and [n for _, n, _ in timings] == [7, 1]
+    for _ in range(3):
+        expected = plain.generate(prompt, 1, 0.8, 17)
+        assert list(stream.stream(prompt, 3, 0.8, 17, reuse=True, stop_tokens=expected)) == [expected]
+        assert stream._chat_tokens == prompt and state(plain) == state(stream)
+        prompt = prompt + expected + [8]
+    plain.close()
+    stream.close()

@@ -251,21 +251,24 @@ def members(session: Session, stages: list[Stage], first: int, args: list, s0: i
 
 
 @contextmanager
-def stream_pipeline(session: Session, calls: list, steps: int, control: DeviceBuffer | None):
-    """Queue token events followed by the final result or dispatch error."""
+def stream_pipeline(run: Callable[[Callable[[int], bool]], tuple[list[int], int]]):
+    """Run a blocking decode with a cancellable token callback.
+
+    Queue token IDs followed by (all IDs, consumed inputs) or the error.
+    """
     # At most one event per output slot. Never block the RPC drain on
     # the consumer, especially while close() is waiting for the worker.
     events = SimpleQueue()
     cancel = Event()
 
-    def receive(event):
+    def receive(token):
         if not cancel.is_set():
-            events.put(event)
+            events.put(token)
         return cancel.is_set()
 
     def dispatch():
         try:
-            events.put(session.pipeline(calls, steps, control=control, dynamic=True, on_event=receive))
+            events.put(run(receive))
         except BaseException as error:
             events.put(error)
 

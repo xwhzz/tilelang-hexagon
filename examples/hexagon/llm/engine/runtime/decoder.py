@@ -42,6 +42,10 @@ class Decoder:
     `tensor_parallel=True` the two cDSPs run every layer
     together on domains 3 and 4.
 
+    For LFM2 Q4, `stream_q4=True` selects the token-emitting decode kernel
+    for this session. The default plain kernel uses direct calls. Other
+    models always support token events through their staged pipeline.
+
     An LFM2 bundle of group-64 Q4 projections prefills with the token-batch
     W8A8 kernel (prefill_w8a8.py) unless `w8a8` is False (select_w8a8); True
     requires it. Its `prefill_workers` default to the DSP's worker capacity
@@ -53,6 +57,7 @@ class Decoder:
 
     w8a8 = False
     qwen3 = False
+    _q4_stream_buffers = None
     _streaming = False
 
     def __init__(
@@ -64,6 +69,7 @@ class Decoder:
         prefill_rows: int | str | None = "auto",
         processes: int | str = "auto",
         *,
+        stream_q4: bool = False,
         streamed: bool = False,
         streamed_kv: bool = False,
         domains: list[int] | None = None,
@@ -74,6 +80,8 @@ class Decoder:
         prefill_workers: int | None = None,
         profile_prefill: bool = False,
     ):
+        if type(stream_q4) is not bool:
+            raise ValueError("stream_q4 must be a bool")
         header = bundle.read_header(bundle_path)
         c = Config.from_dict(header["config"])
         self.c, self.header, self.max_pos, self.max_tokens = c, header, max_pos, max_tokens
@@ -114,7 +122,9 @@ class Decoder:
             self.session, self.stages, self.row_major_embedding, bufs = stages.open_fp16(*args, placement.rows, placement.processes)
             self.embedding = bufs["embed" if self.row_major_embedding else "head"]
         else:
-            self.session, placement, bufs = lfm_q4.open_q4(*args, placement)
+            self.session, placement, bufs = lfm_q4.open_q4(*args, placement, stream=stream_q4)
+            if stream_q4:
+                self._q4_stream_buffers = bufs
             self._decode_args, self._prefill_args = bufs["decode"], bufs["prefill"]
             self.kv_k, self.kv_v, self.conv_state = bufs["kv_k"], bufs["kv_v"], bufs["conv_state"]
             if placement.w8a8:
@@ -248,9 +258,14 @@ class Decoder:
         self._prepare_decode(tokens, pos0, n, n_forced, temperature, seed)
         if self.fp16 or self.qwen3:
             self._staged_decode_steps(pos0, n, n_forced)
+            return
+        if self._q4_stream_buffers is not None:
+            # Forced windows, score, run and fixed-length generation use
+            # this session's only decode kernel, with all stops disabled.
+            self._run_q4_stream(pos0, n, n_forced)
         else:
             self.session.kernels[0](*self._decode_args, pos0, n, n_forced)
-            self.seconds = self.session.last_run_seconds()
+        self.seconds = self.session.last_run_seconds()
 
     def _read_tokens(self, first: int, count: int) -> list:
         raw = self.tokens.read(count * 4, offset=first * 4)
@@ -362,13 +377,22 @@ class Decoder:
         self._decode(tokens, 0, n, n + 1)
         return torch.frombuffer(bytearray(self.scores.read(n * 4)), dtype=torch.float32).tolist()
 
-    def _stream_decode(self, forced, pos0, n_new, temperature, seed, stops):
-        """One token-buffer window. Only the worker uses the Session during dispatch."""
-        from tilelang.hexagon.runtime.session import PipelineEvent, PipelineResult
+    def _run_q4_stream(self, pos0, steps, n_forced, stops=(), on_token=None):
+        from tilelang.hexagon.runtime.session import PipelineResult
 
-        n_forced = len(forced)
-        steps = n_forced - 1 + n_new
-        self._prepare_decode(forced, pos0, steps, n_forced, temperature, seed)
+        ids, consumed, result = lfm_q4.run_stream(
+            self.session, self._q4_stream_buffers, pos0, steps, n_forced, stops=stops, on_token=on_token
+        )
+        # EOS breaks the inner token loop. The pipeline always completes
+        # its single step, including when all inputs were forced.
+        if result != PipelineResult(1, False) or (not stops and consumed != steps):
+            raise RuntimeError(f"inconsistent decode result {result} for {consumed} of {steps} inputs")
+        return ids, consumed
+
+    def _run_staged_stream(self, pos0, steps, n_forced, stops, on_token):
+        from tilelang.hexagon.runtime.session import PipelineResult
+
+        n_new = steps - n_forced + 1
         self.stops.write(torch.tensor(list(stops) + [-1] * (MAX_STOPS - len(stops)), dtype=torch.int32))
         args = [[*st.decode, pos0, n_forced] for st in self.stages]
         calls = stages.members(self.session, self.stages, 0, args, 0)
@@ -379,25 +403,45 @@ class Decoder:
         stage = len(calls)
         calls.append((self.session.kernels[-1], process, [self.tokens, self.stops, self.session.STEP, n_forced, n_new]))
 
-        new = []
+        ids = []
+
+        def emit(event):
+            expected = n_forced - 1 + len(ids)
+            if event[:4] != (process, expected, stage, 0):
+                raise RuntimeError(f"unexpected decode event {event}")
+            ids.append(event.value)
+            return on_token(event.value)
+
+        result = self.session.pipeline(calls, steps, control=control, dynamic=True, on_event=emit)
+        if result != PipelineResult(n_forced - 1 + len(ids), stopped=True):
+            raise RuntimeError(f"inconsistent decode result {result} for {len(ids)} predictions")
+        return ids, result.steps
+
+    def _stream_decode(self, forced, pos0, n_new, temperature, seed, stops):
+        """One token-buffer window. Only the worker uses the Session during dispatch."""
+        n_forced = len(forced)
+        steps = n_forced - 1 + n_new
+        self._prepare_decode(forced, pos0, steps, n_forced, temperature, seed)
+        run = self._run_q4_stream if self._q4_stream_buffers is not None else self._run_staged_stream
+        count, stopped = 0, False
         self._streaming = True
         try:
-            with stages.stream_pipeline(self.session, calls, steps, control) as events:
-                while isinstance(item := events.get(), PipelineEvent):
-                    expected = n_forced - 1 + len(new)
-                    if item[:4] != (process, expected, stage, 0) or not 0 <= item.value < self.c.vocab:
-                        raise RuntimeError(f"unexpected decode event {item}")
-                    if len(new) >= n_new or (new and new[-1] in stops):
+            with stages.stream_pipeline(lambda receive: run(pos0, steps, n_forced, stops, receive)) as events:
+                while isinstance(item := events.get(), int):
+                    if not 0 <= item < self.c.vocab:
+                        raise RuntimeError(f"unexpected decode token {item}")
+                    if count >= n_new or stopped:
                         raise RuntimeError("decode continued past the stopping token")
-                    new.append(item.value)
-                    yield [item.value]
+                    count += 1
+                    stopped = item in stops
+                    yield [item]
             if isinstance(item, BaseException):
                 raise item
-            expected = PipelineResult(n_forced - 1 + len(new), stopped=True)
-            if item != expected or not new or (len(new) < n_new and new[-1] not in stops):
-                raise RuntimeError(f"inconsistent decode result {item} for {len(new)} predictions")
+            ids, consumed = item
+            if len(ids) != count or consumed != n_forced - 1 + count or (count < n_new and not stopped):
+                raise RuntimeError(f"inconsistent decode result for {count} predictions and {consumed} inputs")
             self.seconds = self.session.last_run_seconds()
-            return new, item.steps
+            return ids, consumed
         finally:
             self._streaming = False
 
@@ -414,9 +458,10 @@ class Decoder:
         stop_tokens: Iterable[int] | None = None,
     ):
         """Yield up to `n_new` tokens, including the first matching stop ID.
-        Qwen3 and LFM fp16 yield singleton lists. An explicit `chunk`
-        selects host chunks (also LFM2 Q4's default, 16). Exhaust or close
-        the generator before reusing the Decoder. Prefill leaves the last
+        Qwen3, LFM fp16 and LFM2 Q4 with `stream_q4=True` yield singleton
+        lists. An explicit `chunk` selects host chunks (also the default
+        for plain LFM2 Q4, 16). Exhaust or close the generator before
+        reusing the Decoder. Prefill leaves the last
         prompt token for the first decode step. `timings`, if given,
         gets (kernel, tokens, seconds on the DSP) for each call. With `reuse`,
         a matching prefix from the previous streamed turn is already on the
@@ -438,7 +483,7 @@ class Decoder:
         stops = () if stop_tokens is None else tuple(stop_tokens)
         if len(stops) > MAX_STOPS or any(type(t) is not int or not 0 <= t < self.c.vocab for t in stops):
             raise ValueError(f"expected at most {MAX_STOPS} valid stop token IDs")
-        if chunk is None and not (self.fp16 or self.qwen3):
+        if chunk is None and not (self.fp16 or self.qwen3) and self._q4_stream_buffers is None:
             chunk = 16
 
         if reuse:

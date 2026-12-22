@@ -23,9 +23,9 @@ copy the full bundle to the path under `/data/local/tmp/` on the phone,
 then run the second command. The host can use the full bundle or just its
 [header](docs/qwen3.md#prepare-the-bundle-and-header).
 
-`generate.py` streams one token at a time on Qwen3 and LFM fp16. It
-stops on EOS or the chat template's end of turn. Use `--chunk 16` for
-the previous host chunks, still the default on LFM2 Q4. For a timed
+`generate.py` streams one token at a time on all three model families.
+It stops on EOS or the chat template's end of turn. Use `--chunk 16` for
+the previous host chunks and the plain LFM2 Q4 kernel. For a timed
 comparison, run `bench.py` with and without `--stream-decode`.
 See [token streaming](docs/placements.md#token-streaming).
 
