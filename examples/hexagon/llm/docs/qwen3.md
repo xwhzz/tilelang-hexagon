@@ -2,6 +2,10 @@
 
 [LLM examples](../README.md) · [Placements](placements.md) · [Throughput](#measured-throughput) · [Context limits](#context-and-mapping-limits)
 
+We recommend **GPTQ** for Qwen3-8B. It closed **74%** of the
+[WikiText-2 perplexity gap](#wikitext-2-perplexity) between round-to-nearest
+(RTN) and bf16. Both Q4 bundles use the same format and device kernels.
+
 Use **two resident processes** on a v79 phone for a 4096-position context,
 or **one process with streamed KV** for a 32K prompt. On the SA8650 Linux
 board, **tensor parallelism** uses both v73 cDSPs for every batch and token.
@@ -14,13 +18,39 @@ Follow the [Hexagon setup guide](../../../../docs/hexagon_env_setup.md) for the
 target. Run the commands on the host from `examples/hexagon/llm`. Set
 `MODEL` to a local `Qwen/Qwen3-8B` checkpoint with `config.json` and the
 safetensors shards. The writer needs CPU PyTorch, TileLang and `safetensors`.
-Round-to-nearest (RTN) packing reads one layer at a time and needs no
-calibration text.
+For GPTQ, also install `tokenizers` and provide the WikiText-2 training
+split as `wikitext2_train.txt`. Choose one packing method.
+
+### GPTQ (recommended)
+
+[`engine/weights/gptq.py`](../engine/weights/gptq.py) calibrates the Q4
+projections one layer at a time. This command uses 32 training windows
+of 1024 tokens each. The embedding and head keep their int8 RTN weights.
+
+    MODEL=/path/to/Qwen3-8B
+    B=qwen3-8b-gptq.bundle
+    OMP_NUM_THREADS=3 python quantize.py --model "$MODEL" --device cpu \
+        --calib wikitext2_train.txt --samples 32 --bits 4 --group 64 --head-bits 8 --out "$B"
+
+Calibration and packing took **3 h 52 min** on an 8-core CPU-only host
+with three OpenMP threads and `CPUQuota=400%`. Peak RSS was 2.84 GB.
+Allow about 3.7 GB in a disk-backed `TMPDIR` for the temporary file
+and 4.94 GB for the output bundle.
+
+### RTN (quick option)
+
+RTN packs one layer at a time in minutes and needs no calibration text.
 
     MODEL=/path/to/Qwen3-8B
     B=qwen3-8b-rtn.bundle
-    H=qwen3-8b-rtn.header
     python quantize.py --model "$MODEL" --rtn --out "$B"
+
+### Copy the header
+
+Run this step for the bundle you chose. The example names give
+`qwen3-8b-gptq.header` or `qwen3-8b-rtn.header`.
+
+    H="${B%.bundle}.header"
     python - "$B" "$H" <<'PY'
     import sys
     from engine.weights import bundle
@@ -31,13 +61,13 @@ calibration text.
         dst.write(src.read(size))
     PY
 
-The 4.94 GB bundle stores signed 4-bit projections with one fp16 scale per
+The bundle stores signed 4-bit projections with one fp16 scale per
 64 columns. The embedding and untied output head each use int8 weights
 with one scale per row. The head has 152064 rows for 151936 tokens.
 Sampling and scoring exclude the 128 padding rows.
 
 Copy the **full bundle** to a file readable by the device agent. Set `D` to
-that absolute path on the target, for example `/data/local/tmp/qwen3-8b-rtn.bundle`.
+that absolute path on the target, for example `/data/local/tmp/qwen3-8b-gptq.bundle`.
 Keep the matching header on the host (4096 bytes for this bundle).
 The first argument to each device example can also be the full host bundle.
 The second is always the device file. Regenerate the header when repacking.
@@ -49,47 +79,51 @@ The second is always the device file. Regenerate the header when repacking.
   The original weight shards are unnecessary after packing.
 - Host reference evaluation with `quantize.py --eval` reads the full bundle.
 
-## GPTQ and host perplexity
+## WikiText-2 perplexity
 
-Omit `--rtn` to calibrate the Q4 projections with GPTQ. Calibration
-also needs `tokenizers`. The embedding and head keep their int8 RTN
-weights. Both methods produce the same bundle layout.
-Use a disk-backed `TMPDIR` with room for about 3.7 GB of temporary
-projection codes for 8B in addition to the output file. With local
-WikiText-2 training and test text files, run the following on the host.
+Each check used the first 16 disjoint windows of 1024 tokens from the
+WikiText-2 test split. Qwen3 omits the beginning-of-sequence token,
+so each window contributes 1023 targets, or 16368 in total. The
+[host Q4 reference](../engine/weights/evaluate.py) uses the device's
+decode arithmetic, rounding projection inputs to int16. On the v79 phone,
+`ppl.py` used forced decode on two processes. Dashes indicate unmeasured
+device results.
 
-    python quantize.py --model "$MODEL" --calib wikitext2_train.txt --samples 32 \
-        --out qwen3-8b-gptq.bundle
-    python quantize.py --model "$MODEL" --eval qwen3-8b-gptq.bundle \
-        --text wikitext2_test.txt --windows 16
+| Model | Weights | Host | v79 phone |
+|---|---|---:|---:|
+| Qwen3-8B | bf16 (#544) | 9.8812 | — |
+| Qwen3-8B | RTN Q4 (#544) | 10.4336 | — |
+| Qwen3-8B | GPTQ Q4 | **10.0273** | **10.0273** |
+| Qwen3-0.6B | bf16 | 21.306 | — |
+| Qwen3-0.6B | RTN Q4 | 26.464 | — |
+| Qwen3-0.6B | GPTQ Q4 (#577) | 23.244 | — |
 
-For GPTQ, repeat the [header step](#prepare-the-bundle-and-header) with
-the new bundle. Use its header on the host and its full bundle on the device.
+On 8B, GPTQ raised perplexity by 1.48% over bf16 and RTN by 5.59%.
+The phone and host GPTQ scores agree to all four reported decimal places.
+The 0.6B GPTQ check also used 32 calibration windows. Its tied embedding
+and output head are supported only on the host. The device kernels
+require untied weights.
 
-[`engine/weights/gptq.py`](../engine/weights/gptq.py) calibrates one layer
-at a time. [`engine/weights/evaluate.py`](../engine/weights/evaluate.py)
-provides the streamed host reference. The Q4 decode reference rounds
-projection inputs to int16. The table uses 16 disjoint WikiText-2 test
-windows of 1024 tokens, without a beginning-of-sequence token. The 0.6B
-GPTQ run used 32 training windows. Its tied embedding and output head
-are supported on the host only. The device kernels require untied weights.
+GPTQ changes only the 4-bit codes and scales. The bundle format and kernels
+are those of RTN, so throughput is the same. Alternating RTN and GPTQ
+sessions (RTN, GPTQ, GPTQ, RTN) measured the same pp512, pp1024 and tg128
+on the v79 phone within the run's thermal drift. On the SA8650, tensor-parallel
+tg128 alternated between two session-to-session levels for both bundles.
 
-| Model | Weights | Host perplexity |
-|---|---|---:|
-| Qwen3-0.6B | bf16 | 21.306 |
-| Qwen3-0.6B | RTN Q4 | 26.464 |
-| Qwen3-0.6B | GPTQ Q4 (#577) | 23.244 |
-| Qwen3-8B | bf16 (#544) | 9.8812 |
-| Qwen3-8B | RTN Q4 (#544) | 10.4336 |
-| Qwen3-8B | GPTQ Q4 | **Pending** |
+To reproduce the 8B GPTQ scores, use the full bundle on the host for the
+first command and the matching header and phone copy for the second.
+
+    D="/data/local/tmp/$B"
+    python quantize.py --model "$MODEL" --eval "$B" --text wikitext2_test.txt --windows 16
+    python ppl.py "$H" "$D" "$MODEL" --text wikitext2_test.txt --windows 16 --processes 2
 
 ## Phone commands (Android, v79)
 
-The following commands use the RTN bundle on domain 3. Run one at a time.
-Set `H` and `MODEL` as above. The first run builds and deploys the kernels
+Use domain 3 and run one command at a time. Set `B`, `H` and `MODEL`
+as above. The first run builds and deploys the kernels
 and can take several minutes.
 
-    D=/data/local/tmp/qwen3-8b-rtn.bundle
+    D="/data/local/tmp/$B"
     python generate.py "$H" "$D" "$MODEL" --processes 2 --no-think --show-ids --max-new 32 \
         --prompt "Explain why the sky looks blue during the day in two short paragraphs."
 
@@ -116,8 +150,8 @@ In the board environment set `H` to the same host header and `D` to the
 bundle's location on the board. Domain 3 is cDSP0 and domain 4 is cDSP1.
 Each command opens one process on each cDSP.
 
-    H=qwen3-8b-rtn.header
-    D=/path/on/board/qwen3-8b-rtn.bundle
+    H=qwen3-8b-gptq.header
+    D=/path/on/board/qwen3-8b-gptq.bundle
 
     # P1, strict turns across both cDSPs
     python bench.py "$H" "$D" --domains 3,4 --pp 512,1024,2048,4096 --tg 128
@@ -134,10 +168,13 @@ across the two cDSPs for both prefill and decode.
 
 ## Measured throughput
 
-Rates are in tokens/s for one sequence. Both devices used the 8B RTN
-bundle for TileLang. The TileLang results at 4096 positions are medians of five `bench.py` runs on commit
-`d4342502`. W8A8 prefill used 512 rows per batch with six workers on the
-phone and four on the board.
+Rates are in tokens/s for one sequence. The TileLang tables below use
+the **8B RTN bundle**. The 4096-position results are medians of five
+`bench.py` runs on commit `d4342502`. W8A8 prefill used 512 rows per
+batch with six workers on the phone and four on the board.
+
+On the v79 phone, we ran RTN, GPTQ, GPTQ and RTN in that order (ABBA).
+Differences in pp512, pp1024 and tg128 throughput were within thermal drift.
 
 `ppN` measures prefill of a random N-token prompt. `tg128` measures 128
 greedy decode steps starting with token ID 0. Decode starts at position
@@ -219,8 +256,7 @@ W8A8 prefill defaults to 512 rows with six workers on v79 and four on v73.
 Use `--workers 4` for a smaller grid on v79. A 1024-row batch uses four
 workers on either target. To use forced decode for the prompt, pass
 `--no-w8a8` or `--prefill-rows none` (`w8a8=False` or `prefill_rows=None`).
-Overlap requires W8A8. `ppl.py` always uses forced decode. Qwen3 has no
-initial BOS, so positions 1 through 1023 contribute to each 1024-token window.
+Overlap requires W8A8. `ppl.py` always uses [forced decode](#wikitext-2-perplexity).
 
 For a phone run with a local WikiText-2 test file, the first command
 scores one window. The second profiles prefill on a synthetic prompt.

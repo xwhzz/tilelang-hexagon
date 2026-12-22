@@ -10,7 +10,7 @@ prefill, decode and sampling.
 |---|---|
 | [LFM2-1.2B](docs/lfm2.md) | GPTQ bundle, W8A8 and Q4 prefill, chat, perplexity and phone measurements |
 | [LFM3-1.7B](docs/lfm3.md) | fp16 bundle, cooperative checkpoints and long contexts up to 256K |
-| [Qwen3-8B](docs/qwen3.md) | RTN and GPTQ, phone and board commands, throughput, context limits and profiling |
+| [Qwen3-8B](docs/qwen3.md) | GPTQ and RTN, phone and board commands, throughput, context limits and profiling |
 | [Placements](docs/placements.md) | Resident processes, streaming, both SA8650 cDSPs, overlap, tensor parallelism and mapping budgets |
 | [Optimization record](docs/optimization.md) | LFM2 and LFM3 measurements, kernel changes and experiments |
 
@@ -35,9 +35,18 @@ then run the second command. The host can use the full bundle or just its
 
 ### Qwen3-8B
 
-    python quantize.py --model Qwen3-8B --rtn --out qwen3-8b-rtn.bundle
-    python bench.py qwen3-8b-rtn.bundle /data/local/tmp/qwen3-8b-rtn.bundle --processes 2 --pp 512,1024 --tg 128
+We recommend **GPTQ** for its [lower perplexity](docs/qwen3.md#wikitext-2-perplexity).
+Calibration and packing took 3 h 52 min on an 8-core CPU host. Use a local
+WikiText-2 training file and a disk-backed `TMPDIR` for about 3.7 GB of
+temporary data.
 
+    OMP_NUM_THREADS=3 python quantize.py --model Qwen3-8B --device cpu \
+        --calib wikitext2_train.txt --samples 32 --bits 4 --group 64 --head-bits 8 \
+        --out qwen3-8b-gptq.bundle
+    python bench.py qwen3-8b-gptq.bundle /data/local/tmp/qwen3-8b-gptq.bundle --processes 2 --pp 512,1024 --tg 128
+
+For a quick run, [round-to-nearest packing](docs/qwen3.md#rtn-quick-option)
+(`--rtn`) takes minutes and needs no calibration text.
 See also the [SA8650 board commands](docs/qwen3.md#board-commands-sa8650-linux-v73).
 
 ## Layout
