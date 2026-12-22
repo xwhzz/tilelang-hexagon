@@ -541,9 +541,9 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
         break;
       }
       tl_stage next{s.arg(s.count())};
-      // Never speculate into a step that a stop could skip. In a ring,
-      // even the next local stage of this step can still be skipped.
-      bool prefetch = (flags & 1) && (!dynamic || (!ring && next.words != end));
+      // Strict schedules can prefetch across steps. Shutdown retires any
+      // unused mappings on stop. Dynamic rings map only at admission.
+      bool prefetch = (flags & 1) && (!dynamic || !ring);
       if (next.words == end)
         next.words = step + 1 < steps ? schedule : nullptr;
       if (!word)

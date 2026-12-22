@@ -629,9 +629,12 @@ of an admitted gang must still participate in its barriers. With overlapped
 steps, a producer can be ahead of the requesting stage. Later ring stages
 already admitted when the request becomes visible can finish. Their
 outputs are unspecified. Consume only the first `result.steps` steps.
-Dynamic strict schedules prefetch streamed buffers only within a step.
-Dynamic rings map them at stage admission because an earlier step may
-still request a stop. Both drain mappings before returning.
+
+With prefetch enabled, a dynamic strict schedule can map the next
+step's streamed buffers while the current step's last local kernel runs.
+If a stop skips that step, the scheduler retires the unused mappings
+and drains any pending IOVA releases before returning. Dynamic rings
+always map buffers inline at stage admission.
 
 #### Streamed buffers
 

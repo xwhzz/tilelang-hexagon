@@ -229,6 +229,29 @@ static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
   return failure == "kernel" || failure == "stop_kernel" ? 3 : 0;
 }
 
+// The first stage releases both mappings before the last stage runs.
+// Only cross-step prefetch can bring them back while that stage is active.
+static int tl_session_kernel_1(int32_t *weight, int32_t *out) {
+  assert(calls == 0 && (void *)weight == mapped[1] && (void *)out == mapped[2]);
+  ++calls;
+  return 0;
+}
+
+static int tl_session_kernel_2(int32_t step) {
+  assert(calls == 1 && step == 0 && resources_live);
+  ++calls;
+  assert(!tl_sched_stop());
+  if (ahead) {
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (speculative.load() < 2) {
+      assert(std::chrono::steady_clock::now() < until);
+      std::this_thread::yield();
+    }
+    assert(mapped[1] && mapped[2]);
+  }
+  return 0;
+}
+
 // GENERATED_STREAM
 
 // Emulate Linux acknowledgements. The service cannot see a retire
@@ -288,15 +311,21 @@ int main(int argc, char **argv) {
   for (int fd = 1; fd <= 3; ++fd)
     assert(tl_stream_register(fd, 256, fd == 2) == 0);
   std::vector<int32_t> schedule;
-  // Keep fd 2 over consecutive stages. The next step reacquires fd 1.
-  int index = 0;
-  bool keep = !ranges || failure == "range_keep";
-  // A dynamic step retains its last fd for the next step's first stage.
-  // On stop, only shutdown can release that mapping.
-  for (int fd : {1, 2, keep ? 2 : 3, dynamic ? 1 : 3}) {
-    schedule.insert(schedule.end(), {index, 0, 3, TL_STREAMED, fd, 128,
-                                     TL_SCALAR, fd, 0, TL_STEP, 17, 0});
-    index += index == 0 ? 2 : 1; // another process owns turn 1
+  bool wrap = failure == "stop_wrap";
+  if (wrap) {
+    schedule = {0, 1, 2, TL_STREAMED, 1, 0, TL_STREAMED, 2, 0,
+                1, 2, 1, TL_STEP,     0, 0};
+  } else {
+    // Keep fd 2 over consecutive stages. The next step reacquires fd 1.
+    int index = 0;
+    bool keep = !ranges || failure == "range_keep";
+    // A dynamic step retains its last fd for the next step's first stage.
+    // On stop, only shutdown can release that mapping.
+    for (int fd : {1, 2, keep ? 2 : 3, dynamic ? 1 : 3}) {
+      schedule.insert(schedule.end(), {index, 0, 3, TL_STREAMED, fd, 128,
+                                       TL_SCALAR, fd, 0, TL_STEP, 17, 0});
+      index += index == 0 ? 2 : 1; // another process owns turn 1
+    }
   }
   std::thread service;
   if (dynamic) {
@@ -310,12 +339,17 @@ int main(int argc, char **argv) {
   }
   bool single =
       recycling || failure == "single" || (ranges && failure != "range_peer");
-  int rc = tl_session_stages(schedule.data(), schedule.size(), 2, 5,
+  int rc = tl_session_stages(schedule.data(), schedule.size(), 2, wrap ? 2 : 5,
                              single ? -1 : 9, failure == "budget" ? 255 : 512,
                              ahead | (failure == "timeout" ? 2 : 0) |
                                  (dynamic ? TL_DYNAMIC : 0) |
                                  (recycling ? TL_RECYCLE_IOVA : 0));
   if (service.joinable()) {
+    if (wrap) {
+      // The last retirement must already be acknowledged at RPC return.
+      auto *line = turn + 128;
+      assert(tl_gang::load(line + 64) == tl_gang::load(line));
+    }
     stop = true;
     service.join();
     assert(grants == drops + (failure == "first" || failure == "next" ||
@@ -337,7 +371,17 @@ int main(int argc, char **argv) {
   assert(!live && peak <= 2 && !resources_live);
   if (dynamic) {
     assert(schedule_page[32] == 1 && tl_sched_stop() != 0);
-    if (failure == "stop_kernel")
+    if (wrap) {
+      int expected_maps = ahead ? 2 : 1;
+      assert(!rc && calls == 2 && speculative == (ahead ? 2 : 0));
+      assert(maps[1] == expected_maps && maps[2] == expected_maps);
+      assert(flushes == expected_maps);
+      assert(!mapped[1] && !mapped[2]);
+      if (recycling) {
+        assert(grants == 2 * expected_maps && drops == grants);
+        assert(!granted[1] && !granted[2]);
+      }
+    } else if (failure == "stop_kernel")
       assert(rc == 0x1003 && calls == 1);
     else if (failure == "stop_map")
       assert(rc == AEE_EFAILED && calls == 1);

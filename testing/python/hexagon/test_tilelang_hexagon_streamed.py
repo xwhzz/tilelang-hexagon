@@ -109,7 +109,12 @@ def test_stage_mapper_on_host(tmp_path, arch):
         pytest.skip("requires a native C++ compiler")
     harness = Path(__file__).with_name("session_stream_host.cc")
     params = [KernelParam("int32", [32]), KernelParam("int32", []), KernelParam("int32", [])]
-    skel = session.gen_dsp("stream_test", [("work", "", fastrpc._plan(params, []))])
+    kernels = [
+        ("work", "", fastrpc._plan(params, [])),
+        ("pair", "", fastrpc._plan([params[0], params[0]], [1])),
+        ("stop", "", fastrpc._plan([params[2]], [])),
+    ]
+    skel = session.gen_dsp("stream_test", kernels)
     dispatch = skel[skel.index(fastrpc.RUN_KERNEL) : skel.index("// The DSP address")]
     scheduling = skel[skel.index("#define TL_STAGE_PARAMS") : skel.index("#ifdef __cplusplus", skel.index("#define TL_STAGE_PARAMS"))]
     source = tmp_path / "stream.cc"
@@ -144,7 +149,7 @@ def test_stage_mapper_on_host(tmp_path, arch):
         timeout=30,
     )
     subprocess.run([str(exe), "inline", "roots"], check=True, timeout=5)
-    stops = ("stop", "stop_map", "stop_kernel", "stop_retire")
+    stops = ("stop", "stop_wrap", "stop_map", "stop_kernel", "stop_retire")
     for mode in ("inline", "ahead"):
         for fault in (
             "none",

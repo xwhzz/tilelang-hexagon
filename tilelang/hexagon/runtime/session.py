@@ -2196,8 +2196,8 @@ class Session:
         consecutive stages on a process must fit its streamed budget together,
         including the last and first across steps. Views count their entire
         allocation once. ``prefetch=False`` maps inline for this invocation.
-        Dynamic calls only prefetch within a strict step. Dynamic rings
-        map inline because even a stage in the current step may be skipped.
+        Dynamic strict schedules can prefetch across steps and retire
+        unused mappings on stop. Dynamic rings always map inline.
         Gang, ring and IOVA waits each have a five-second DSP deadline. Ordinary
         multi-domain turns retain their 30-second limit. Expiration or a
         mapping failure aborts the pipeline and retires the Session.
