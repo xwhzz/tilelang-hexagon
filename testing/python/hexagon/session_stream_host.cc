@@ -330,7 +330,7 @@ int main(int argc, char **argv) {
   std::thread service;
   if (dynamic) {
     schedule_page[0] = tl_sched::version;
-    schedule.insert(schedule.begin(), {10, 0});
+    schedule.insert(schedule.begin(), {10, 0, 1});
   }
   if (recycling) {
     schedule.insert(schedule.begin(), {9, 0});

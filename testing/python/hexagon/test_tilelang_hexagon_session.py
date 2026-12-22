@@ -1547,7 +1547,7 @@ def test_resident_allocation_run_and_pipeline_keep_original_frames():
     kernel = session.SessionKernel(instance, 0, "read", [KernelParam("int32", [32]), KernelParam("int32", [])], [])
     buffer = instance.buffer(256).at(128)
     kernel(buffer, 7, process=1)
-    assert instance.pipeline([(kernel, 1, [buffer, 7]), (kernel, 0, [buffer, instance.STEP])], 3) == (3, False)
+    assert instance.pipeline([(kernel, 1, [buffer, 7]), (kernel, 0, [buffer, instance.STEP])], 3) == session.PipelineResult(3, False)
     assert sock.sent == [
         struct.pack("<BQI", 3, 256, 3),
         struct.pack("<B11i", 1, 0, 2, 0, 1, 0, 1, 128, 3, 7, 0, 0),
@@ -1573,7 +1573,7 @@ def test_dynamic_pipeline_frames_reuse_one_page_and_consume_complete_errors():
         assert isinstance(result, session.PipelineResult)
         assert result.steps == done and result.stopped is bool(flags)
         assert sock.sent[-1] == struct.pack("<BiiiIi6i", 13, 1, steps, 1, s.streamed_budget, 33, 1, 1, 3, 0, 0, 0)
-    assert s.pipeline(plan, 3) == (3, False)
+    assert s.pipeline(plan, 3) == session.PipelineResult(3, False)
     assert len(sock.sent) == 7 and sock.sent[-1] == struct.pack("<B5i", 9, 1, 3, 0, 1, 0)
     assert not sock.reply
     s.close()
@@ -1589,7 +1589,7 @@ def test_dynamic_ring_with_recycling_keeps_prefix_order():
     k = session.SessionKernel(s, 0, "read", [KernelParam("int32", [32])], [])
     buf = s.buffer(4096, streamed=True)
     plan = [s.Stage((k, 0, [buf]), ring_depth=2), (k, 1, [buf])]
-    assert s.pipeline(plan, 4, dynamic=True, prefetch=False) == (1, True)
+    assert s.pipeline(plan, 4, dynamic=True, prefetch=False) == session.PipelineResult(1, True)
     header = struct.pack("<BiiiIiiI4i", 15, 2, 4, 2, s.streamed_budget, 48, 600000, s.iova_budget, 2, 3, 2, 0)
     groups = b"".join(struct.pack("<8i", p, 6, p, 0, 1, 6, 1, 0) for p in range(2))
     assert sock.sent[-2:] == [header + groups, struct.pack("<Bi", 4, 3)]
@@ -1603,6 +1603,8 @@ def test_dynamic_pipeline_validation_precedes_allocation():
     plan = [(s.kernels[0], 0, [])]
     with pytest.raises(ValueError, match="dynamic must be a bool"):
         s.pipeline(plan, 1, dynamic=1)
+    with pytest.raises(TypeError, match="on_event"):
+        s.pipeline(plan, 1, on_event=True)
     with pytest.raises(ValueError, match="control requires"):
         s.pipeline(plan, 1, dynamic=True, control=buf)
     with pytest.raises(ValueError, match="overflow"):
@@ -1623,9 +1625,17 @@ def test_dynamic_pipeline_validation_precedes_allocation():
         struct.pack("<BBIB", 1, 0, 2, 0),
         struct.pack("<BBIB", 0, 0, 3, 1),
         struct.pack("<BBIB", 0, 0, 1, 0),
-        struct.pack("<BBIB", 0, 0, 2, 2),
+        struct.pack("<BBIB", 0, 0, 2, 4),
         struct.pack("<BBIB", 0, 0, 0, 1),
         struct.pack("<BBIB", 0, session._STREAM_ERROR, 1, 1),
+        struct.pack("<BBIB", 0, session._TURN_TIMEOUT, 2, 0),
+        struct.pack("<BBIB", 0, 0, 1, 2),
+        b"\x02",
+        struct.pack("<BBH", 1, 0, 0),
+        struct.pack("<BBH", 1, 0, 257),
+        struct.pack("<BBHIIii", 1, 1, 1, 0, 0, 0, 0),
+        struct.pack("<BBHIIii", 1, 0, 1, 2, 0, 0, 0),
+        struct.pack("<BBHIIii", 1, 0, 1, 0, 1, 0, 0),
     ],
 )
 def test_invalid_or_unsafe_dynamic_reply_retires_session(frame):
@@ -1634,6 +1644,22 @@ def test_invalid_or_unsafe_dynamic_reply_retires_session(frame):
     with pytest.raises(RuntimeError, match="DSP state unknown"):
         s.pipeline([(s.kernels[0], 0, [])], 2, dynamic=True)
     assert sock.closed and not buf._allocation.alive
+
+
+def test_dynamic_callback_sends_one_cancel_and_accepts_late_flag():
+    records = struct.pack("<BBHIIiiIIii", 1, 0, 2, 0, 0, -1, 2, 0, 0, 3, -4)
+    sock = _WireSocket(struct.pack("<i", 1) + records * 2 + struct.pack("<BBIB", 0, 0, 1, 2))
+    s, _ = _wire_session(sock)
+    seen = []
+
+    def cancel(event):
+        seen.append(event)
+        return "stop"
+
+    assert s.pipeline([(s.kernels[0], 0, [])], 1, on_event=cancel) == (1, False, True)
+    assert seen == [(0, 0, 0, -1, 2), (0, 0, 0, 3, -4)] * 2
+    assert len(sock.sent) == 3 and sock.sent[-1] == bytes([session._OP_CANCEL])
+    s.close()
 
 
 @pytest.mark.parametrize("reply_kind", ["success", "kernel error", "truncated"])

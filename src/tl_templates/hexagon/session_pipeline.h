@@ -341,7 +341,7 @@ struct tl_stage_turns {
       if (rc)
         return tl_gang::cancelled;
     }
-    return stop() ? tl_gang::stopped : tl_gang::ok;
+    return stop.decide(stage.index()) ? tl_gang::stopped : tl_gang::ok;
   }
 
   bool handoff(tl_stage stage, tl_stage next) const {
@@ -412,7 +412,7 @@ struct tl_stage_edges {
           return rc;
       }
     }
-    if (stop())
+    if (stop.decide(s))
       return stopped;
     if (mask[s] == 3) {
       // A gang spans both domains. Reset each member's own epoch before
@@ -476,18 +476,21 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
     words -= 2;
   }
   tl_gang::page dynamic = nullptr;
-  unsigned process = 0;
+  unsigned process = 0, participants = 0;
   if (flags & TL_DYNAMIC) {
-    if (words < 5 || schedule[0] < 0 ||
-        (unsigned)schedule[1] >= tl_sched::processes)
+    if (words < 6 || schedule[0] < 0 ||
+        (unsigned)schedule[1] >= tl_sched::processes ||
+        (unsigned)schedule[2] >= (1u << tl_sched::processes) ||
+        !(schedule[2] & (1u << schedule[1])))
       return AEE_EBADPARM;
     dynamic = (tl_gang::page)tl_session_address(schedule[0]);
     if (!dynamic || tl_gang::load(tl_gang::line(dynamic, tl_sched::header)) !=
                         tl_sched::version)
       return AEE_EFAILED;
     process = schedule[1];
-    schedule += 2;
-    words -= 2;
+    participants = schedule[2];
+    schedule += 3;
+    words -= 3;
   }
   bool advanced = flags & TL_EDGE_SCHEDULE;
   unsigned rank = !!(flags & TL_SECOND_DSP);
@@ -528,7 +531,8 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
   bool ring = advanced && edges.depth[0];
   bool stopped = false;
   for (int step = 0; !rc && !stopped && step < steps; ++step) {
-    tl_sched::stop_check stop{dynamic, (uint32_t)step};
+    tl_sched::stop_check stop{dynamic, (uint32_t)step, participants, process,
+                              step + 1 == steps};
     for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
       auto ready =
           advanced ? edges.start(stop, s.index()) : turns.wait(stop, s);
@@ -548,11 +552,21 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
         next.words = step + 1 < steps ? schedule : nullptr;
       if (!word)
         tl_stream_accesses = {ranges, 0, TL_STAGE_PARAMS};
-      if (dynamic)
-        tl_sched::active = {dynamic, process, (uint32_t)step, 0};
+      if (dynamic) {
+        // A single PD has no turn page. Its watchdog uses the spare abort
+        // line on the schedule page (control + one line for gang waits).
+        auto *control =
+            word ? word : tl_gang::line(dynamic, tl_sched::single_abort - 1);
+        tl_sched::active = {
+            dynamic, process,    (uint32_t)step, 0, (uint32_t)s.index(),
+            control, tl_gang::ok};
+      }
       rc = tl_stage_run(s, next, step, mapper, prefetch);
-      if (dynamic)
+      if (dynamic) {
+        if (!rc)
+          rc = tl_stage_edges::status(tl_sched::active.status);
         tl_sched::active = {};
+      }
       auto accesses = tl_stream_accesses;
       tl_stream_accesses = {};
       // Dispatch has joined workers and drained their DMA contexts. The

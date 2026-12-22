@@ -36,7 +36,7 @@ def _probe(s, plan):
             result = s.pipeline(plan, 1000, dynamic=dynamic)
             wall = time.perf_counter() - start
             agent = s.last_run_seconds()
-            assert result == (1000, False) and agent > 0
+            assert result == session.PipelineResult(1000, False) and agent > 0
             if i:
                 samples["host"][dynamic].append(wall * 1e6 / 1000)
                 samples["agent"][dynamic].append(agent * 1e6 / 1000)

@@ -2,15 +2,35 @@
 // Each allocation has distinct CPU and DSP bytes. Omitting either side of
 // Copy's cache protocol corrupts the resident recurrence tested by Python.
 #include <pthread.h>
+#include <sys/socket.h>
+static ssize_t test_send(int, const void *, size_t, int);
 static int test_pthread_create(pthread_t *, const pthread_attr_t *,
                                void *(*)(void *), void *);
 static int test_pthread_join(pthread_t, void **);
 #define pthread_create test_pthread_create
 #define pthread_join test_pthread_join
+#define send test_send
 #include "agent.c"
+#undef send
 #undef pthread_create
 #undef pthread_join
 #include <assert.h>
+
+static uint32_t blocked, retired;
+static ssize_t test_send(int fd, const void *data, size_t n, int flags) {
+  assert(flags == MSG_DONTWAIT);
+  if (getenv("TL_TEST_SLOW_IOVA")) {
+    // Withhold socket space until the same thread retires a grant.
+    if (!retired) {
+      __atomic_store_n(&blocked, 1, __ATOMIC_RELEASE);
+      errno = EAGAIN;
+      return -1;
+    }
+    if (n > 13)
+      n = 13; // resume even in the middle of a record
+  }
+  return send(fd, data, n, flags);
+}
 
 #define TRACE(...)                                                             \
   do {                                                                         \
@@ -30,11 +50,28 @@ static int next_fd = 100, runs, acquires, releases, lease, sync_failure;
 static int pipeline_calls, thread_attempts, threads_created, threads_joined;
 static int last_pipeline_process = -1;
 static int last_pipeline_scalar_kind, last_pipeline_scalar_value;
+
+// Force the first scan to occur after the final RPC returned.
+static void *defer_service(void *arg) {
+  struct launch_gate *gate = ((struct stage *)arg)->gate;
+  const struct timespec delay = {0, 50000};
+  for (;;) {
+    pthread_mutex_lock(&gate->mutex);
+    int done = gate->remaining == 1;
+    pthread_mutex_unlock(&gate->mutex);
+    if (done)
+      return run_dynamic(arg);
+    nanosleep(&delay, NULL);
+  }
+}
+
 static int test_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                                void *(*entry)(void *), void *arg) {
   const char *fail_after = getenv("TL_TEST_FAIL_CREATE_AFTER");
   if (fail_after && thread_attempts++ == atoi(fail_after))
     return 11;
+  if (entry == run_dynamic && getenv("TL_TEST_FINAL_DRAIN"))
+    entry = defer_service;
   int status = pthread_create(thread, attr, entry, arg);
   if (status == 0)
     ++threads_created;
@@ -136,6 +173,8 @@ int fastrpc_munmap(int d, int fd, void *p, uint64_t n) {
     return -1;
   }
   TRACE("unmap %d %d\n", fd, d);
+  if (by_fd(fd)->recycle[i] && getenv("TL_TEST_SLOW_IOVA"))
+    retired = 1;
   by_fd(fd)->mapped[i] = 0;
   return 0;
 }
@@ -218,6 +257,29 @@ static int exchange_iova(uint32_t *line, int fd) {
   abort();
 }
 
+static void wait_counter(uint32_t *line, uint32_t target) {
+  const struct timespec delay = {0, 50000};
+  for (int i = 0; i < 20000; ++i) {
+    if (__atomic_load_n(line, __ATOMIC_ACQUIRE) >= target)
+      return;
+    nanosleep(&delay, NULL);
+  }
+  abort();
+}
+
+static void emit_record(uint32_t *page, int p, int stage, int step, int i) {
+  uint32_t *write = page + 32 * (16 + p);
+  uint32_t n = __atomic_load_n(write, __ATOMIC_RELAXED);
+  if (n >= 256)
+    wait_counter(page + 32 * (24 + p), n - 255);
+  uint32_t *record = page + 32 * 32 + p * 1024 + (n % 256) * 4;
+  record[0] = step;
+  record[1] = stage;
+  record[2] = -17 - p;
+  record[3] = i;
+  __atomic_store_n(write, n + 1, __ATOMIC_RELEASE);
+}
+
 // Validate grouped RPC framing here. The skel test exercises the actual
 // turn loop, helper synchronization and temporary address lifetime.
 int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
@@ -233,12 +295,31 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
     words -= 2;
     flags &= ~16;
   }
+  uint32_t *events = NULL;
+  if (flags & 32) {
+    assert(words >= 6 && schedule[1] == h && (schedule[2] & (1 << h)));
+    events = (uint32_t *)by_fd(schedule[0])->host;
+    assert(events[0] == 2 && !events[32 * (16 + h)]);
+    schedule += 3;
+    words -= 3;
+    flags &= ~32;
+  }
   if (flags & 4) {
     struct allocation *page = by_fd(turn);
     int rank = g_placement[h].domain == 4;
     assert(page && page->mapped[h] && !page->delayed[h]);
     assert((flags & ~1) == (rank ? 14 : 6));
     assert(total >= 1 && words > 2 * total);
+    if (getenv("TL_TEST_EVENT_DEADLINE")) {
+      const struct timespec delay = {0, 10000000};
+      for (int i = 0; i < 100; ++i) {
+        if (__atomic_load_n((uint32_t *)page->host + 32, __ATOMIC_ACQUIRE))
+          return 0;
+        emit_record(events, h, 0, 0, i);
+        nanosleep(&delay, NULL);
+      }
+      abort();
+    }
     if (getenv("TL_TEST_HUNG_RPC")) {
       struct timespec delay = {10, 0};
       nanosleep(&delay, NULL);
@@ -278,12 +359,33 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
         assert(m->mapped[h] && m->delayed[h]);
         if (getenv("TL_TEST_IOVA_NO_MAP"))
           return AEE_EBADPARM;
+        if (events) {
+          emit_record(events, h, last, k, k);
+          if (getenv("TL_TEST_SLOW_IOVA") && !k) {
+            wait_counter(&blocked, 1);
+            assert(!__atomic_load_n(events + 32 * (24 + h), __ATOMIC_ACQUIRE));
+          }
+        }
         if (exchange_iova(channel, ~m->fd))
           return AEE_EBADPARM;
         assert(!m->mapped[h]);
       }
     } else {
       assert(m && m->mapped[h] && m->delayed[h] == (s[3] == 6 ? 2 : 0));
+      if (events && steps) {
+        int count = s[7];
+        for (int j = 0; j < count; ++j)
+          emit_record(events, h, last, count == steps ? j : 0, j);
+        if (count < 0) {
+          emit_record(events, h, last, 0, -1);
+          // The callback must run before the RPC returns, even on EOF.
+          wait_counter(events + 32 * 9, 1);
+          wait_counter(events + 32 * (24 + h), 1);
+          if (steps > 1)
+            events[32 * (1 + h)] = 1;
+          emit_record(events, h, last, 0, -2);
+        }
+      }
     }
     assert(s[6] == 3 || s[6] == 4);
     if (s[1] == 1)

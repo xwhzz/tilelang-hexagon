@@ -16,9 +16,17 @@ static uint32_t* iova_channel(int p) {
   return (uint32_t*)g_turn + 32 * (4 + 3 * p);
 }
 
+static void abort_stages(struct stage* st) {
+  if (st->schedule_page && st->turn < 0) {
+    __atomic_store_n(st->schedule_page + TL_SINGLE_ABORT, 1, __ATOMIC_RELEASE);
+  } else {
+    uint8_t* page = st->control ? st->control : g_turn;
+    __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
+  }
+}
+
 static void abort_pipeline(struct stage* st, int count) {
-  uint8_t* page = st->control ? st->control : g_turn;
-  __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
+  abort_stages(st);
   if (st->iova_budget)
     for (int i = 0; i < count; ++i)
       __atomic_store_n(iova_channel(st[i].process) + 32, 1, __ATOMIC_RELEASE);
@@ -52,6 +60,39 @@ static int service_iova(int p, int32_t request, uint64_t* used, uint32_t budget)
   return 0;
 }
 
+static int poll_iova(struct stage* st, uint64_t* used, uint32_t* served) {
+  struct launch_gate* gate = st->gate;
+  int busy = 0;
+  for (int i = 0; i < gate->count; ++i) {
+    int p = st[i].process;
+    uint32_t* line = iova_channel(p);
+    uint32_t ticket = __atomic_load_n(line, __ATOMIC_ACQUIRE);
+    if (ticket == served[p]) continue;
+    int bank = g_placement[p].domain == CDSP1_DOMAIN_ID;
+    int32_t request = (int32_t)line[1];
+    if (ticket != served[p] + 1 || (gate->iova_error && request >= 0) ||
+        service_iova(p, request, &used[bank], st->iova_budget)) {
+      // Stop admission but keep servicing retirements. The DSP may
+      // still own earlier grants, including in a prefetch helper.
+      gate->iova_error = 1;
+      abort_stages(st);
+      __atomic_store_n(line + 65, 1, __ATOMIC_RELEASE);
+    }
+    served[p] = ticket;
+    __atomic_store_n(line + 64, ticket, __ATOMIC_RELEASE);
+    busy = 1;
+  }
+  return busy;
+}
+
+static void finish_service(struct launch_gate* gate, const uint64_t* used) {
+  // Never guess whether an unacknowledged grant was actually DSP-mapped.
+  if (used[0] || used[1]) gate->iova_error = 1;
+  pthread_mutex_lock(&gate->mutex);
+  if (!--gate->remaining) pthread_cond_signal(&gate->done);
+  pthread_mutex_unlock(&gate->mutex);
+}
+
 static void* run_iova(void* arg) {
   struct stage* st = (struct stage*)arg;
   struct launch_gate* gate = st->gate;
@@ -63,34 +104,10 @@ static void* run_iova(void* arg) {
     int running = gate->run && gate->remaining > 1;
     pthread_mutex_unlock(&gate->mutex);
     if (!running) break;
-    int busy = 0;
-    for (int i = 0; i < gate->count; ++i) {
-      int p = st[i].process;
-      uint32_t* line = iova_channel(p);
-      uint32_t ticket = __atomic_load_n(line, __ATOMIC_ACQUIRE);
-      if (ticket == served[p]) continue;
-      int bank = g_placement[p].domain == CDSP1_DOMAIN_ID;
-      int32_t request = (int32_t)line[1];
-      if (ticket != served[p] + 1 || (gate->iova_error && request >= 0) ||
-          service_iova(p, request, &used[bank], st->iova_budget)) {
-        // Stop admission but keep servicing retirements. The DSP may
-        // still own earlier grants, including in a prefetch helper.
-        gate->iova_error = 1;
-        uint8_t* page = st->control ? st->control : g_turn;
-        __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
-        __atomic_store_n(line + 65, 1, __ATOMIC_RELEASE);
-      }
-      served[p] = ticket;
-      __atomic_store_n(line + 64, ticket, __ATOMIC_RELEASE);
-      busy = 1;
-    }
+    int busy = poll_iova(st, used, served);
     if (!busy) nanosleep(&delay, NULL);
   }
-  // Never guess whether an unacknowledged grant was actually DSP-mapped.
-  if (used[0] || used[1]) gate->iova_error = 1;
-  pthread_mutex_lock(&gate->mutex);
-  if (!--gate->remaining) pthread_cond_signal(&gate->done);
-  pthread_mutex_unlock(&gate->mutex);
+  finish_service(gate, used);
   return NULL;
 }
 """

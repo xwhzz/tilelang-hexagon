@@ -1025,3 +1025,95 @@ def test_partial_iova_thread_launch_starts_no_rpc(agent):
     assert weight.read(4) == bytes(4)
     agent.close()
     assert not any(line.startswith("map ") and line.endswith(" 1") for line in agent._proc.stderr.read().decode().splitlines())
+
+
+@pytest.mark.parametrize("agent", [1, 2, [3, 4]], indirect=True)
+def test_dynamic_event_order_and_wrap(agent):
+    buf = agent.buffer(128)
+    count = 781
+    stages = [(agent.kernels[0], p, [buf, count]) for p in range(agent.processes)]
+    plan = [stages] if agent._multiple_domains else stages
+    seen = []
+    assert agent.pipeline(plan, 1, on_event=seen.append) == (1, False, False)
+    for p in range(agent.processes):
+        stage = 0 if agent._multiple_domains else p
+        assert [e for e in seen if e.process == p] == [session.PipelineEvent(p, 0, stage, -17 - p, i) for i in range(count)]
+    # A cancel racing the final frame is one-way, and cannot spill into the next call.
+    agent._sock.sendall(bytes([session._OP_CANCEL]))
+    assert agent.pipeline(plan, 1, dynamic=True) == (1, False, False)
+    assert agent.pipeline(stages, 0) == (0, False, False)
+
+
+@pytest.mark.parametrize("agent", [(1, "FINAL_DRAIN")], indirect=True)
+def test_dynamic_final_drain_after_caller_exit(agent):
+    buf = agent.buffer(128)
+    seen = []
+    assert agent.pipeline([(agent.kernels[0], 0, [buf, 256])], 1, on_event=seen.append) == (1, False, False)
+    assert seen == [(0, 0, 0, -17, i) for i in range(256)]
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "EVENT_DEADLINE")], indirect=True)
+def test_dynamic_events_do_not_extend_watchdog(agent, monkeypatch):
+    monkeypatch.setattr(session, "CALL_TIMEOUT", 6.2)
+    buf = agent.buffer(128)
+    seen = []
+    with pytest.raises(RuntimeError, match="DSP state unknown.*timed out"):
+        agent.pipeline([[(agent.kernels[0], p, [buf, 1]) for p in range(2)]], 1, on_event=seen.append)
+    assert agent._closed and len(seen) > 2
+
+
+def test_dynamic_callback_failure_drains_and_preserves_session(agent):
+    buf = agent.buffer(128)
+    plan = [(agent.kernels[0], 0, [buf, -1])]
+    seen = []
+    error = RuntimeError("callback failed")
+
+    def callback(event):
+        seen.append(event.value)
+        raise error
+
+    with pytest.raises(RuntimeError) as exc:
+        agent.pipeline(plan, 4, on_event=callback)
+    assert exc.value is error and seen == [-1]
+
+    def cancel(event):
+        seen.append(event.value)
+        return True
+
+    for steps in (1, 4):
+        seen.clear()
+        assert agent.pipeline(plan, steps, on_event=cancel) == (1, steps > 1, True)
+        assert seen == [-1, -2]
+    assert agent.pipeline(plan, 0, dynamic=True) == (0, False, False)
+    assert agent.pipeline(plan, 0) == (0, False, False)
+
+
+@pytest.mark.parametrize("agent", [(1, "SLOW_IOVA")], indirect=True)
+def test_dynamic_events_service_iova_during_socket_backpressure(agent):
+    agent._recycle_iova = True
+    weight = agent.buffer(128, streamed=True)
+    seen = []
+    plan = [(agent.kernels[0], 0, [weight, agent.STEP])]
+    assert agent.pipeline(plan, 4, on_event=seen.append) == (4, False, False)
+    assert seen == [(0, i, 0, -17, i) for i in range(4)]
+    weight.free()
+
+
+@pytest.mark.parametrize("agent", [(1, 0), (1, 1), (2, 2)], indirect=True)
+def test_dynamic_launch_failure_joins_service(agent):
+    buf = agent.buffer(128)
+    plan = [(agent.kernels[0], p, [buf, 1]) for p in range(agent.processes)]
+    with pytest.raises(session._KernelError):
+        agent.pipeline(plan, 1, dynamic=True)
+    assert agent.pipeline(plan, 1, dynamic=True) == (1, False, False)
+
+
+def test_dynamic_socket_eof_cancels_active_caller(agent):
+    buf = agent.buffer(128)
+
+    def disconnect(event):
+        agent._sock.shutdown(socket.SHUT_WR)
+
+    with pytest.raises(RuntimeError, match="DSP state unknown"):
+        agent.pipeline([(agent.kernels[0], 0, [buf, -1])], 4, on_event=disconnect)
+    assert agent._closed

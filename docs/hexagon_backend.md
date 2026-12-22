@@ -575,8 +575,8 @@ wait has a 30-second DSP deadline. Same-domain resident turns have no
 per-turn deadline. If an RPC fails before DSP entry, its caller signals
 peers on a separate abort line that a finishing stage cannot overwrite.
 
-The agent watches the entire call for all multi-participant pipelines
-and for calls using the recycler. Within the default 600-second Session
+The agent watches the entire call for all multi-participant pipelines,
+dynamic calls and calls using the recycler. Within the default 600-second Session
 timeout it reserves five seconds for cleanup after abort and one second
 for the reply. If a FastRPC caller still has not returned by the end of
 cleanup, the agent exits with status 124. A timeout cannot preempt a
@@ -585,7 +585,8 @@ state and confirm recovery before further work.
 
 `s.last_run_seconds()` reports the agent's elapsed time for the last
 execution. For a pipeline this includes launching and joining the callers,
-their concurrent FastRPCs and any IOVA service. It excludes the host round
+their concurrent FastRPCs, any IOVA service and the final drain of events.
+It excludes the host round
 trip and setup such as initializing the turn page. The
 [Qwen3 runner](../examples/hexagon/llm/docs/placements.md#kernel-invocations-pipeline-steps-and-agent-calls)
 in [`engine/runtime/stages.py`](../examples/hexagon/llm/engine/runtime/stages.py)
@@ -617,11 +618,12 @@ for repeated calls from several workers. The earliest requested end step
 wins across processes. In a direct call or an ordinary pipeline the helper
 returns a nonzero value and has no effect.
 
-Every pipeline returns `PipelineResult(steps, stopped)`. The count includes
+Every pipeline returns `PipelineResult(steps, stopped, cancelled=False)`.
+The count includes
 the requesting step and starts from zero on each call, independently of
 any `s.STEP + k` argument offset. A request on the last step sets
 `stopped=True` even though the count reaches the requested length.
-Without a request the result is `(steps, False)`, including `(0, False)`
+Without a request the result is `(steps, False, False)`, including `(0, False, False)`
 for zero steps. Kernel, mapping and IOVA failures still raise errors.
 
 Strict turns and strict gang schedules start no later step. All members
@@ -635,6 +637,68 @@ step's streamed buffers while the current step's last local kernel runs.
 If a stop skips that step, the scheduler retires the unused mappings
 and drains any pending IOVA releases before returning. Dynamic rings
 always map buffers inline at stage admission.
+
+##### Events and cancellation
+
+Use one worker per process to emit events. Each call to `tl_sched_emit`
+appends a record, even if the tag and value repeat. Both fields are signed
+32-bit integers. A long kernel may also poll for cancellation. All members
+must still reach any required barriers and finish outstanding DMA.
+
+```python
+if w == 0:
+    T.evaluate(T.call_extern("int32", "tl_sched_emit", tag, value))
+if T.call_extern("int32", "tl_sched_cancelled") != 0:
+    # Skip optional work here.
+    ...
+```
+
+Passing `on_event` enables dynamic scheduling. The callback runs synchronously
+on the calling thread. Each `PipelineEvent(process, step, stage, tag, value)`
+uses zero-based indices and the global stage number. A process's events stay
+in order. Events from different processes can interleave.
+
+```python
+def receive(event):
+    print(event.process, event.step, event.stage, event.tag, event.value)
+    return event.tag == 7 and event.value == eos
+
+
+result = s.pipeline(stages, 64, on_event=receive)
+```
+
+A truthy return sends one cancellation request. Callbacks continue until
+the last event. If a callback raises, the host requests cancellation,
+drains the remaining frames without invoking it again, then re-raises the
+exception. The Session remains usable after a complete reply. Avoid using
+the same Session inside a callback. With `dynamic=True` and no callback,
+the host drains and discards events.
+
+At admission, after dependencies are satisfied, a process checks the
+participating processes' stop lines and the cancel line. The first process
+to observe cancellation requests a stop after its current step. A wait
+checks only the stop lines, so the step can finish. The earliest bound wins,
+with the same allowance for already admitted ring stages as a kernel stop.
+`cancelled` means the agent observed cancellation. A request after the last
+step starts can set this flag alone. A request arriving after the final
+drain is ignored. Delivery and scheduling delays can allow more steps to run.
+
+Each process owns a 4 KiB ring of 256 records on the scheduling page.
+`tl_sched_emit` returns zero after publishing a record. It waits for space
+when the ring fills. After five seconds a blocked emit fails and aborts
+the call, even if the kernel ignores its return value. Outside a dynamic
+dispatch, emit returns nonzero and the cancellation query returns zero.
+One agent thread forwards events, checks for cancellation and services
+any IOVA requests. Socket backpressure can fill the rings. Event traffic
+does not extend the call deadline.
+
+Dynamic replies use little-endian frames. An event frame has a `<BBH`
+header (type 1, process, count) and 1–256 `<IIii` records (step, stage,
+tag, value). After all callers return, the agent drains remaining events
+and joins the service thread before sending the `<BBIB` final frame
+(type 0, status, steps, flags). Flag bit 0 means stopped and bit 1 means
+cancelled. The host sends cancellation as one byte (op 19) with no reply.
+Ordinary pipelines keep their one-byte status reply.
 
 #### Streamed buffers
 

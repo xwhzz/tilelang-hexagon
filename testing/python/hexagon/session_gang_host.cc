@@ -50,7 +50,9 @@ static uint64_t HAP_perf_get_qtimer_count() {
   using namespace std::chrono;
   auto us = duration_cast<microseconds>(steady_clock::now().time_since_epoch())
                 .count();
-  return us * (failure == "missing" || failure == "unequal" ? 1920 : 19);
+  return us * (failure == "missing" || failure == "unequal" || failure == "full"
+                   ? 1920
+                   : 19);
 }
 alignas(128) static uint32_t page[1024];
 #include <tl_templates/hexagon/schedule.h>
@@ -76,11 +78,12 @@ static std::atomic<int> entered[2], progress[2], active[2], slots[2];
 static int data[2];
 static int depth;
 static thread_local int domain;
-enum { gang, produce, consume, before, after, mark, join, tail };
+enum { gang, produce, consume, before, after, emit, mark, join, tail };
 
 static thread_local int process;
 static int visits[2][3], request[2];
 static bool overlap, enabled;
+static int cancel_at;
 
 static int tl_session_dispatch_run(int kernel, void **args) {
   int k = (int)(intptr_t)args[0];
@@ -88,6 +91,11 @@ static int tl_session_dispatch_run(int kernel, void **args) {
   assert(active[d].fetch_add(1) == 0); // two PDs on one DSP must never overlap
   int status = 0;
   switch (kernel) {
+  case emit:
+    // Ignore the return code, as T.evaluate does.
+    for (int i = 0; i < 257; ++i)
+      tl_sched_emit(-7, -i);
+    break;
   case mark:
   case join:
   case tail:
@@ -95,6 +103,18 @@ static int tl_session_dispatch_run(int kernel, void **args) {
     assert(visits[process][kernel - mark]++ == k);
     if (!enabled)
       assert(tl_sched_stop() != 0);
+    if (kernel == mark && k == cancel_at) {
+      if (overlap)
+        assert(tl_gang::wait(page, tl_gang::line(page, 9), k) == tl_gang::ok);
+      assert(!tl_sched_cancelled());
+      tl_gang::publish(tl_gang::line(dynamic_page, tl_sched::cancel), 1);
+      assert(tl_sched_cancelled());
+    }
+    if (enabled) {
+      assert(!tl_sched_emit(-kernel, k));
+      if (cancel_at >= 0 && k >= cancel_at)
+        assert(tl_sched_cancelled());
+    }
     if (k == request[process]) {
       // Force a producer to finish k+1 before the consumer stops at k.
       if (overlap && process == 1 && k + 1 < steps)
@@ -188,8 +208,14 @@ static void reset() {
 
 enum shape { single, strict, mixed, paired, ring };
 
-static void check_stop(shape kind, int a, int b, bool dynamic = true) {
+static void check_stop(shape kind, int a, int b, bool dynamic = true,
+                       int cancel = -1) {
   reset();
+  cancel_at = cancel;
+  if (cancel == -2)
+    *tl_gang::line(dynamic_page, tl_sched::cancel) = 1;
+  // An unrelated process must never contribute to a stop decision.
+  *tl_gang::line(dynamic_page, tl_sched::stops + 7) = 1;
   for (auto &counts : visits)
     for (int &n : counts)
       n = 0;
@@ -206,7 +232,7 @@ static void check_stop(shape kind, int a, int b, bool dynamic = true) {
     maps = drops = 0;
     pd local{domain, {}};
     if (dynamic)
-      local.schedule = {98, p};
+      local.schedule = {98, p, kind == single ? 1 : 3};
     int flags = dynamic ? TL_DYNAMIC : 0;
     if (kind >= mixed)
       flags |= TL_BOUND_TURN_WAIT;
@@ -227,6 +253,7 @@ static void check_stop(shape kind, int a, int b, bool dynamic = true) {
                               steps, total, kind == single ? -1 : 99, 4096,
                               flags));
     assert(!tl_gang::active.control && tl_sched_stop() != 0);
+    assert(tl_sched_emit(0, 0) != 0 && !tl_sched_cancelled());
     assert(maps == 1 && drops == 1 && !tl_stream_find(97)->base);
   };
   if (kind == single) {
@@ -240,14 +267,75 @@ static void check_stop(shape kind, int a, int b, bool dynamic = true) {
   int done = steps;
   for (int p : {0, 1}) {
     auto *line = tl_gang::line(dynamic_page, tl_sched::stops + p);
-    assert(*line == (unsigned)(request[p] + 1));
+    if (cancel == -1 || cancel == steps - 1)
+      assert(*line == (unsigned)(request[p] + 1));
     if (*line)
       done = std::min(done, (int)*line);
+    unsigned n = 0;
+    if (dynamic) {
+      auto *ring = tl_gang::line(dynamic_page, tl_sched::rings) + p * 1024;
+      for (int k = 0; k < steps; ++k)
+        for (int i = 0; i < 3; ++i)
+          if (visits[p][i] > k) {
+            assert(ring[4 * n] == (unsigned)k);
+            assert(ring[4 * n + 1] == (unsigned)(i == 2 ? total - 1 : i));
+            assert((int)ring[4 * n + 2] == -(mark + i));
+            assert(ring[4 * n + 3] == (unsigned)k);
+            ++n;
+          }
+    }
+    assert(*tl_gang::line(dynamic_page, tl_sched::writes + p) == n);
   }
+  if (cancel != -1)
+    assert(done == (cancel == -2 ? 1 : cancel + 1));
   int producer = overlap && b >= 0 ? std::min(done + 1, steps) : done;
-  assert(visits[0][0] == producer && visits[kind != single][2] == done);
+  if (overlap && cancel >= 0)
+    assert(visits[0][0] >= done && visits[0][0] <= done + 1);
+  else
+    assert(visits[0][0] == producer);
+  assert(visits[kind != single][2] == done);
   if (kind == paired)
     assert(visits[0][1] == done && visits[1][1] == done);
+}
+
+static void check_backpressure() {
+  pd local{0, {98, 7, 1 << 7}};
+  local.member(0, emit);
+  for (int invalid : {0, 1, 256, -1}) {
+    local.schedule[2] = invalid;
+    assert(tl_session_stages(local.schedule.data(), local.schedule.size(), 1, 1,
+                             -1, 4096, TL_DYNAMIC) == AEE_EBADPARM);
+  }
+  local.schedule[2] = 1 << 7;
+  auto *writes = tl_gang::line(dynamic_page, tl_sched::writes + 7);
+  auto *reads = tl_gang::line(dynamic_page, tl_sched::reads + 7);
+  auto *ring = tl_gang::line(dynamic_page, tl_sched::rings) + 7 * 1024;
+  for (int mode : {0, 1, 2}) {
+    reset();
+    sleeping = false;
+    failure = mode == 2 ? "full" : "";
+    std::thread consumer([&] {
+      while (!sleeping)
+        std::this_thread::yield();
+      assert(tl_gang::load(writes) == 256);
+      for (int i = 0; i < 256; ++i)
+        assert((int)ring[4 * i + 2] == -7 && (int)ring[4 * i + 3] == -i);
+      if (!mode)
+        tl_gang::publish(reads, 1);
+      if (mode == 1)
+        tl_gang::publish(page + 32, 1);
+    });
+    auto rc = tl_session_stages(local.schedule.data(), local.schedule.size(), 1,
+                                1, mode == 1 ? 99 : -1, 4096, TL_DYNAMIC);
+    consumer.join();
+    assert(rc == (mode == 2 ? TL_STAGE_TIMEOUT
+                  : mode    ? TL_STAGE_GAVE_UP
+                            : AEE_SUCCESS));
+    assert(*tl_gang::line(dynamic_page, tl_sched::single_abort) == (mode == 2));
+    assert(*writes == (mode ? 256 : 257) && (int)ring[3] == (mode ? 0 : -256));
+    assert(!tl_sched::active.base);
+  }
+  failure.clear();
 }
 
 // Inject a stop only after the real wait has begun sleeping. No peer
@@ -261,7 +349,7 @@ static void check_waiters() {
         std::this_thread::yield();
       tl_gang::publish(tl_gang::line(dynamic_page, tl_sched::stops + 7), 2);
     });
-    tl_sched::stop_check stop{dynamic_page, 2};
+    tl_sched::stop_check stop{dynamic_page, 2, 1u << 7, 7, false};
     if (test < 2) {
       assert(tl_turn_wait(page, 4, page + 32, test != 0, stop) ==
              TL_TURN_STOPPED);
@@ -285,13 +373,17 @@ int main() {
   assert(tl_gang::line(dynamic_page, 1) ==
          dynamic_page + TEST_LINE_BYTES / sizeof(uint32_t));
   assert(tl_sched_stop() != 0);
-  tl_sched::active = {dynamic_page, 7, 5, 0};
+  assert(tl_sched_emit(-1, -1) != 0 && !tl_sched_cancelled());
+  tl_sched::active = {dynamic_page, 7, 5, 0, 0, page, tl_gang::ok};
   auto *line = tl_gang::line(dynamic_page, tl_sched::stops + 7);
   *line = 2;
   assert(!tl_sched_stop() && *line == 2);
   tl_sched::active = {};
   check_waiters();
+  check_backpressure();
   for (auto kind : {single, strict, mixed, paired, ring}) {
+    for (int cancel : {-2, steps / 2, steps - 1})
+      check_stop(kind, -1, -1, true, cancel);
     for (int k : {0, steps / 2, steps - 1}) {
       check_stop(kind, k, -1);
       if (kind != single) {

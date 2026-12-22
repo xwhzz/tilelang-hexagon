@@ -3,12 +3,14 @@
 // Exercise the generated ARM pipeline handler, with real pthread launch/join.
 // FastRPC and wire I/O are injected; this does not model DSP turn visibility.
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 
 typedef int AEEResult;
@@ -97,7 +99,7 @@ static int tl_session_x_sync(remote_handle64 h, int fd, uint32_t offset,
   if (fd == 101) {
     assert(h == (unsigned)page_syncs && !atomic_load(&launched));
     assert(!offset && size == sizeof(schedule_page) && !writeback);
-    assert(schedule_page[0] == 1);
+    assert(schedule_page[0] == 2);
     for (unsigned i = 1; i < sizeof(schedule_page) / 4; ++i)
       assert(!schedule_page[i]);
     return page_syncs++ == fail_page ? 123 : AEE_SUCCESS;
@@ -144,9 +146,12 @@ static AEEResult tl_session_x_stages(remote_handle64 h, const int32_t *schedule,
   }
   if (flags & TEST_DYNAMIC) {
     assert(page_syncs == 2 && schedule[0] == 101 && schedule[1] == p);
-    schedule += 2;
-    words -= 2;
+    assert(schedule[2] == 3);
+    schedule += 3;
+    words -= 3;
     schedule_page[32 * (1 + p)] = requested[p];
+    if (!p)
+      schedule_page[32 * (1 + 7)] = 1; // never count a nonparticipant
   } else {
     assert(!page_syncs);
   }
@@ -177,6 +182,7 @@ static AEEResult tl_session_x_stages(remote_handle64 h, const int32_t *schedule,
 #define malloc counted_malloc
 #define calloc counted_calloc
 #define free counted_free
+#define recv(...) (errno = EAGAIN, -1)
 // GENERATED_PIPELINE_LAUNCH
 static int serve_pipeline(int cli, unsigned char op) {
   // GENERATED_PIPELINE_HANDLER
