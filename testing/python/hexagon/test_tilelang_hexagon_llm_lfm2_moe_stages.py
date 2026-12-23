@@ -30,7 +30,8 @@ from engine.runtime.decoder import Decoder  # noqa: E402
 from engine.weights import bundle  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
 from llm_test_utils import DEVICE, MULTI_PROCESS  # noqa: E402
-from test_tilelang_hexagon_llm_lfm2_moe_decode import LOGITS_TOL, STATE_TOL, _real_config, reference  # noqa: E402
+from engine.weights.evaluate import BundleModel  # noqa: E402
+from test_tilelang_hexagon_llm_lfm2_moe_decode import LOGITS_TOL, MODEL_ROUTE_TIE, STATE_TOL, _margin, _real_config, _rel, _swaps, reference  # noqa: E402
 from test_tilelang_hexagon_llm_qwen3_stages import HostSession as Qwen3HostSession  # noqa: E402
 
 GiB = 1 << 30
@@ -608,29 +609,111 @@ def _device_run(c, path, **options) -> dict:
         d.close()
 
 
-def check_device_run(c, path, run, label):
-    """Teacher-forced with the device's tokens, the reference's greedy token
-    at every free step, its forced log-probabilities, final logits and state."""
-    ids = run["ids"]
-    _, ref, state = reference(path, ids, STEPS)
-
-    def rel(got, want):
-        got, want = np.asarray(got, np.float64), np.asarray(want, np.float64)
-        return float(np.abs(got - want).max() / np.abs(want).max())
-
+def _departure(run, ref, state) -> tuple:
+    """The first way a Decoder run departs from the reference's arithmetic
+    (`reference`'s steps and state), or None: a greedy token, a forced
+    log-probability, the final logits or the state; and the largest
+    differences of the last three."""
+    ids, problem = run["ids"], None
     for t in range(len(PROMPT) - 1, STEPS):
-        assert ids[t + 1] == int(np.argmax(ref[t]["logits"])), f"{label}: step {t}"
-    logp = [torch.log_softmax(torch.from_numpy(r["logits"]).double(), -1)[ids[t + 1]].item() for t, r in enumerate(ref)]
-    assert np.allclose(run["scores"], logp, rtol=1e-3, atol=1e-3), (run["scores"], logp)
-    stats = {"logits": rel(run["logits"], ref[-1]["logits"])}
+        argmax = int(np.argmax(ref[t]["logits"]))
+        if ids[t + 1] != argmax:
+            problem = problem or f"step {t}: token {ids[t + 1]}, the reference's {argmax}"
+    for t, r in enumerate(ref):
+        logp = torch.log_softmax(torch.from_numpy(r["logits"]).double(), -1)[ids[t + 1]].item()
+        if abs(run["scores"][t] - logp) > 1e-3 * max(1.0, abs(logp)):
+            problem = problem or f"step {t}: forced log-probability {run['scores'][t]:.5f}, the reference's {logp:.5f}"
     kv = [t.numpy() for pair in zip(state.k, state.v) for t in pair]
-    stats["kv"] = max(rel(got.numpy(), want) for got, want in zip(run["kv"], kv, strict=True))
-    stats["conv"] = rel(run["conv"].numpy(), torch.stack(state.conv).numpy())
+    stats = {
+        "logits": _rel(run["logits"], ref[-1]["logits"]),
+        "kv": max(_rel(got.numpy(), want) for got, want in zip(run["kv"], kv, strict=True)),
+        "conv": _rel(run["conv"].numpy(), torch.stack(state.conv).numpy()),
+    }
+    if stats["logits"] > LOGITS_TOL or stats["kv"] > STATE_TOL or stats["conv"] > STATE_TOL:
+        problem = problem or f"differences {stats}"
+    return problem, stats
+
+
+def check_device_run(c, path, run, label):
+    """Teacher-forced with the device's tokens: the reference's greedy token
+    at every free step, its forced log-probabilities, the final logits and
+    state.
+
+    The kernels route with the HVX sigmoid, the reference with an fp64 one,
+    each from its own residual, so a near tie may break apart, as the decode
+    tests' check_run allows. Where the run departs from the reference, one of
+    the reference's routes, teacher-forced to experts within MODEL_ROUTE_TIE
+    of its own (_swaps), must explain the whole run."""
+    model = BundleModel(path).decode_model
+    ids = run["ids"]
+    ref, state = reference(model, ids, STEPS)
+    problem, stats = _departure(run, ref, state)
+    flip = None
+    if problem is not None:
+        alternatives = []
+        for u in range(STEPS):
+            for layer in c.moe_layers:
+                sel, _, score = ref[u]["routes"][layer]
+                alternatives += [((u, layer), alt) for alt in _swaps(score, sel, MODEL_ROUTE_TIE)]
+        for key, alt in alternatives:
+            trial, trial_state = reference(model, ids, STEPS, {key: alt})
+            explained, trial_stats = _departure(run, trial, trial_state)
+            if explained is None:
+                flip, stats = (key, alt), trial_stats
+                break
+        else:
+            pytest.fail(f"{label}: {problem}, and no near-tie route explains it")
+        print(f"\n{label}: step {flip[0][0]} layer {flip[0][1]} took experts {flip[1]}, a near tie; the reference is teacher-forced there")
     print(
         f"\n{label}: stages {[(r.start, r.stop) for r in run['stages']]}, ids {ids[len(PROMPT) :]}, "
         + ", ".join(f"{k} {v:.2e}" for k, v in stats.items())
+        + f", near ties {int(flip is not None)}"
     )
-    assert stats["logits"] <= LOGITS_TOL and stats["kv"] <= STATE_TOL and stats["conv"] <= STATE_TOL, stats
+
+
+def _reference_run(c, model, overrides) -> dict:
+    """What the Decoder would report of kernels that take the routes
+    `overrides` and otherwise compute as the reference: _device_run's run."""
+    ids = list(PROMPT)
+    for t in range(len(PROMPT) - 1, STEPS):
+        ref, _ = reference(model, ids, t + 1, overrides)
+        ids.append(int(np.argmax(ref[t]["logits"])))
+    ref, state = reference(model, ids, STEPS, overrides)
+    return {
+        "stages": [range(c.layers)],
+        "ids": ids,
+        "logits": torch.from_numpy(ref[-1]["logits"]),
+        "kv": [t for pair in zip(state.k, state.v) for t in pair],
+        "conv": torch.stack(state.conv),
+        "scores": [torch.log_softmax(torch.from_numpy(r["logits"]).double(), -1)[ids[t + 1]].item() for t, r in enumerate(ref)],
+    }
+
+
+def test_device_check_allows_only_near_ties(moe_bundle, monkeypatch):
+    """A run that took other experts at the reference's closest call to
+    route: check_device_run teacher-forces the reference there when the tie
+    covers that call, and fails when it does not."""
+    c, path = moe_bundle
+    model = BundleModel(path).decode_model
+    own = _reference_run(c, model, {})
+    check_device_run(c, path, own, "the reference's own run")
+    ref, state = reference(model, own["ids"], STEPS)
+    calls = sorted(
+        (_margin(score, sel), u, layer) for u in range(STEPS) for layer in c.moe_layers for sel, _, score in [ref[u]["routes"][layer]]
+    )
+    for margin, u, layer in calls:
+        sel, _, score = ref[u]["routes"][layer]
+        (alt,) = _swaps(score, sel, margin * 1.01)
+        run = _reference_run(c, model, {(u, layer): alt})
+        # The other experts must show for the check to see them.
+        if _departure(run, ref, state)[0] is not None:
+            break
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "MODEL_ROUTE_TIE", 2 * margin)
+    check_device_run(c, path, run, f"took {alt} at step {u} layer {layer}")
+    monkeypatch.setattr(module, "MODEL_ROUTE_TIE", margin / 2)
+    with pytest.raises(pytest.fail.Exception, match="no near-tie route explains it"):
+        check_device_run(c, path, run, "")
 
 
 DEVICE_PLACEMENTS = [
