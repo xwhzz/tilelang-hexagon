@@ -20,7 +20,7 @@ from tilelang.engine.lower import extrac_params
 from tilelang.hexagon.runtime import session as runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
-from engine.kernels.lfm import decode_moe_q4 as moe  # noqa: E402
+from engine.kernels.lfm import decode_moe_q4 as moe, prefill_moe_w8a8 as moe_prefill  # noqa: E402
 from engine.kernels.lfm.decode_q4 import rope_tables  # noqa: E402
 from engine.model import windows  # noqa: E402
 from engine.model.config import Config  # noqa: E402
@@ -224,14 +224,16 @@ def no_build(monkeypatch):
     [
         ({"processes": 1}, "no LFM2-MoE placement fits at 4096 positions .* layers 0 to 23 need at least"),
         ({"tensor_parallel": True}, "LFM2-MoE does not support --tensor-parallel yet. Use --domains 3,4"),
-        ({"overlap": True}, "--overlap overlaps W8A8 prefill batches"),
+        ({"overlap": True}, "LFM2-MoE does not overlap prefill batches yet"),
         ({"streamed_kv": True}, "LFM2-MoE keeps its KV resident. Use --streamed"),
-        ({"w8a8": True}, "LFM2-MoE has no W8A8 prefill yet"),
-        ({"prefill_rows": 512}, "--prefill-rows takes auto or none, got 512"),
-        ({"prefill_workers": 4}, "Remove --workers"),
-        ({"profile_prefill": True}, "Remove --workers and --profile-prefill"),
+        ({"prefill_rows": 100}, "LFM2-MoE W8A8 must be a positive multiple of 128 rows, got 100. Use --prefill-rows none"),
+        ({"w8a8": False, "prefill_rows": 512}, "--no-w8a8 uses forced decode on LFM2-MoE and conflicts with --prefill-rows 512"),
+        ({"w8a8": True, "prefill_rows": None}, "--prefill-rows none conflicts with --w8a8"),
+        ({"prefill_workers": 7}, "v79 supports 1 to 6 workers, got --workers 7"),
+        ({"profile_prefill": True}, "LFM2-MoE's prefill has no phase profile yet"),
         ({"profile_decode": True}, "--profile-decode requires --tensor-parallel"),
-        ({"max_pos": 4000, "max_tokens": 4000}, "64-aligned"),
+        ({"max_pos": 4000, "max_tokens": 4000}, "128-aligned"),
+        ({"max_pos": 4000, "max_tokens": 4000, "prefill_rows": None}, "64-aligned"),
         ({"streamed": True, "processes": 2}, "--streamed uses one process"),
         ({"domains": [3, 4]}, "requires cDSP 4 on SA8650 Linux"),
     ],
@@ -277,6 +279,15 @@ class HostSession(Qwen3HostSession):
         for p, local in groups.items():
             runtime._stage_schedule(p, local, steps, self.streamed_budget)
         assert control is None
+        if len(calls[0][2]) == len(moe_prefill.BUFFER_ARGS) + 3:
+            # A prefill: a batch a step through every stage, which share the
+            # batch's residual.
+            named = [dict(zip(moe_prefill.BUFFER_ARGS, args)) for _, _, args in calls]
+            assert all(a["batch_x"] is named[0]["batch_x"] for a in named)
+            pos0, n, step = calls[0][2][-3:]
+            assert all(args[-3:-1] == [pos0, n] for _, _, args in calls)
+            self.calls.append(("prefill", pos0, n, step.first, steps))
+            return
         if dynamic:
             *calls, (kernel, process, args) = calls
             assert kernel is self.kernels[-1] and process == calls[-1][1]
@@ -340,7 +351,8 @@ def test_bindings_and_feedback(moe_bundle, host_session, tmp_path, options, part
     # The host needs only the header when the device loads the bundle.
     header = tmp_path / "tiny.header"
     header.write_bytes(Path(path).read_bytes()[: h["data_offset"]])
-    d = Decoder(str(header), path, 512, 300, **options)
+    # The decode's binding: prompts through forced decode.
+    d = Decoder(str(header), path, 512, 300, prefill_rows=None, **options)
     try:
         streamed = bool(options.get("streamed"))
         assert d.moe and d.staged and d.prefill_rows is None and not d.w8a8
@@ -429,6 +441,52 @@ def test_bindings_and_feedback(moe_bundle, host_session, tmp_path, options, part
         d.close()
 
 
+@pytest.mark.parametrize(("options", "parts"), PLACEMENTS, ids=["one", "two", "domains", "three", "streamed"])
+def test_prefill_bindings_and_calls(moe_bundle, host_session, tmp_path, options, parts):
+    """The W8A8 prefill's arguments: the decode's weights and state, the
+    batch's residual on every process, and the scratch of the stage's
+    process; a batch a pipeline step, and prompts of one or two tokens
+    through forced decode."""
+    c, path = moe_bundle
+    d = Decoder(path, max_pos=512, max_tokens=300, prefill_rows=128, **options)
+    try:
+        assert d.w8a8 and d.prefill_rows == 128 and not d.adaptive_prefill and d.prefill_workers == 4
+        kernels = len({st.kernel for st in d.stages})
+        assert d.prefill_first == kernels and len(d.session.kernels) == kernels + len({st.prefill_kernel for st in d.stages}) + 1
+        for st in d.stages:
+            args = dict(zip(moe_prefill.BUFFER_ARGS, st.prefill, strict=True))
+            plans = d.session.kernels[d.prefill_first + st.prefill_kernel].plans
+            assert [b.nbytes for b in st.prefill] == [p.nbytes for p in plans[: len(moe_prefill.BUFFER_ARGS)]]
+            decode = dict(zip(moe.BUFFER_ARGS, st.decode))
+            for name in (*moe.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "conv_state", "tokens"):
+                assert args[name] is decode[name], name
+            assert args["batch_x"] is d.batch_x and args["batch_x"].processes == tuple(range(d.session.processes))
+            for name in stages.MOE_SCRATCH:
+                assert args[name].processes == (st.process,)
+        d.prefill(list(range(300)), 5)
+        assert d.session.calls == [("prefill", 5, 300, 0, 3)] and d.last_run_seconds() == 0.25
+        d.session.calls.clear()
+        d.prefill([5, 8, 1])
+        d.prefill([5, 8], 3)
+        assert d.session.calls == [("prefill", 0, 3, 0, 1), (0, 2)]
+    finally:
+        d.close()
+
+
+def test_adaptive_prefill_batches(moe_bundle, host_session):
+    """By default 1024-row kernels, which run 512-row batches below 1024 rows."""
+    c, path = moe_bundle
+    d = Decoder(path, max_pos=2048, max_tokens=2048, processes=2)
+    try:
+        assert d.w8a8 and d.adaptive_prefill and d.prefill_rows == 1024 and d.batch_x.nbytes == 1024 * c.dim * 4
+        for n, batches in ((3, 1), (1000, 2), (1023, 2), (1024, 1), (1500, 2), (2048, 2)):
+            d.session.calls.clear()
+            d.prefill(list(range(n)))
+            assert d.session.calls == [("prefill", 0, n, 0, batches)], n
+    finally:
+        d.close()
+
+
 def test_equal_stages_share_a_kernel(host_session, monkeypatch, tmp_path):
     """Stages of the same layer kinds in the same order, with the same ends,
     share a kernel: here two middle stages of one conv MoE layer each."""
@@ -444,15 +502,17 @@ def test_equal_stages_share_a_kernel(host_session, monkeypatch, tmp_path):
 
     def plan(c, header, max_pos, max_tokens, placement):
         chosen = stages._stages(parts)
-        buffers = stages._lfm2_moe_buffers(c, header, max_pos, max_tokens, chosen, False, arch=placement.arch)
+        buffers = stages._lfm2_moe_buffers(c, header, max_pos, max_tokens, chosen, False, arch=placement.arch, rows=placement.rows)
         buffers.check()
         return chosen, buffers
 
     monkeypatch.setattr(stages, "_plan_lfm2_moe", plan)
-    d = Decoder(path, max_pos=64, max_tokens=32, processes=4)
+    d = Decoder(path, max_pos=128, max_tokens=32, processes=4)
     try:
         assert [st.layers for st in d.stages] == parts
-        assert [st.kernel for st in d.stages] == [0, 1, 1, 2] and len(d.session.kernels) == 4
+        assert [st.kernel for st in d.stages] == [0, 1, 1, 2]
+        # The prefill writes no token: the last stage takes the middle ones' kernel.
+        assert [st.prefill_kernel for st in d.stages] == [0, 1, 1, 1] and len(d.session.kernels) == 3 + 2 + 1
         assert d.generate([7], 3) == [12, 18, 25]
     finally:
         d.close()
@@ -471,7 +531,7 @@ def test_setup_closes_the_session_on_a_short_bundle(moe_bundle, host_session, mo
     empty = tmp_path / "empty"
     empty.touch()
     with pytest.raises(ValueError, match="ends inside"):
-        Decoder(moe_bundle[1], str(empty), max_pos=64, max_tokens=32, streamed=True)
+        Decoder(moe_bundle[1], str(empty), max_pos=128, max_tokens=32, streamed=True)
     assert closed == [[]]
 
 
@@ -485,7 +545,16 @@ def test_binding_checks_every_argument_size(moe_bundle, host_session, monkeypatc
 
     monkeypatch.setattr(stages.BufferPlan, "allocate", shorten)
     with pytest.raises(ValueError, match="stage 1's part buffer has 128 bytes, its kernel takes 16384"):
-        Decoder(moe_bundle[1], max_pos=64, max_tokens=32, processes=2)
+        Decoder(moe_bundle[1], max_pos=128, max_tokens=32, processes=2)
+
+    def shorten_prefill(plan, *args):
+        bufs = allocate(plan, *args)
+        bufs["batch_x"] = bufs["batch_x"].at(0, 128)
+        return bufs
+
+    monkeypatch.setattr(stages.BufferPlan, "allocate", shorten_prefill)
+    with pytest.raises(ValueError, match="stage 0's batch_x buffer has 128 bytes, its kernel takes 524288"):
+        Decoder(moe_bundle[1], max_pos=128, max_tokens=32, processes=2, prefill_rows=128)
 
 
 # ---------------------------------------------------------------- command line
@@ -510,7 +579,7 @@ def test_cli(big, monkeypatch, tmp_path, capsys):
     bench.main()
     assert make.call_args.kwargs["domains"] == [3, 4] and make.call_args.kwargs["max_pos"] == 4096
     out = capsys.readouterr().out
-    assert "prefill: none, LFM2-MoE has no prefill kernel yet (forced decode, a token a step)" in out
+    assert "prefill: none (the decode, a token a step)" in out
     assert "the layers' stages: [0, 13) [13, 24) on domains (3, 4)" in out
     assert len(decoder.prefill.call_args.args[0]) == 4096
     decoder.run.assert_called_with([1], 0, 128, 1, 0.0)
@@ -549,10 +618,11 @@ def test_cli(big, monkeypatch, tmp_path, capsys):
     ("script", "options", "message"),
     [
         ("bench", "--tensor-parallel", "LFM2-MoE does not support --tensor-parallel"),
-        ("bench", "--domains 3,4 --overlap", "--overlap overlaps W8A8 prefill batches"),
+        ("bench", "--domains 3,4 --overlap", "LFM2-MoE does not overlap prefill batches yet"),
         ("bench", "--streamed-kv", "LFM2-MoE keeps its KV resident"),
-        ("bench", "--prefill-rows 512", "--prefill-rows takes auto or none"),
-        ("bench", "--w8a8", "LFM2-MoE has no W8A8 prefill yet"),
+        ("bench", "--prefill-rows 100", "must be a positive multiple of 128 rows"),
+        ("bench", "--w8a8 --prefill-rows none", "conflicts with --w8a8"),
+        ("bench", "--profile-prefill", "LFM2-MoE's prefill has no phase profile yet"),
         ("generate", "--tensor-parallel", "LFM2-MoE does not support --tensor-parallel"),
         ("ppl", "--streamed-kv", "LFM2-MoE keeps its KV resident"),
     ],
@@ -586,8 +656,10 @@ STEPS = 9  # four forced steps, then six greedy ones
 
 def _device_run(c, path, **options) -> dict:
     """The tiny model through the Decoder: greedy after a forced prompt, the
-    caches, forced scores, and the same tokens by events and in host chunks."""
-    d = Decoder(path, max_pos=MAX_POS, max_tokens=MAX_TOKENS, **options)
+    caches, forced scores, and the same tokens by events and in host chunks.
+    Prompts run through forced decode: the prefill has tests of its own
+    (test_tilelang_hexagon_llm_lfm2_moe_prefill.py)."""
+    d = Decoder(path, max_pos=MAX_POS, max_tokens=MAX_TOKENS, prefill_rows=None, **options)
     try:
         out = {"stages": [st.layers for st in d.stages]}
         out["ids"], out["logits"] = d.run(PROMPT, 0, STEPS, len(PROMPT))

@@ -18,11 +18,9 @@ from .placement import normalize_placement
 class Decoder:
     """A model on the device, in one session: its decode and prefill kernels,
     with the bundle, the KV cache and the conv state kept across calls.
-    A tied 4-bit bundle runs LFM2. An untied Qwen3 Q4 bundle runs one
-    prompt batch or one decode token per pipeline step. An LFM2-MoE Q4
-    bundle runs one decode token per pipeline step, and its prompts through
-    the decode (it has no prefill kernel yet). The fp16 kernels run LFM2 and
-    LFM3.
+    A tied 4-bit bundle runs LFM2. Untied Qwen3 and LFM2-MoE Q4 bundles run
+    one prompt batch or one decode token per pipeline step. The fp16
+    kernels run LFM2 and LFM3.
 
     The bundle is read from `device_path` on the phone when given (push it there
     once), and the host needs only its header at `bundle_path`; else it is
@@ -43,6 +41,13 @@ class Decoder:
     two resident Qwen3 stages on domains 3 and 4 pipeline successive W8A8
     batches and decode in strict turns. With `tensor_parallel=True` the two
     cDSPs run every Qwen3 layer together on domains 3 and 4.
+
+    LFM2-MoE prefills with its W8A8 kernel (prefill_moe_w8a8.py), on as
+    many workers as the DSP runs (six on v79, four on v73), in 512-row
+    batches, or in 1024-row batches for prompts of 1024 rows or more where
+    the target's VTCM holds them ("auto"). Prompts of one or two tokens, and
+    all of them with `prefill_rows=None` or `w8a8=False`, run through forced
+    decode.
 
     For LFM2 Q4, `stream_q4=True` selects the token-emitting decode kernel
     for this session. The default plain kernel uses direct calls. Other
@@ -123,7 +128,11 @@ class Decoder:
             if placement.profile_decode:
                 self.decode_times = [bufs[st.index, "times"] for st in self.stages]
         elif self.moe:
-            self.session, self.stages, bufs = stages.open_lfm2_moe(*args, placement)
+            self.session, self.stages, bufs, placement = stages.open_lfm2_moe(*args, placement)
+            if placement.rows:
+                self.prefill_first = len({st.kernel for st in self.stages})
+                # The residual of the last batch, for diagnostics.
+                self.batch_x = bufs["batch_x"]
         elif self.fp16:
             self.session, self.stages, self.row_major_embedding, bufs = stages.open_fp16(*args, placement.rows, placement.processes)
             self.embedding = bufs["embed" if self.row_major_embedding else "head"]
@@ -315,10 +324,16 @@ class Decoder:
             if pos0 < 0 or pos0 + n > self.max_pos or not 1 <= n <= self.max_tokens:
                 raise ValueError("prompt exceeds the context or token capacity")
             self._write_tokens(tokens, n)
-            if R:
+            # LFM2-MoE's kernel converts every expert's weights a batch:
+            # forced decode reads only the selected ones.
+            if R and (self.qwen3 or n > 2):
+                if self.adaptive_prefill:
+                    # The kernel's batch for n rows.
+                    R = 512 if n < 1024 else 1024
                 batches = -(-n // R)
                 self._pipeline(self.prefill_first, [[*st.prefill, pos0, n] for st in self.stages], batches)
-                self.batch_x = self._batch_slots[(batches - 1) % len(self._batch_slots)]
+                if self.qwen3:
+                    self.batch_x = self._batch_slots[(batches - 1) % len(self._batch_slots)]
             else:
                 self.sampling.write(bytes(8))
                 self._staged_decode_steps(pos0, n, n)

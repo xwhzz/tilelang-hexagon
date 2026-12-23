@@ -1,6 +1,6 @@
 # LFM2-8B-A1B (LFM2-MoE) on Hexagon
 
-[LLM examples](../README.md) · [LFM2-1.2B](lfm2.md) · [Placements](placements.md) · [Phone commands](#phone-commands-android-v79) · [Board commands](#board-commands-sa8650-linux-v73)
+[LLM examples](../README.md) · [LFM2-1.2B](lfm2.md) · [Placements](placements.md) · [Phone commands](#phone-commands-android-v79) · [Board commands](#board-commands-sa8650-linux-v73) · [Prefill kernel](#prefill-kernel)
 
 The host reference runs `LiquidAI/LFM2-8B-A1B`, LFM2 with a sparse mixture
 of experts (MoE) in its FFNs. `quantize.py --rtn` packs it into a Q4
@@ -8,10 +8,10 @@ bundle, and `quantize.py --eval` scores the bundle on the host with the
 decode kernels' arithmetic. On the device, `generate.py`, `bench.py` and
 `ppl.py` run the bundle through its [staged Q4 decode](#decode-kernel), on
 two processes of the phone's cDSP, on both cDSPs of the SA8650 board, or
-on one process with streamed weights ([placements](#placements)). The
-model has no prefill kernel yet, so prompts run through the decode, a
-token a step. `convert.py` rejects the model: its device kernels need the
-Q4 bundle.
+on one process with streamed weights ([placements](#placements)). Prompts
+run through its [W8A8 prefill](#prefill-kernel), a batch of rows a
+pipeline step through the same stages. `convert.py` rejects the model: its
+device kernels need the Q4 bundle.
 
 ## Model
 
@@ -145,9 +145,9 @@ routes only choose which of them a worker reads.
 
 | Placement | Options | Stages at 4096 positions | Mapped per process |
 |---|---|---|---|
-| Layer split, one cDSP | `--processes auto` (the default) or `--processes 2` | layers 0–12 and 13–23, a process each | 2.24 and 2.18 GiB |
-| Layer split, both SA8650 cDSPs | `--domains 3,4` | the same, one on each cDSP | 2.24 and 2.18 GiB |
-| Streamed weights, one process | `--streamed` | three stages of eight layers | 3.26 GiB at most, 2.91 GiB of it streamed |
+| Layer split, one cDSP | `--processes auto` (the default) or `--processes 2` | layers 0–12 and 13–23, a process each | 2.30 and 2.23 GiB |
+| Layer split, both SA8650 cDSPs | `--domains 3,4` | the same, one on each cDSP | 2.30 and 2.23 GiB |
+| Streamed weights, one process | `--streamed` | three stages of eight layers | 3.32 GiB at most, 2.91 GiB of it streamed |
 
 - **Layer split.** `--processes auto` takes the fewest processes that fit,
   two, and cuts where the larger process maps the least. The first process
@@ -170,19 +170,23 @@ The planner checks each placement's mappings, the [per-target
 budgets](placements.md#mapping-budgets) and the 2 GiB limit of a buffer
 before it opens a Session. A stage's experts' w1 and w3 map as a buffer of
 their own, 1.37 GB for 11 MoE layers, and the rest of its weights as
-another. `--max-pos` sets the context and the token capacity, 4096 by
-default and a multiple of 64. The fp32 KV cache takes 24 KiB a position
-for the 6 attention layers, half of it in each process of the layer split.
+another. The [prefill](#prefill-kernel) adds 64 and 54 MiB to the two
+processes at 1024 rows: the batch's residual and each process's scratch,
+which its stages share. `--max-pos` sets the context and the token
+capacity, 4096 by default and a multiple of 128 (of 64 with `--prefill-rows
+none`). The fp32 KV cache takes 24 KiB a position for the 6 attention
+layers, half of it in each process of the layer split.
 These planner limits use the RTN bundle, with token slots equal to the
 context. Each row gives the last context that fits and the next one the
-planner rejects:
+planner rejects, with the prefill and with prompts through forced decode
+(`--prefill-rows none`):
 
-| Target and placement | Last fit | First rejection |
-|---|---:|---:|
-| Phone, layer split, two processes | 143616 | 143680 |
-| Phone, streamed weights (24 stages at the limit) | 139904 | 139968 |
-| Board, layer split on `--domains 3,4` or `3,3` | 112192 | 112256 |
-| Board, streamed weights (24 stages at the limit) | 124096 | 124160 |
+| Target and placement | Last fit | First rejection | Last fit, forced decode | First rejection, forced decode |
+|---|---:|---:|---:|---:|
+| Phone, layer split, two processes | 138240 | 138368 | 143616 | 143680 |
+| Phone, streamed weights (24 stages at the limit) | 137216 | 137344 | 139904 | 139968 |
+| Board, layer split on `--domains 3,4` or `3,3` | 106752 | 106880 | 112192 | 112256 |
+| Board, streamed weights (24 stages at the limit) | 121344 | 121472 | 124096 | 124160 |
 
 So the phone's layer split covers the model's 128K context. Streamed
 weights take more stages as the resident KV grows: three at 4096 positions,
@@ -205,6 +209,7 @@ tokenizer's files. Use domain 3 and run one command at a time.
 
     # Layer split: two resident processes on one cDSP
     python bench.py "$H" "$D" --pp 0 --tg 128
+    python bench.py "$H" "$D" --pp 512,1024 --tg 0
 
     # Streamed weights: one process
     python bench.py "$H" "$D" --streamed --pp 0 --tg 128
@@ -213,10 +218,12 @@ tokenizer's files. Use domain 3 and run one command at a time.
         --prompt "Explain why the sky looks blue during the day in two short paragraphs."
     python ppl.py "$H" "$D" "$MODEL" --text wikitext2_test.txt --windows 4
 
-`generate.py` prints the reply as its tokens arrive and stops on the end of
-the turn. `bench.py --pp N` measures forced decode of a prompt, until the
-prefill kernel lands; it reports `prefill: none, LFM2-MoE has no prefill
-kernel yet`.
+`generate.py` prefills the prompt, prints the reply as its tokens arrive
+and stops on the end of the turn. `bench.py --pp N` measures the prefill
+of an N-token prompt; it reports `prefill: W8A8, 6 workers, 512 or 1024
+rows a batch`. `--prefill-rows none` runs prompts through forced decode
+instead, a token a step. `ppl.py` scores through forced decode, as for the
+other models.
 
 ## Board commands (SA8650 Linux, v73)
 
@@ -226,6 +233,7 @@ Set `H` and `MODEL` as above and `D` to the bundle's path on the board.
 
     # Layer split across both cDSPs, in strict turns
     python bench.py "$H" "$D" --domains 3,4 --pp 0 --tg 128
+    python bench.py "$H" "$D" --domains 3,4 --pp 512,1024 --tg 0
 
     python generate.py "$H" "$D" "$MODEL" --domains 3,4 --show-ids --max-new 32 \
         --prompt "Explain why the sky looks blue during the day in two short paragraphs."
@@ -245,7 +253,7 @@ These measurements use the RTN bundle at 4096 positions. Each `tg128` figure is 
 
 - **Weight bandwidth.** A token reads 896 MB of weights, so the phone's layer split streams about 58 GB/s and the board's about 44 GB/s.
 - **llama.cpp** is build `15fcfc7`, measured with `llama-bench -n 128 -r 5`, using its integer HMX matmuls (`GGML_HEXAGON_MM_SELECT=3`). Its runs read `LiquidAI/LFM2-8B-A1B-GGUF`'s `LFM2-8B-A1B-Q4_0.gguf`.
-- **Greedy decode.** For the prompt above, the 32 reply tokens on the phone (layer split) and on the board equal the host's `StreamedBundleModel` greedy tokens. They match at every step when the host is teacher-forced with the device's tokens.
+- **Greedy decode.** For the prompt above, through forced decode, the 32 reply tokens on the phone (layer split) and on the board equal the host's `StreamedBundleModel` greedy tokens. They match at every step when the host is teacher-forced with the device's tokens.
 - **Perplexity.** On 4 WikiText-2 windows through forced decode, the phone scores 16.2159 and the board 16.2278, against 16.2308 for the host's decode arithmetic.
 
 ## Decode kernel
@@ -286,3 +294,76 @@ In hexagon-sim, on a small model with every kind of layer
 (`tiny_lfm2_moe_decode`), in one, two or three stages, the kernels take the
 reference's routes and greedy tokens, with logits within 2.1e-4 of
 `BundleModel`'s.
+
+## Prefill kernel
+
+[`engine/kernels/lfm/prefill_moe_w8a8.py`](../engine/kernels/lfm/prefill_moe_w8a8.py)
+runs a batch of prompt rows through a stage a call, on the decode's stages:
+the same weights, KV cache and conv state, from which the decode then
+continues. As in Qwen3's prefill, a pipeline step takes one batch through
+every stage. The first stage embeds the batch's tokens, and the batch's
+fp32 residual goes from stage to stage by DMA, in `batch_x`. A stage's
+layers run in a loop. LFM2's [W8A8 prefill](lfm2.md#token-batch-w8a8-prefill)
+supplies the conv and attention operators and the dense FFN of layers 0
+and 1, whose eight w2 K-slices it multiplies 128 rows at a time. A MoE
+layer's FFN groups the batch's rows by expert:
+
+1. **Routing pass.** Eight rows at a time, each worker normalizes its rows
+   and computes their router logits in fp32, from the layer's router, which
+   worker 0 brings into VTCM during `out_proj`. It routes each row with the
+   decode's macro (the accurate HVX sigmoid, the top 4 with ties to the
+   lower expert, the weights divided exactly) and quantizes the rows to
+   int8 codes, which go to DDR, with a scale a row.
+2. **Routing table.** Worker 0 sorts the routes by expert: each expert's
+   count and offset, its rows' tokens and weights in token order, and the
+   row of each token's k-th expert.
+3. **Experts.** For each expert with rows, the workers gather the rows'
+   codes from DDR by DMA, eight a wave, into the packed activations. They
+   run LFM2's w1 and w3 panel loop and SwiGLU over them, quantize the hidden
+   rows with the routing weight folded into each row's scale, and run w2
+   over its two K-slices, in passes of up to 512 rows. The rows go to the
+   expert's place in `expert_out`, in DDR. An expert without rows does
+   nothing but meet the others at the barriers, since the grid's control
+   flow cannot depend on data.
+4. **Combine.** Each token adds its 4 experts' rows to its residual, in
+   top-k order: the decode's sum.
+
+A batch is 512 rows, or 1024 for prompts of 1024 rows or more (`--prefill-rows
+auto`, whose kernel's arena holds 1024 rows). A fixed `--prefill-rows` takes a
+multiple of 128. A batch converts every expert's weights to int8, so its
+time depends little on its rows. Prompts of one or two tokens run through
+forced decode, which reads only the selected experts.
+
+At the phone's cut at layer 13, with 4096 positions:
+
+| stage | target, workers | rows | VTCM in all | DMA queue | lowering | compile |
+|---|---|---:|---:|---:|---:|---:|
+| layers 0–12 | v79, 6 | 512 | 6.66 MiB | 152 | 27 s | 94 s |
+| layers 13–23 | v79, 6 | 512 | 6.58 MiB | 43 | 18 s | 47 s |
+| layers 0–12 | v79, 6 | 1024 | 7.83 MiB | 152 | 35 s | 97 s |
+| layers 13–23 | v79, 6 | 1024 | 7.74 MiB | 43 | 24 s | 47 s |
+| layers 0–12 | v73, 4 | 1024 | 6.04 MiB | 16 | 30 s | 57 s |
+| layers 13–23 | v73, 4 | 1024 | 5.98 MiB | 16 | 21 s | 32 s |
+
+`BundleModel(..., token_batch=True)` and `StreamedW8A8Model` in
+[`engine/weights/evaluate.py`](../engine/weights/evaluate.py) emulate the
+prefill's arithmetic on the host, in its batches: the decode's routes, each
+expert's rows in token order with the dense FFN's W8A8 arithmetic, the
+routing weights in the hidden rows' scales, and the top-k-order sum.
+`quantize.py --eval --w8a8` scores the bundle with it, each window a
+1024-row batch, as the adaptive kernel runs it. On the first 4 WikiText-2
+windows of 1024 tokens:
+
+| arithmetic | ppl |
+|---|---:|
+| decode (`quantize.py --eval`) | 16.2308 |
+| W8A8 prefill (`quantize.py --eval --w8a8`) | 16.3176 |
+
+The prefill's int8 activations cost 0.5 %, as LFM2-1.2B's do (16.3278
+against 16.2385). In hexagon-sim, which has no HMX, the routing pass, the
+routing table, the gathers, the hidden rows with their routing weights,
+the expert rows' stores and the combine match NumPy on v79 and v73: the
+router logits, routes, weights and combined rows bit for bit. On the
+device, the tiny model's state after the prefill is checked against forced
+decode and, a layer at a time, against the host's emulation
+(`test_tilelang_hexagon_llm_lfm2_moe_prefill.py`).

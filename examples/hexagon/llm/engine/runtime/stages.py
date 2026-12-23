@@ -22,7 +22,7 @@ from ..kernels.common import profile_decode as prof, kv, rope as rotary
 from ..kernels.common.control import MAX_STOPS, make_control
 from ..kernels.common.profile_prefill import PROFILE_WORDS
 from ..kernels.common.q4 import NW
-from ..kernels.lfm import decode_fp16 as fp, decode_moe_q4 as moe, prefill_fp16
+from ..kernels.lfm import decode_fp16 as fp, decode_moe_q4 as moe, prefill_fp16, prefill_moe_w8a8 as moe_prefill
 from ..kernels.lfm.decode_q4 import rope_tables as lfm_rope_tables
 from ..kernels.qwen3 import decode_q4 as q, prefill_w8a8
 from ..model.config import Config
@@ -956,7 +956,9 @@ def open_qwen3(
 
 
 # The bits of each dtype of the LFM2-MoE stage kernel's arguments.
-_BITS = {"int4": 4, "int8": 8, "int32": 32, "float16": 16, "float32": 32}
+_BITS = {"int4": 4, "int8": 8, "uint8": 8, "int32": 32, "float16": 16, "float32": 32}
+# The prefill's scratch on each process, which its stages share.
+MOE_SCRATCH = ("hid", "queries", "codes", "expert_out")
 # A stage's slices of the experts' w1 and w3, the bulk of its weights, map
 # as a buffer of their own: with the rest of its slices, a stage of
 # LFM2-8B-A1B would pass a buffer's 2 GiB.
@@ -1008,14 +1010,18 @@ def _validate_lfm2_moe(c: Config, header: dict):
 
 
 def _lfm2_moe_buffers(
-    c: Config, header: dict, max_pos: int, max_tokens: int, stages: list[Stage], streamed: bool, *, arch: str
+    c: Config, header: dict, max_pos: int, max_tokens: int, stages: list[Stage], streamed: bool, *, arch: str, rows: int | None = None
 ) -> BufferPlan:
     """Each stage's slices in two packs below 2 GiB, the experts' w1 and w3
     (MOE_EXPERTS) and the rest, which streamed weights map only in the
     stage's turn; its KV cache in resident buffers of their own; its other
     arguments in one more, with 128-byte placeholders for those it never
     reads (decode_moe_q4.stage_shapes). The embedding, the head, the token
-    and the RoPE tables map only on the processes whose stages read them."""
+    and the RoPE tables map only on the processes whose stages read them.
+
+    With `rows`, the W8A8 prefill's batches: their residual, batch_x, on
+    every process, and each process's scratch, which its stages share, as
+    they run in turn (prefill_moe_w8a8.prefill_shapes)."""
     plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed)
     first, last = stages[0].process, stages[-1].process
     plan.add_generation(last)
@@ -1070,20 +1076,38 @@ def _lfm2_moe_buffers(
         if not (st.first or st.last):
             local.append("tokens")
         plan.pack((i, "scratch"), [((i, k), _arg_nbytes(args[k]), None) for k in local], procs)
+    if rows:
+        plan.add("batch_x", rows * c.dim * 4)
+        for process in sorted({st.process for st in stages}):
+            args = [moe_prefill.prefill_shapes(c, shapes, st.layers, rows, max_pos, max_tokens) for st in stages if st.process == process]
+            scratch = [((process, k), max(_arg_nbytes(a[k]) for a in args), None) for k in MOE_SCRATCH]
+            plan.pack((process, "prefill"), scratch, [process])
     return plan
 
 
-def plan_lfm2_moe(c: Config, header: dict, max_pos: int, processes, max_tokens: int, *, target=None, streamed=False, domains=None):
-    """LFM2-MoE's decode stages and buffers, chosen before any Session.
+def plan_lfm2_moe(
+    c: Config, header: dict, max_pos: int, processes, max_tokens: int, *, target=None, streamed=False, domains=None, prefill_rows=None
+):
+    """LFM2-MoE's stages and buffers, chosen before any Session.
 
     The layer split takes the fewest processes that fit (two for
     LFM2-8B-A1B), one stage each, cut where the largest process maps the
     least. Streamed weights take the fewest stages from three, of equal
     layer counts, whose largest pair of consecutive stages fits beside the
-    resident KV, endpoints and scratch.
+    resident KV, endpoints and scratch. `prefill_rows` adds the W8A8
+    prefill's buffers ("auto": the adaptive kernel's 1024 rows).
     """
     placement = normalize_placement(
-        c, header, max_pos, max_tokens, processes, domains=domains, streamed=streamed, prefill_rows=None, offline=True, target=target
+        c,
+        header,
+        max_pos,
+        max_tokens,
+        processes,
+        domains=domains,
+        streamed=streamed,
+        prefill_rows=prefill_rows,
+        offline=True,
+        target=target,
     )
     return _plan_lfm2_moe(c, header, max_pos, max_tokens, placement)
 
@@ -1094,9 +1118,12 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
     _validate_lfm2_moe(c, header)
     processes, domains, streamed = placement.processes, placement.domains, placement.streamed
 
+    # An adaptive prefill's kernel takes 1024-row batches.
+    rows = 1024 if placement.adaptive else placement.rows
+
     def plan(parts):
         stages = _stages(parts, streamed)
-        buffers = _lfm2_moe_buffers(c, header, max_pos, max_tokens, stages, streamed, arch=placement.arch)
+        buffers = _lfm2_moe_buffers(c, header, max_pos, max_tokens, stages, streamed, arch=placement.arch, rows=rows)
         buffers.check()
         return stages, buffers
 
@@ -1134,9 +1161,46 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
     raise ValueError(f"no LFM2-MoE placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}")
 
 
+# Lowering errors that a smaller prefill batch avoids.
+_VTCM_ERRORS = ("simultaneous VTCM arenas", "bytes of VTCM, more than the target's", "A worker's VTCM arena takes")
+
+
+def _lfm2_moe_prefills(c: Config, shapes: dict, stages: list[Stage], max_pos: int, max_tokens: int, placement: Placement, target):
+    """Lower a prefill kernel for each distinct stage, the adaptive 1024-row
+    kernel if the target's VTCM holds it, else 512 rows. Returns the lowered
+    kernels and the placement with the rows taken."""
+    from dataclasses import replace
+
+    from tilelang.hexagon.runtime.session import lower_kernels
+    from tvm.error import InternalError
+
+    keys = {}
+    for st in stages:
+        # The prefill writes no token: the same first stage and layer kinds
+        # make the same kernel.
+        key = (st.first, tuple((c.is_attention(i), c.is_moe_layer(i)) for i in st.layers))
+        st.prefill_kernel = keys.setdefault(key, len(keys))
+    distinct = {}
+    for st in stages:
+        distinct.setdefault(st.prefill_kernel, st.layers)
+    for rows in (1024, 512) if placement.adaptive else (placement.rows,):
+        adaptive = placement.adaptive and rows == 1024
+        kernels = [
+            (moe_prefill.make_prefill(c, shapes, rows, max_pos, max_tokens, distinct[i], workers=placement.workers, adaptive=adaptive), [])
+            for i in range(len(keys))
+        ]
+        try:
+            return lower_kernels(kernels, target), replace(placement, rows=rows, adaptive=adaptive)
+        except InternalError as error:
+            if not adaptive or not any(msg in str(error) for msg in _VTCM_ERRORS):
+                raise
+
+
 def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, max_pos: int, max_tokens: int, placement: Placement):
     """Plan before lowering. Stages of the same layer kinds share a kernel.
-    Then allocate, load and bind each stage's arguments."""
+    Then allocate, load and bind each stage's arguments. Returns the Session,
+    the stages, the buffers and the placement, whose prefill rows are the
+    ones the target's VTCM holds."""
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
     from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -1153,25 +1217,43 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
             indices[key] = len(kernels)
             kernels.append((moe.make_decode(c, shapes, max_pos, max_tokens, st.layers), []))
         st.kernel = indices[key]
-    kernels.append((make_control(max_tokens), []))
+    lowered = lower_kernels(kernels, target)
+    if placement.rows:
+        prefills, taken = _lfm2_moe_prefills(c, shapes, stages, max_pos, max_tokens, placement, target)
+        if taken != placement:
+            # The same stages, with the smaller batch's scratch.
+            plan = _lfm2_moe_buffers(c, header, max_pos, max_tokens, stages, placement.streamed, arch=placement.arch, rows=taken.rows)
+            plan.check()
+            placement = taken
+        lowered += prefills
+    lowered += lower_kernels([(make_control(max_tokens), [])], target)
     options = {"streamed_budget": plan.streamed_budget} if placement.streamed else {}
-    session = Session.of_lowered(
-        lower_kernels(kernels, target), dsp_arch=hexagon_arch(target), processes=plan.processes, domains=placement.domains, **options
-    )
+    session = Session.of_lowered(lowered, dsp_arch=hexagon_arch(target), processes=plan.processes, domains=placement.domains, **options)
     try:
-        if min(session.worker_capacities) < NW:
-            raise ValueError(f"LFM2-MoE's decode needs {NW} workers on every process")
+        required = max(NW, placement.workers or 0)
+        if min(session.worker_capacities) < required:
+            raise ValueError(f"LFM2-MoE needs {required} workers on every process, for its decode and its prefill (--workers)")
         bufs = plan.allocate(session, path, device_path)
-        _bind_lfm2_moe(session, stages, bufs)
+        _bind_lfm2_moe(session, stages, bufs, prefill=(c, shapes, placement.rows, max_pos, max_tokens) if placement.rows else None)
     except BaseException:
         session.close()
         raise
-    return session, stages, bufs
+    return session, stages, bufs, placement
 
 
-def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict):
+def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill=None):
     """Each stage's arguments by name: its own buffer where it has one, else
-    the shared one. Each must be its kernel parameter's size exactly."""
+    the shared one, and with `prefill` (c, shapes, rows, max_pos,
+    max_tokens), its prefill's, the scratch a view of its process's. Each
+    must be its kernel parameter's size exactly."""
+    decodes = len({st.kernel for st in stages})
+
+    def check(st, kernel, names, args):
+        params = session.kernels[kernel].plans[: len(names)]
+        for name, buf, param in zip(names, args, params, strict=True):
+            if buf.nbytes != param.nbytes:
+                raise ValueError(f"stage {st.index}'s {name} buffer has {buf.nbytes} bytes, its kernel takes {param.nbytes}")
+
     for st in stages:
 
         def arg(key, i=st.index):
@@ -1180,7 +1262,10 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict):
         st.decode = [arg(k) for k in moe.BUFFER_ARGS]
         st.kv = [arg("kv_k"), arg("kv_v")]
         st.conv_state = arg("conv_state")
-        params = session.kernels[st.kernel].plans[: len(moe.BUFFER_ARGS)]
-        for name, buf, param in zip(moe.BUFFER_ARGS, st.decode, params, strict=True):
-            if buf.nbytes != param.nbytes:
-                raise ValueError(f"stage {st.index}'s {name} buffer has {buf.nbytes} bytes, its kernel takes {param.nbytes}")
+        check(st, st.kernel, moe.BUFFER_ARGS, st.decode)
+        if prefill:
+            c, shapes, rows, max_pos, max_tokens = prefill
+            a = moe_prefill.prefill_shapes(c, shapes, st.layers, rows, max_pos, max_tokens)
+            scratch = {k: bufs[st.process, k].at(0, _arg_nbytes(a[k])) for k in MOE_SCRATCH}
+            st.prefill = [scratch[k] if k in scratch else arg(k) for k in moe_prefill.BUFFER_ARGS]
+            check(st, decodes + st.prefill_kernel, moe_prefill.BUFFER_ARGS, st.prefill)

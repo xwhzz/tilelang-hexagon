@@ -31,7 +31,7 @@ def add_prefill_arguments(parser) -> None:
         action="store_const",
         const=False,
         default=None,
-        help="use the legacy 4-bit prefill on LFM2 or forced decode on Qwen3",
+        help="use the legacy 4-bit prefill on LFM2 or forced decode on Qwen3 and LFM2-MoE",
     )
     group.add_argument(
         "--w8a8", dest="w8a8", action="store_const", const=True, help="require the W8A8 prefill (an error if the bundle cannot)"
@@ -43,7 +43,7 @@ def add_prefill_arguments(parser) -> None:
         "--prefill-rows",
         default="auto",
         type=lambda value: _auto_or_count(value, allow_none=True),
-        help="prefill chunk size, auto or none for forced decode (Qwen3 supports 128/256/512/1024; LFM2-MoE always uses forced decode)",
+        help="prefill chunk size, auto or none for forced decode (Qwen3 supports 128/256/512/1024, LFM2 and LFM2-MoE multiples of 128)",
     )
 
 

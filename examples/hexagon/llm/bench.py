@@ -21,9 +21,10 @@ Use four workers for 1024 rows or `--no-w8a8` for forced decode.
 A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
-auto`), its layers split among them (stages.plan_stages). LFM2-MoE has no
-prefill kernel yet: its ppN runs the prompt through forced decode, a token a
-step, on the layer split (`--processes`, `--domains`) or `--streamed`.
+auto`), its layers split among them (stages.plan_stages). LFM2-MoE prefills
+with its W8A8 kernel on the layer split (`--processes`, `--domains`) or
+`--streamed`, in 512-row batches, or 1024-row batches for ppN of 1024 or
+more; `--prefill-rows none` runs the prompt through forced decode.
 """
 
 import argparse
@@ -42,11 +43,12 @@ from engine.model.config import Config
 
 def prefill_name(decoder) -> str:
     """Which prefill the decoder runs, for the report."""
-    if decoder.moe:
-        return "none, LFM2-MoE has no prefill kernel yet (forced decode, a token a step)"
     if not decoder.prefill_rows:
         return "none (the decode, a token a step)"
     if decoder.w8a8:
+        if decoder.moe:
+            rows = "512 or 1024 rows" if decoder.adaptive_prefill else f"{decoder.prefill_rows} rows"
+            return f"W8A8, {decoder.prefill_workers} workers, {rows} a batch"
         return f"W8A8, {decoder.prefill_workers} workers"
     return "fp16" if decoder.fp16 else "4-bit"
 

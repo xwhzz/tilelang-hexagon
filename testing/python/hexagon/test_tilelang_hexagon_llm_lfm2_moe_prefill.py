@@ -1,6 +1,7 @@
 """The LFM2-MoE W8A8 prefill (engine/kernels/lfm/prefill_moe_w8a8.py): its
-shapes and lowering, and its host emulation (BundleModel and
-StreamedW8A8Model with token_batch).
+shapes and lowering, its host emulation (BundleModel and StreamedW8A8Model
+with token_batch), and, on the device, the tiny model's prompt through the
+prefill against the same prompt through forced decode and against the host.
 
 The simulator tests (..._prefill_sim.py) check the HVX and DMA parts; the
 simulator has no HMX, so the whole kernel runs only on the device.
@@ -22,10 +23,39 @@ from engine.model.tiny import tiny_lfm2_moe_decode  # noqa: E402
 from engine.weights import bundle, evaluate  # noqa: E402
 from engine.weights.evaluate import BundleModel, StreamedW8A8Model  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
+from llm_test_utils import DEVICE, MULTI_PROCESS  # noqa: E402
 from test_tilelang_hexagon_llm_lfm2_moe_decode import _real_config, real_shapes  # noqa: E402
+from test_tilelang_hexagon_llm_lfm2_moe_stages import host_session as host_session  # noqa: E402
 
 ROWS, MAX_POS = 128, 512
 N = 300  # three batches of up to 128 rows, the last partial
+CONTINUE = 8  # greedy tokens after the prompt
+# The largest differences of the prefill's KV cache and conv state from
+# forced decode's, relative to the largest value. The prefill's projections
+# take int8 activations and weights, the decode's int16 activations, so a
+# projection differs by about 1% (one dense w1 1.1%, a MoE FFN 2.3% on the
+# host). Each layer's input moves by that, and moves some routes past their
+# 4th-5th margins, which changes those rows' expert outputs entirely. On the
+# host, this prompt's prefill arithmetic leaves a state within 0.153 (KV)
+# and 0.012 (conv) of its decode arithmetic's, on v79 and v73 alike.
+DECODE_TOL = 0.3
+# The device's prefill against the host's emulation of it, per position:
+# the largest difference over the KV heads, relative to the cache's largest
+# value. The emulation sums in another order, so int8 codes and near-tie
+# routes can flip. Its normalized rows perturbed by a relative 1e-6 move
+# the positions by 1.4e-2 (median), up to 0.146, and the conv state by up
+# to 4.9e-3, the continuation not at all. A wrong expert, row or wait moves
+# most positions by O(1).
+HOST_MEDIAN_TOL = 0.05
+HOST_TOL = 0.3
+# Layer by layer, each fed the device's own input, the noise does not add
+# up: the host's perturbed rows move no row of a layer's output by more
+# than 6.9e-3 of the output's largest value (1.8e-2 in the dense first
+# layer), nor its state by more than 1.9e-3. A MoE bug moves some layer's
+# rows by 0.09 to 0.16: the top two experts' weights swapped, an expert's
+# w2 another's, or a row's last weight its first's.
+LAYER_TOL = 0.04
+LAYER_ROWS = 120  # one batch, its last 64-row chunk partial
 
 
 @pytest.fixture(scope="module")
@@ -170,3 +200,302 @@ def test_quantize_eval_w8a8(moe_bundle, monkeypatch, tmp_path, capsys):
     with pytest.raises(SystemExit):
         quantize.main()
     assert "LFM2-MoE support --w8a8 or streamed decode" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- device
+
+
+def _rel(got, want) -> float:
+    return float((got - want).abs().max() / want.abs().max())
+
+
+def _run(c, path, prompt, **options) -> dict:
+    """The tiny model on the device through the Decoder, as Decoder.stream
+    runs a prompt: all but its last token through forced decode, then the
+    continuation from the last; the state and the continuation. Then the
+    same through the prefill, twice."""
+    from engine.runtime.decoder import Decoder
+
+    n, out = len(prompt) - 1, {}
+    d = Decoder(path, max_pos=MAX_POS, max_tokens=MAX_POS, prefill_rows=options.pop("prefill_rows", ROWS), **options)
+    try:
+        out["stages"] = [st.layers for st in d.stages]
+        assert d.w8a8 and d.prefill_rows
+        caches = [buf for st in d.stages if any(map(c.is_attention, st.layers)) for buf in st.kv]
+
+        def tails():
+            # The cache past the prompt, [n, MAX_POS).
+            return [np.frombuffer(buf.read(), np.float32).reshape(-1, c.kv_heads, MAX_POS, c.head_dim)[:, :, n:].copy() for buf in caches]
+
+        d.reset()
+        d.run(prompt[:-1], 0, n, n)
+        out["decode"] = (d.kv_positions(n), d.conv_states())
+        out["decode_ids"], _ = d.run(prompt[-1:], n, CONTINUE, 1)
+        continued = tails()
+        for repeat in range(2):
+            d.reset()
+            d.prefill(prompt[:-1], 0)
+            state = (d.kv_positions(n), d.conv_states())
+            # The prefill writes the prompt's positions alone.
+            assert all(np.array_equal(a, b) for a, b in zip(continued, tails()))
+            if repeat:
+                # The same prefill again: the same bytes.
+                for (k0, v0, _), (k1, v1, _) in zip(out["prefill"][0], state[0]):
+                    assert torch.equal(k0, k1) and torch.equal(v0, v1)
+                assert torch.equal(out["prefill"][1], state[1])
+            out["prefill"] = state
+        out["prefill_ids"], _ = d.run(prompt[-1:], n, CONTINUE, 1)
+        return out
+    finally:
+        d.close()
+
+
+def check_prefill(c, path, run, prompt, label):
+    """The prefill's state against forced decode's (DECODE_TOL) and against
+    the host's emulation of the prefill; the continuations alike."""
+    (kv_p, conv_p), (kv_d, conv_d) = run["prefill"], run["decode"]
+    kv = max(max(_rel(k, kd), _rel(v, vd)) for (k, v, _), (kd, vd, _) in zip(kv_p, kv_d))
+    conv = _rel(conv_p, conv_d)
+    host = BundleModel(path, token_batch=True, arch=_arch(), rows=ROWS)
+    state = host.new_state()
+    with torch.no_grad():
+        host.run(torch.tensor(prompt[:-1]), state)
+        want_kv, want_conv = list(zip(state.k, state.v)), torch.stack(state.conv)
+        ids = [prompt[-1]]
+        for _ in range(CONTINUE):
+            ids.append(int(host.decode(ids[-1], state).argmax()))
+    # Per position, the largest difference from the host relative to the
+    # cache's largest value; its median in each cache. A gross bug moves
+    # most positions of a cache past the noise.
+    rows = [
+        (got - want).abs().amax(dim=(0, 2)) / want.abs().max()
+        for (k, v, _), (want_k, want_v) in zip(kv_p, want_kv, strict=True)
+        for got, want in ((k, want_k), (v, want_v))
+    ]
+    stats = {
+        "kv": kv,
+        "conv": conv,
+        "host kv median": max(float(e.median()) for e in rows),
+        "host kv max": max(float(e.max()) for e in rows),
+        "host conv": _rel(conv_p, want_conv),
+    }
+    print(
+        f"\n{label}: stages {[(r.start, r.stop) for r in run['stages']]}, ids {run['prefill_ids'][1:]}, "
+        + ", ".join(f"{k} {v:.2e}" for k, v in stats.items())
+    )
+    assert kv <= DECODE_TOL and conv <= DECODE_TOL, stats
+    assert run["prefill_ids"] == run["decode_ids"] == ids, (run["prefill_ids"], run["decode_ids"], ids)
+    assert stats["host kv median"] <= HOST_MEDIAN_TOL and stats["host kv max"] <= HOST_TOL and stats["host conv"] <= HOST_TOL, stats
+
+
+def _emulated_run(c, path, prompt, model) -> dict:
+    """What _run reports of kernels that compute as `model`, a token-batch
+    BundleModel, prefills: its state and continuation, and the decode
+    arithmetic's."""
+    decode = BundleModel(path).decode_model
+    out = {"stages": [range(c.layers)]}
+    for key, m in (("prefill", model), ("decode", decode)):
+        state = m.new_state()
+        with torch.no_grad():
+            if key == "prefill":
+                m.run(torch.tensor(prompt[:-1]), state)
+            else:
+                for token in prompt[:-1]:
+                    m.decode(token, state)
+            n = len(prompt) - 1
+            out[key] = ([(k.clone(), v.clone(), torch.arange(n)) for k, v in zip(state.k, state.v)], torch.stack(state.conv).clone())
+            ids = [prompt[-1]]
+            for _ in range(CONTINUE):
+                ids.append(int(m.decode(ids[-1], state).argmax()))
+        out[key + "_ids"] = ids
+    return out
+
+
+def test_device_check_accepts_the_emulation_only(moe_bundle, monkeypatch):
+    """check_prefill passes a run that computes as the host's emulation, and
+    fails one whose experts read the wrong rows."""
+    c, path = moe_bundle
+    _half_tables(monkeypatch)
+    prompt = _prompt(c)
+    check_prefill(c, path, _emulated_run(c, path, prompt, BundleModel(path, token_batch=True, rows=ROWS)), prompt, "the emulation")
+
+    class Shifted(BundleModel):
+        """Each expert's rows take the next row's codes: a gather off by one."""
+
+        def _swiglu_rows(self, p, x):
+            return super()._swiglu_rows(p, torch.cat([x[1:], x[:1]]) if ".experts." in p else x)
+
+    with pytest.raises(AssertionError, match="host kv median"):
+        check_prefill(c, path, _emulated_run(c, path, prompt, Shifted(path, token_batch=True, rows=ROWS)), prompt, "rows off by one")
+
+
+def check_layers(c, path, prompt, outputs, kv, conv, label, model=None):
+    """Each layer of the host's emulation (or `model`) fed the device's input
+    to it, the embedding or the last layer's output: its output rows and its
+    state against the device's (LAYER_TOL)."""
+    host = model or BundleModel(path, token_batch=True, arch=_arch(), rows=ROWS)
+    x, worst, ai, ci = host.embed(torch.tensor(prompt)), [], 0, 0
+    with torch.no_grad():
+        for layer in range(c.layers):
+            state = host.new_state(layer)
+            want = host._layer(layer, x, state, 0)
+            rows = (outputs[layer] - want).abs().amax(-1) / want.abs().max()
+            if c.is_attention(layer):
+                got, ai = (kv[ai][0], kv[ai][1]), ai + 1
+                own = max(_rel(got[0], state.k[0]), _rel(got[1], state.v[0]))
+            else:
+                own, ci = _rel(conv[ci], state.conv[0]), ci + 1
+            worst.append((float(rows.max()), int((rows > 1e-2).sum()), own))
+            x = outputs[layer]
+    print(f"\n{label}: " + "; ".join(f"layer {i} rows {m:.1e} ({n} past 1e-2), state {s:.1e}" for i, (m, n, s) in enumerate(worst)))
+    assert all(m <= LAYER_TOL and s <= LAYER_TOL for m, _, s in worst), worst
+
+
+def _arch():
+    from tilelang.backend.target import determine_target
+    from tilelang.hexagon.target import hexagon_arch
+
+    return hexagon_arch(determine_target("hexagon", return_object=True))
+
+
+def test_layer_check_accepts_the_emulation_only(moe_bundle, monkeypatch):
+    """check_layers passes layers that compute as the host's emulation, and
+    fails a MoE layer whose expert runs another's w2."""
+    c, path = moe_bundle
+    _half_tables(monkeypatch)
+    prompt = _prompt(c, LAYER_ROWS)
+
+    class WrongExpert(BundleModel):
+        def _moe_prefill(self, layer, x, residual):
+            name = f"model.layers.{layer}.feed_forward.experts.%d.w2.weight"
+            saved, self.w[name % 3] = self.w[name % 3], self.w[name % 4]
+            try:
+                return super()._moe_prefill(layer, x, residual)
+            finally:
+                self.w[name % 3] = saved
+
+    for cls, ok in ((BundleModel, True), (WrongExpert, False)):
+        device = cls(path, token_batch=True, rows=ROWS)
+        x, outputs, state = device.embed(torch.tensor(prompt)), [], device.new_state()
+        with torch.no_grad():
+            for layer in range(c.layers):
+                x = device._layer(layer, x, state, state_slot(c, layer))
+                outputs.append(x)
+        kv = [(k, v, None) for k, v in zip(state.k, state.v)]
+        host = BundleModel(path, token_batch=True, rows=ROWS)
+        if ok:
+            check_layers(c, path, prompt, outputs, kv, torch.stack(state.conv), "the emulation", host)
+        else:
+            with pytest.raises(AssertionError):
+                check_layers(c, path, prompt, outputs, kv, torch.stack(state.conv), "a wrong expert", host)
+
+
+def state_slot(c, layer):
+    """The layer's index in the model's attention or conv state."""
+    return sum(c.is_attention(i) == c.is_attention(layer) for i in range(layer))
+
+
+DEVICE_PLACEMENTS = [
+    pytest.param({"processes": 1}, id="one"),
+    pytest.param({"processes": 2}, id="two", marks=MULTI_PROCESS),
+    pytest.param({"streamed": True}, id="streamed"),
+]
+
+
+@DEVICE
+@pytest.mark.parametrize("options", DEVICE_PLACEMENTS)
+def test_prefill_matches_forced_decode_device(moe_bundle, options):
+    c, path = moe_bundle
+    prompt = _prompt(c)
+    check_prefill(c, path, _run(c, path, prompt, **options), prompt, f"prefill {options}")
+
+
+def _one_process(monkeypatch, parts):
+    """Plan the stages `parts` on one process, their weights streamed: the
+    kernels of a layer split's stages, or of a stage a layer, on one process."""
+    from engine.runtime import stages
+
+    def plan(c, header, max_pos, max_tokens, placement):
+        chosen = stages._stages(parts, streamed=True)
+        buffers = stages._lfm2_moe_buffers(c, header, max_pos, max_tokens, chosen, True, arch=placement.arch, rows=placement.rows)
+        buffers.check()
+        return chosen, buffers
+
+    monkeypatch.setattr(stages, "_plan_lfm2_moe", plan)
+
+
+@DEVICE
+@MULTI_PROCESS
+def test_two_processes_match_one_device(moe_bundle, monkeypatch):
+    """The layer split's stages on two processes, and the same stages, the
+    same kernels, on one: the same bytes."""
+    c, path = moe_bundle
+    prompt = _prompt(c)
+    two = _run(c, path, prompt, processes=2)
+    _one_process(monkeypatch, two["stages"])
+    one = _run(c, path, prompt, streamed=True)
+    assert one["stages"] == two["stages"]
+    for (k1, v1, _), (k2, v2, _) in zip(one["prefill"][0], two["prefill"][0]):
+        assert torch.equal(k1, k2) and torch.equal(v1, v2)
+    assert torch.equal(one["prefill"][1], two["prefill"][1]) and one["prefill_ids"] == two["prefill_ids"]
+
+
+@pytest.mark.skipif(
+    __import__("os").environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or __import__("os").environ.get("TL_HEXAGON_DOMAINS") != "3,4",
+    reason="requires both SA8650 cDSPs",
+)
+def test_domains_match_the_reference_device(moe_bundle):
+    """The layer split over both cDSPs against forced decode and the host,
+    and the bytes of the same kernels on one cDSP."""
+    c, path = moe_bundle
+    prompt = _prompt(c)
+    across = _run(c, path, prompt, domains=[3, 4])
+    check_prefill(c, path, across, prompt, "prefill domains [3, 4]")
+    local = _run(c, path, prompt, domains=[3, 3])
+    for (k1, v1, _), (k2, v2, _) in zip(across["prefill"][0], local["prefill"][0]):
+        assert torch.equal(k1, k2) and torch.equal(v1, v2)
+    assert torch.equal(across["prefill"][1], local["prefill"][1]) and across["prefill_ids"] == local["prefill_ids"]
+
+
+def _layers_run(c, path, prompt, monkeypatch) -> tuple:
+    """A stage a layer on one process, each stage's kernel a pipeline call
+    of one batch: each layer's output residual (batch_x), then the KV cache
+    and the conv state."""
+    from engine.runtime import stages
+    from engine.runtime.decoder import Decoder
+
+    _one_process(monkeypatch, [range(i, i + 1) for i in range(c.layers)])
+    d = Decoder(path, max_pos=MAX_POS, max_tokens=MAX_POS, prefill_rows=ROWS, streamed=True)
+    try:
+        n, outputs = len(prompt), []
+        d.reset()
+        d._write_tokens(prompt, n)
+        for st in d.stages:
+            stages.run_pipeline(d.session, [st], d.prefill_first, [[*st.prefill, 0, n]], 1)
+            outputs.append(torch.frombuffer(bytearray(d.batch_x.read(n * c.dim * 4)), dtype=torch.float32).view(n, c.dim))
+        return outputs, d.kv_positions(n), d.conv_states()
+    finally:
+        d.close()
+
+
+@DEVICE
+def test_layers_match_the_emulation_device(moe_bundle, monkeypatch):
+    """One batch, a stage a layer, so that each layer's output can be read:
+    each layer against the host's emulation fed the device's own input
+    (check_layers)."""
+    c, path = moe_bundle
+    prompt = _prompt(c, LAYER_ROWS)
+    check_layers(c, path, prompt, *_layers_run(c, path, prompt, monkeypatch), f"a stage a layer, {LAYER_ROWS} rows")
+
+
+def test_device_runs_on_a_host_session(moe_bundle, host_session, monkeypatch):
+    """The device tests' runs through the Decoder, on the stage tests' host
+    Session, whose kernels compute nothing: their calls, bindings and reads."""
+    c, path = moe_bundle
+    prompt = _prompt(c)
+    for options in ({"processes": 1}, {"processes": 2}, {"streamed": True}, {"domains": [3, 4]}):
+        run = _run(c, path, prompt, **options)
+        assert len(run["prefill_ids"]) == len(run["decode_ids"]) == CONTINUE + 1
+        assert len(run["prefill"][0]) == len(c.attention_layers) and run["prefill"][1].shape == (3, 2, c.dim)
+    outputs, kv, conv = _layers_run(c, path, prompt[:LAYER_ROWS], monkeypatch)
+    assert len(outputs) == c.layers and outputs[0].shape == (LAYER_ROWS, c.dim) and len(kv) == 2 and conv.shape == (3, 2, c.dim)

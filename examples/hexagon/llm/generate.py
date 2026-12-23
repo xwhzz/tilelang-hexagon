@@ -11,8 +11,7 @@ holds one conversation from stdin, a turn a line. Add `--reuse-prefix` to
 resume a compatible device context between turns. `--temperature` samples, with
 `--seed` (greedy at 0, the default). A group-64 LFM2 Q4 bundle prefills with the
 token-batch W8A8 kernel unless `--no-w8a8`. Qwen3 also defaults to W8A8 and
-uses forced decode with ``--no-w8a8``. LFM2-MoE has no prefill kernel yet and
-runs every prompt through forced decode.
+uses forced decode with ``--no-w8a8``, and so does LFM2-MoE.
 LFM3's and Qwen3's chat templates have the reply think
 first, in a <think> section; `--no-think` asks for the answer alone. The
 checkpoint directory needs only the tokenizer's files.

@@ -11,7 +11,7 @@ prefill, decode and sampling.
 | [LFM2-1.2B](docs/lfm2.md) | GPTQ bundle, W8A8 and Q4 prefill, chat, perplexity and phone measurements |
 | [LFM3-1.7B](docs/lfm3.md) | fp16 bundle, cooperative checkpoints and long contexts up to 256K |
 | [Qwen3-8B](docs/qwen3.md) | GPTQ and RTN, phone and board commands, throughput, context limits and profiling |
-| [LFM2-8B-A1B](docs/lfm2_moe.md) | LFM2-MoE: host reference, RTN bundle, staged decode on the phone and the board, prompts through the decode |
+| [LFM2-8B-A1B](docs/lfm2_moe.md) | LFM2-MoE: host reference, RTN bundle, staged decode and W8A8 prefill on the phone and the board |
 | [Placements](docs/placements.md) | Resident processes, streaming, both SA8650 cDSPs, overlap, tensor parallelism and mapping budgets |
 | [Optimization record](docs/optimization.md) | LFM2 and LFM3 measurements, kernel changes and experiments |
 
@@ -58,8 +58,8 @@ See also the [SA8650 board commands](docs/qwen3.md#board-commands-sa8650-linux-v
 
 ### LFM2-8B-A1B
 
-The decode runs on two processes of the phone's cDSP. Prompts run through
-the decode until the prefill kernel lands.
+The decode and the W8A8 prefill run on two processes of the phone's
+cDSP.
 
     python quantize.py --model LFM2-8B-A1B --rtn --out lfm2-8b-a1b-rtn.bundle
     python generate.py lfm2-8b-a1b-rtn.bundle /data/local/tmp/lfm2-8b-a1b-rtn.bundle LFM2-8B-A1B --prompt "What is 17 times 23?"
@@ -73,7 +73,7 @@ See the [placements and board commands](docs/lfm2_moe.md#placements).
 | [`engine/model/`](engine/model/) | Model configuration, PyTorch reference, tokenizer, chat template and tiny fixtures |
 | [`engine/weights/`](engine/weights/) | Bundle I/O, GPTQ, RTN, fp16 conversion, panel layouts and host evaluation |
 | [`engine/kernels/common/`](engine/kernels/common/) | Weight streams, attention, KV, normalization, RoPE, sampling and profiling |
-| [`engine/kernels/lfm/`](engine/kernels/lfm/) | Q4 and fp16 decode, staged LFM2-MoE Q4 decode, Q4, W8A8 and fp16 prefill |
+| [`engine/kernels/lfm/`](engine/kernels/lfm/) | Q4 and fp16 decode, staged LFM2-MoE Q4 decode and W8A8 prefill, Q4, W8A8 and fp16 prefill |
 | [`engine/kernels/qwen3/`](engine/kernels/qwen3/) | Staged and tensor-parallel Q4 decode and W8A8 prefill |
 | [`engine/runtime/`](engine/runtime/) | `Decoder`, CLI options, placement checks, buffer planning and pipeline execution |
 
