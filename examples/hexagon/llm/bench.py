@@ -116,7 +116,9 @@ def main():
     add_placement_arguments(p)
     add_prefill_arguments(p)
     p.add_argument("--profile-prefill", action="store_true", help="report cycles per W8A8 phase")
-    p.add_argument("--profile-decode", action="store_true", help="report P4 decode pcycles per phase and rank for the last tg run")
+    p.add_argument(
+        "--profile-decode", action="store_true", help="report tensor-parallel decode pcycles per phase and rank for the last tg run"
+    )
     args = p.parse_args()
     pp, tg, depth = args.pp, args.tg, args.depth
     capacity = args.max_pos if args.max_pos is not None else 4096

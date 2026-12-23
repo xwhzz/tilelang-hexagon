@@ -1,4 +1,4 @@
-"""Optional worker-local P4 cycle counters. Only the final totals go to DDR."""
+"""Optional worker-local tensor-parallel cycle counters. Only the final totals go to DDR."""
 
 from tilelang.hexagon import language as T
 

@@ -13,11 +13,11 @@ in sequence, or two processes can run one stage together.
 |---|---|---|
 | LFM2 Q4 | `--processes auto` or `--processes 1` | One resident process, all layers in a kernel |
 | LFM2 or LFM3 fp16 | `--processes auto` or a fixed count | Resident layer ranges in strict order |
-| Qwen3 P1, one cDSP | `--processes auto` or a fixed count | One resident process per layer range |
-| Qwen3 P2, one cDSP | `--streamed` or `--streamed-kv` | One process, several stages |
-| Qwen3 P1, both cDSPs | `--domains 3,4` | Two resident stages in strict order |
-| Qwen3 P3, both cDSPs | `--domains 3,4 --overlap` | Overlap successive W8A8 prefill batches |
-| Qwen3 P4, both cDSPs | `--domains 3,4 --tensor-parallel` | Split every layer across two ranks |
+| Qwen3 layer split, one cDSP | `--processes auto` or a fixed count | One resident process per layer range |
+| Qwen3 streamed weights, one cDSP | `--streamed` or `--streamed-kv` | One process, several stages |
+| Qwen3 layer split, both cDSPs | `--domains 3,4` | Two resident stages in strict order |
+| Qwen3 overlapped prefill, both cDSPs | `--domains 3,4 --overlap` | Overlap successive W8A8 prefill batches |
+| Qwen3 tensor parallel, both cDSPs | `--domains 3,4 --tensor-parallel` | Split every layer across two ranks |
 
 The phone uses domain 3. The SA8650 Linux board has cDSP0 (domain 3)
 and cDSP1 (domain 4). For Qwen3, `--domains` lists one ID per process
@@ -32,15 +32,16 @@ pass the corresponding keywords to
 or `tensor_parallel=True`. The domain and weight streaming options, overlap
 and tensor parallelism require an untied Qwen3 Q4 bundle.
 
-## P1 and P2 on one cDSP
+## Layer split and streamed weights on one cDSP
 
-On the v79 phone, **P1** splits Qwen3-8B's 36 layers into contiguous
-stages. One process holds each stage's weights and KV. The default
+On the v79 phone, the **layer split** divides Qwen3-8B's 36 layers into
+contiguous stages. One process holds each stage's weights and KV. The default
 `--processes auto` chooses the fewest resident processes that fit.
 At 4096 positions the split is 18/18.
 At 32768 and 33024 it is 11/14/11. Stages take strict turns.
 
-**P2** keeps the current and next stages' weights mapped in one process.
+With **streamed weights**, one process keeps only the current and next
+stages' weights mapped.
 `--streamed` keeps KV resident when it fits (four stages of nine layers
 at 4096 positions with 512-row prefill). Otherwise K and V follow the
 weights. `--streamed-kv` forces both to stream even at short contexts.
@@ -56,18 +57,18 @@ invalidation before unmapping. Prefill retains
 
 ## Both cDSPs on the board
 
-For Qwen3-8B at 4096 positions, **P1** runs the first 18 layers on
-domain 3, then the last 18 on domain 4.
-**P3** uses the same split. Domain 3 can start batch *k+1* while domain 4
+For Qwen3-8B at 4096 positions, the **layer split** runs the first 18
+layers on domain 3, then the last 18 on domain 4.
+**Overlapped prefill** uses the same split. Domain 3 can start batch *k+1* while domain 4
 finishes batch *k*. Two DMA-only residual slots alternate. Domain 3 waits
 for the consumer of batch *k* before reusing its slot for *k+2*. A single
 batch and all decode tokens still run in strict turns.
 
-**P4** runs one gang stage with two members. Each cDSP holds half the
+**Tensor parallel** runs one gang stage with two members. Each cDSP holds half the
 output rows of each projection, half the KV heads with their query groups,
 and half the vocabulary for embedding and classification. The two ranks
-exchange vectors within each layer. P3 and P4 each require two resident
-processes on domains 3 and 4. They cannot be combined with each other or
+exchange vectors within each layer. Overlapped prefill and tensor parallel
+each require two resident processes on domains 3 and 4. They cannot be combined with each other or
 with weight streaming.
 
 See the [board commands](qwen3.md#board-commands-sa8650-linux-v73)
@@ -86,8 +87,9 @@ Session. They charge whole 4 KiB pages for the weights, KV, scratch,
 temporary allocations and control pages. Shared buffers count in each
 process that maps them. The plans include the Session's lazy 64 KiB
 dynamic scheduling page on each process and a 32-byte stop table
-on the process running the control stage. For P2, the peak includes the largest
-adjacent pair of stages, including the last-to-first transition.
+on the process running the control stage. With streamed weights, the peak
+includes the largest adjacent pair of stages, including the last-to-first
+transition.
 
 - Each DSP process has a **3960 MiB** virtual address budget.
 - On v73, every placement also has a **3584 MiB** total IOVA allowance
@@ -96,7 +98,7 @@ adjacent pair of stages, including the last-to-first transition.
   separately limits outstanding streamed registrations to **3072 MiB**
   per domain by default.
 - On v79, streaming writable KV lowers the **total** mapping budget to
-  **3072 MiB**. For Qwen3-8B at 33024 positions P2 budgets 1,300,291,584 resident bytes
+  **3072 MiB**. For Qwen3-8B at 33024 positions with streamed KV, the plan budgets 1,300,291,584 resident bytes
   and 1,902,387,200 streamed bytes. Only the latter is the Session's
   `streamed_budget`. Streaming weights alone keeps the 3960 MiB limit.
 
@@ -125,9 +127,9 @@ and the [LFM3 stage splits](lfm3.md#long-contexts).
 
 | One tg128 agent call at 4096 positions | Steps | Ordinary invocations | Invocations with token events | Pipeline FastRPCs |
 |---|---:|---:|---:|---:|
-| P1 or P3, two stages | 128 | 256 | 384 | 2 |
-| P2, four stages in one process | 128 | 512 | 640 | 1 |
-| P4, two concurrent members of one gang | 128 | 256 | 384 | 2 |
+| Layer split or overlapped prefill, two stages | 128 | 256 | 384 | 2 |
+| Streamed weights, four stages in one process | 128 | 512 | 640 | 1 |
+| Tensor parallel, two concurrent members of one gang | 128 | 256 | 384 | 2 |
 
 `engine.runtime.stages.run_pipeline` continues longer ordinary runs with
 `Session.STEP + s0` and sums the agent times. On staged models, prefill,
@@ -138,11 +140,11 @@ step with one invocation for `--stream-decode`.
 ## Token streaming
 
 `generate.py` prefills all but the last prompt token, then feeds that
-token to decode. On Qwen3 P1–P4 and LFM fp16, a final control stage
+token to decode. On every Qwen3 placement and on LFM fp16, a final control stage
 reads each prediction by DMA, emits a token event and stops on EOS, the
 template's end-of-turn ID or the requested count. Forced prompt tokens
 produce no events. The stage runs on the head's process, or on process
-0 after both P4 members finish. Decode always uses strict turns.
+0 after both tensor-parallel members finish. Decode always uses strict turns.
 
 On [LFM2 Q4](lfm2.md#streaming-from-the-q4-token-loop), the kernel emits
 tokens and checks stops inside its own loop. One dynamic pipeline step
@@ -175,4 +177,5 @@ that fits the Session's 600 s call timeout. Token events do not extend it.
 `bench.py --stream-decode` measures a fixed number of steps with events
 and no stop IDs on all three model families. Agent time includes the event
 drain and excludes prompt preparation, the host round trip and printing.
-P2's `--streamed` and `--streamed-kv` independently control mappings.
+Token events are independent of `--streamed` and `--streamed-kv`, which
+only control the weight and KV mappings.

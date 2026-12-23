@@ -328,7 +328,7 @@ class Decoder:
             self.seconds = self.session.last_run_seconds()
 
     def decode_profile(self, n):
-        """Last n-step P4 run in pcycles [rank, token, worker, phase, field]."""
+        """Last n-step tensor-parallel run in pcycles [rank, token, worker, phase, field]."""
 
         self._check_idle()
         if not self.profile_decode:

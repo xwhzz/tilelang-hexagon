@@ -121,13 +121,13 @@ class BufferPlan:
 
         Each PD has its own VA and (on SA8650) context bank. The Linux
         recycler also caps outstanding *streamed* grants across a domain.
-        Only P2 uses that channel, always with just one PD.
+        Only streamed weights use that channel, always with just one PD.
         """
         from tilelang.hexagon.runtime.session import _DEFAULT_IOVA_BUDGET, _TURN_BYTES
 
         recycle = arch == "v73" and streamed
-        # P3 also decodes in strict turns. P4 only uses its explicit gang
-        # control buffer. A lone v73 recycler uses the page for grants.
+        # Overlapped prefill also decodes in strict turns. Tensor parallel only
+        # uses its explicit gang control buffer. A lone v73 recycler uses the page for grants.
         turn = recycle or (processes > 1 and not gang)
         plan = cls(processes, PROCESS_BUDGET, page_size=4096, turn_bytes=_TURN_BYTES if turn else 0)
         if arch == "v73" and plan.budget > V73_BANK_LIMIT:
@@ -597,7 +597,7 @@ def _shard(header, rank, name, rows):
 
 
 def _gang_buffers(plan, c, header, max_pos, max_tokens, tensor):
-    """P4. Shared read-only norms and tables, private weights and KV."""
+    """Tensor parallel. Shared read-only norms and tables, private weights and KV."""
     from tilelang.hexagon.runtime.session import Session
 
     kv = c.kv_heads * c.head_dim
@@ -735,13 +735,15 @@ def plan_qwen3(
     workers=4,
     profile=False,
 ):
-    """P1 balances equal-cost FULL layers plus the two resident endpoints.
+    """The layer split balances equal-cost FULL layers plus the two resident
+    endpoints.
 
-    P2 keeps endpoints and scratch resident. Prefer resident KV when it
+    Streamed weights keep endpoints and scratch resident. Prefer resident KV when it
     fits, unless explicitly streaming KV with the weights. Space cuts
     evenly to minimize the largest cyclic pair of stage mappings.
-    P3 overlaps batches of two resident stages on separate cDSPs.
-    P4 runs one gang with a resident half of every layer on each domain.
+    Overlapped prefill overlaps batches of two resident stages on separate
+    cDSPs. Tensor parallel runs one gang with a resident half of every layer
+    on each domain.
     """
     placement = normalize_placement(
         c,

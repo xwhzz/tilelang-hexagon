@@ -119,14 +119,14 @@ first command and the matching header and phone copy for the second.
 
 ## Phone commands (Android, v79)
 
-On P1–P4, `generate.py` prints the reply as tokens arrive. Decode stops
+With every Qwen3 placement, `generate.py` prints the reply as tokens arrive. Decode stops
 on the tokenizer's EOS, the template's end-of-turn token (normally the
 same `<|im_end|>` on Qwen3) or `--max-new`. Add `--chunk 16` to compare
 with host chunks. The summary counts completed decode steps, including
 the stop token, which is omitted from `--show-ids` reply IDs.
 For tg128 with [token events](placements.md#token-streaming), add
-`--stream-decode` to a benchmark command. `--streamed` selects P2
-independently of how tokens are delivered.
+`--stream-decode` to a benchmark command. `--streamed` selects streamed
+weights independently of how tokens are delivered.
 
 Use domain 3 and run one command at a time. Set `B`, `H` and `MODEL`
 as above. The first run builds and deploys the kernels
@@ -136,21 +136,22 @@ and can take several minutes.
     python generate.py "$H" "$D" "$MODEL" --processes 2 --no-think --show-ids --max-new 32 \
         --prompt "Explain why the sky looks blue during the day in two short paragraphs."
 
-    # P1, two resident processes on one cDSP
+    # Layer split: two resident processes on one cDSP
     python bench.py "$H" "$D" --processes 2 --pp 512,1024 --tg 128
 
-    # P2, one process with streamed weights and resident KV
+    # Streamed weights: one process, resident KV
     python bench.py "$H" "$D" --streamed --pp 512,1024 --tg 128
 
-    # P2, one process with streamed weights and KV
+    # Streamed weights and KV: one process
     python bench.py "$H" "$D" --streamed-kv --max-pos 33024 --pp 32768 --tg 0 --runs 1
     python bench.py "$H" "$D" --streamed-kv --max-pos 33024 --depth 32768 --pp 0 --tg 128 --runs 1
 
-    # P1, the resident comparison at the same depth
+    # Layer split: the resident comparison at the same depth
     python bench.py "$H" "$D" --processes 3 --max-pos 33024 --depth 32768 --pp 0 --tg 128 --runs 1
 
-At 4096 positions, P1 splits the layers 18/18 and P2 streams four groups
-of nine with resident KV. See [P1 and P2](placements.md#p1-and-p2-on-one-cdsp)
+At 4096 positions, the layer split puts 18 layers in each process, and
+streamed weights use four groups of nine layers with resident KV. See
+[layer split and streamed weights](placements.md#layer-split-and-streamed-weights-on-one-cdsp)
 for the mapping schedule and the long-context splits.
 
 ## Board commands (SA8650 Linux, v73)
@@ -162,18 +163,19 @@ Each command opens one process on each cDSP.
     H=qwen3-8b-gptq.header
     D=/path/on/board/qwen3-8b-gptq.bundle
 
-    # P1, strict turns across both cDSPs
+    # Layer split: strict turns across both cDSPs
     python bench.py "$H" "$D" --domains 3,4 --pp 512,1024,2048,4096 --tg 128
 
-    # P3, overlap successive prefill batches
+    # Overlapped prefill: overlap successive prefill batches across both cDSPs
     python bench.py "$H" "$D" --domains 3,4 --overlap --pp 512,1024,2048,4096 --tg 128
 
-    # P4, tensor-parallel prefill and decode
+    # Tensor parallel: split every layer across both cDSPs for prefill and decode
     python bench.py "$H" "$D" --domains 3,4 --tensor-parallel --pp 512,1024,2048,4096 --tg 128
 
-[P1 and P3](placements.md#both-cdsps-on-the-board) split the layers
-18/18. P3 overlaps successive prefill batches. P4 splits every layer
-across the two cDSPs for both prefill and decode.
+[The layer split and overlapped prefill](placements.md#both-cdsps-on-the-board)
+both put 18 layers on each cDSP. Overlapped prefill also overlaps
+successive prefill batches. Tensor parallel splits every layer across
+the two cDSPs for both prefill and decode.
 
 ## Measured throughput
 
@@ -195,24 +197,24 @@ round trip.
 
 | Placement | Decode depth | pp512 | pp1024 | Prefix prefill | tg128 |
 |---|---:|---:|---:|---:|---:|
-| P1, two processes | 0 | 1758.7 | 1658.2 | — | 13.8 |
-| P2, streamed weights, resident KV | 0 | 1768.4 | 1660.7 | — | 13.7 |
+| Layer split, two processes | 0 | 1758.7 | 1658.2 | — | 13.8 |
+| Streamed weights, resident KV | 0 | 1768.4 | 1660.7 | — | 13.7 |
 | llama.cpp Q4_0, two virtual sessions | 0 | 1709 | 1582 | — | 10.95 |
 | llama.cpp Q4_0, one windowed session | 0 | 1740 | 1569 | — | 10.58 |
-| P1, three processes (#572) | 16384 | — | — | 558.7 | 8.28 |
-| P2, streamed KV (#572) | 16384 | — | — | 539.2 | 8.26 |
-| P1, three processes (#566) | 32768 | — | — | 307.5 | 5.85 |
-| P2, streamed KV (#566) | 32768 | — | — | 302.6 | 5.92 |
+| Layer split, three processes (#572) | 16384 | — | — | 558.7 | 8.28 |
+| Streamed weights and KV (#572) | 16384 | — | — | 539.2 | 8.26 |
+| Layer split, three processes (#566) | 32768 | — | — | 307.5 | 5.85 |
+| Streamed weights and KV (#566) | 32768 | — | — | 302.6 | 5.92 |
 
-At 4096 positions P2 streamed four nine-layer stages. The llama.cpp rows
+At 4096 positions, streamed weights used four nine-layer stages. The llama.cpp rows
 are five-run `llama-bench` means from build `15fcfc7` with a Q4_0 GGUF,
 fp16 KV and a 1024-token microbatch. The weight formats, batch sizes
 and timing scopes differ.
 
 The 16K and 32K rows each report one run. Prefix prefill covers the
 entire prompt. `tg128` excludes that time and starts at the listed depth.
-In the separate 16K correctness check (`--strict`, #572), P1 (11/14/11
-layers) and P2 (5/5/5/5/5/5/6) matched bit for bit on the last 512-row
+In the separate 16K correctness check (`--strict`, #572), the layer split
+(11/14/11 layers) and streamed KV (5/5/5/5/5/5/6) matched bit for bit on the last 512-row
 prefill batch, all 151936 final logits, 216 KV probes and 128 greedy IDs.
 At 32K, all 128 greedy IDs agreed (#566).
 
@@ -220,11 +222,11 @@ At 32K, all 128 greedy IDs agreed (#566).
 
 | Placement | pp512 | pp1024 | pp2048 | pp4096 | tg128 |
 |---|---:|---:|---:|---:|---:|
-| P1, strict | 880.6 | 814.4 | 706.3 | 558.1 | 10.5 |
-| P3, overlapped prefill, strict decode | 870.4 | 1021.7 | 1039.8 | 917.0 | 10.6 |
-| P4, tensor parallel | 1390.6 | 1307.3 | 1161.5 | 948.5 | 12.5 |
+| Layer split, strict turns | 880.6 | 814.4 | 706.3 | 558.1 | 10.5 |
+| Overlapped prefill, strict decode | 870.4 | 1021.7 | 1039.8 | 917.0 | 10.6 |
+| Tensor parallel | 1390.6 | 1307.3 | 1161.5 | 948.5 | 12.5 |
 
-Board decode varies with the board's state. With the same code, P4 tg128
+Board decode varies with the board's state. With the same code, tensor-parallel tg128
 ranged from about 10.3 to 12.5 t/s across sessions and reboots, and prefill
 moved by a few percent. DSP-side power votes did not change it.
 
@@ -247,15 +249,15 @@ usable context.
 
 | Target and fixed placement | Last fit | First rejection |
 |---|---:|---:|
-| Phone P1, two processes | 22016 | 22272 |
-| Board P1, two processes on domains 3,4 or 3,3 | 16896 | 17152 |
-| Board P3, overlapped prefill | 16640 | 16896 |
-| Board P4, tensor parallel with prefill | 16896 | 17152 |
-| Board P4, decode only (`--no-w8a8`) | 17152 | 17408 |
+| Phone, layer split, two processes | 22016 | 22272 |
+| Board, layer split, two processes on domains 3,4 or 3,3 | 16896 | 17152 |
+| Board, overlapped prefill | 16640 | 16896 |
+| Board, tensor parallel with prefill | 16896 | 17152 |
+| Board, tensor parallel, decode only (`--no-w8a8`) | 17152 | 17408 |
 
-Without a fixed process count or domain list, P1 can add a process.
+Without a fixed process count or domain list, the layer split can add a process.
 At 20480 positions the planner selects 11/14/11 on v73 and 18/18 on v79.
-At 33024 positions with streamed KV, P2 uses nine four-layer stages on
+At 33024 positions, `--streamed-kv` uses nine four-layer stages on
 v79 and eight stages alternating four and five layers on v73.
 
 The 36 full-attention layers keep fp16 keys and values for every
@@ -355,7 +357,7 @@ logits and either scores a forced next token or generates it. The untied
 int8 head uses one scale per row across all columns. Padding never enters
 the softmax or the sampling distribution.
 
-See [streamed KV retirement](placements.md#p1-and-p2-on-one-cdsp) for
+See [streamed KV retirement](placements.md#layer-split-and-streamed-weights-on-one-cdsp) for
 the tiles written by each token.
 
 ### Tensor-parallel kernels
@@ -383,7 +385,7 @@ pipeline joins the members. Only real logits are returned to the caller.
 
 ## Tensor-parallel decode profile
 
-This command profiles one P4 generation run on the board.
+This command profiles one tensor-parallel generation run on the board.
 
     python bench.py "$H" "$D" --tensor-parallel \
         --profile-decode --pp 0 --tg 128 --runs 1
@@ -401,7 +403,7 @@ logits and token selection. Read all worker counters from
 defines the fields. Time throughput with profiling disabled to exclude
 the cost of timer reads.
 
-For Qwen3-8B Q4 on SA8650, each P4 leader averaged about 120 million
+For Qwen3-8B Q4 on SA8650, each tensor-parallel leader averaged about 120 million
 pcycles per token over tg128. All entries below are in millions of pcycles.
 
 | Rank | Total | Weight wait | GEMV | Local sync | Barrier | Exchange DMA | Other |
@@ -415,4 +417,4 @@ each leader's time. In unprofiled ABBA comparisons, prefetching across
 exchanges, delaying the first exchange and shifting gate/up rows to domain 3
 each won one pair and lost the other. The largest average gain was about
 0.6%. Sessions varied by about 2.7% (12.50 vs 12.17 t/s) regardless of
-schedule. All greedy IDs matched. P4 keeps the original schedule.
+schedule. All greedy IDs matched. Tensor parallel keeps the original schedule.

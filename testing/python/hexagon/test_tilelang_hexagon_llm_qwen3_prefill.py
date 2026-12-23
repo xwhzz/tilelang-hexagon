@@ -554,7 +554,7 @@ def _open_prefill(path, **options):
 @pytest.mark.skipif(os.environ.get("TL_HEXAGON_DOMAINS") != "3,4", reason="requires both SA8650 cDSPs")
 @pytest.mark.parametrize("wide", [False, True], ids=["tiny", "exact-width"])
 def test_tensor_parallel_prefill_device(tmp_path, wide):
-    """One process and P4 share the same model, prompt and greedy continuation."""
+    """One process and tensor parallel share the same model, prompt and greedy continuation."""
     if wide:
         path = _wide_bundle(tmp_path)
         lengths = (128, 513)
