@@ -141,6 +141,60 @@ def attend(qkv, q0, kv_k, kv_v, ai, kvh, pos, mix, out0, group: int, qg, kb, vb,
         mix[0, out0 + g * 64 + d] = o[g, d] / l[g]
 
 
+def operator_phases(c: Config, w, layer: int, index: int, p_in: Projection, p_qkv: Projection) -> list:
+    """Worker w's phases of the operator of `layer`, entry `index` of its kind's
+    stack: the q, k and v blocks of its query heads and KV heads, or the B, C
+    and x blocks of its conv channels."""
+    D, HD, KVH = c.dim, c.head_dim, c.kv_heads
+    DW, QW, KW = D // NW, c.heads // NW * HD, KVH // NW * HD
+    if c.is_attention(layer):
+        return [
+            Phase.rows(p_qkv, index, w * QW, QW // BLOCK),
+            Phase.rows(p_qkv, index, D + w * KW, KW // BLOCK),
+            Phase.rows(p_qkv, index, D + KVH * HD + w * KW, KW // BLOCK),
+        ]
+    # B, C and x of each of the worker's channel blocks.
+    return [Phase(p_in, index, 3 * DW // BLOCK, lambda b: b % 3 * D + w * DW + b // 3 * BLOCK)]
+
+
+def worker_heads(c: Config, w) -> tuple:
+    """Worker w's KV heads and, for each, where its query heads' outputs
+    start in mix: the `heads` and `outs` of ``attention``."""
+    KH, QW = c.kv_heads // NW, c.heads // NW * c.head_dim
+    group = c.heads // c.kv_heads
+    return [w * KH + h for h in range(KH)], [w * QW + h * group * c.head_dim for h in range(KH)]
+
+
+@T.macro
+def attention(
+    st, phase: int, xq, sa, acc, qkv, ai: int, q_norm, k_norm, rope_cos, rope_sin, pos, t64, sq64, s1, kv_k, kv_v, heads, outs, mix,
+    qg, kb, vb, sc, pr, o, m, mb, ls, lb, alpha, D: int, H: int, KVH: int, eps: float, cooperative: bool,
+):  # fmt: skip
+    """Attention layer ai of the stacks at position pos for one worker: its q,
+    k and v blocks (phases phase to phase + 2 of st, operator_phases), the
+    norm and RoPE of each head, the new keys and values of its KV heads
+    `heads`, and their query heads' outputs into mix from `outs`
+    (worker_heads). The worker's index reaches the macro only inside those
+    lists: a macro parameter would rename the variable passed to it."""
+    HD = 64
+    QW, KW = H // NW * HD, KVH // NW * HD
+    group = H // KVH
+    for part, off in ((0, 0), (1, QW), (2, QW + KW)):
+        st.run(phase + part, lambda b, rw, rs, k, off=off: store_block(b, rw, rs, k, xq, sa, acc, D, qkv, off))
+    for h in list(range(H // NW)):
+        norm_rope(qkv, h * HD, lambda d: q_norm[ai, d], rope_cos, rope_sin, pos, t64, sq64, s1, eps)
+    for h in list(range(KVH // NW)):
+        norm_rope(qkv, QW + h * HD, lambda d: k_norm[ai, d], rope_cos, rope_sin, pos, t64, sq64, s1, eps)
+        for d in T.Parallel(HD):
+            kv_k[ai, heads[h], pos, d] = qkv[0, QW + h * HD + d]
+            kv_v[ai, heads[h], pos, d] = qkv[0, QW + KW + h * HD + d]
+    for h in list(range(KVH // NW)):
+        attend(
+            qkv, h * group * HD, kv_k, kv_v, ai, heads[h], pos, mix, outs[h], group,
+            qg, kb, vb, sc, pr, o, m, mb, ls, lb, alpha, cooperative,
+        )  # fmt: skip
+
+
 def make_decode(
     c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True, stream: bool = False
 ):
@@ -259,15 +313,10 @@ def make_decode(
             ci = ai = 0
             for layer in list(range(L)):
                 if c.is_attention(layer):
-                    phases += [
-                        Phase.rows(p_qkv, ai, w * QW, QW // BLOCK),
-                        Phase.rows(p_qkv, ai, D + w * KW, KW // BLOCK),
-                        Phase.rows(p_qkv, ai, D + KVH * HD + w * KW, KW // BLOCK),
-                    ]
+                    phases += operator_phases(c, w, layer, ai, p_in, p_qkv)
                     ai += 1
                 else:
-                    # B, C and x of each of the worker's channel blocks.
-                    phases.append(Phase(p_in, ci, 3 * DW // BLOCK, lambda b: b % 3 * D + w * DW + b // 3 * BLOCK))
+                    phases += operator_phases(c, w, layer, ci, p_in, p_qkv)
                     ci += 1
                 phases.append(Phase.rows(p_out, layer, w * DW, DW // BLOCK))
                 phases.append(Phase(p_13, layer, 2 * FW // BLOCK, lambda b: b % 2 * F + w * FW + b // 2 * BLOCK))
@@ -298,41 +347,11 @@ def make_decode(
                     rms_norm(xf, lambda k, layer=layer: op_norm[layer, k], hf, sq, s1, D, eps)
                     quantize(hf, xq, sa, amax, D)
                     if c.is_attention(layer):
-                        for part, off in ((0, 0), (1, QW), (2, QW + KW)):
-                            st.run(i_ph + part, lambda b, rw, rs, k, off=off: store_block(b, rw, rs, k, xq, sa, acc, D, qkv, off))
+                        attention(
+                            st, i_ph, xq, sa, acc, qkv, ai, q_norm, k_norm, rope_cos, rope_sin, pos, t64, sq64, s1, kv_k, kv_v,
+                            *worker_heads(c, w), mix, qg, kb, vb, sc, pr, o, m, mb, ls, lb, alpha, D, H, KVH, eps, cooperative,
+                        )  # fmt: skip
                         i_ph += 3
-                        for h in list(range(H // NW)):
-                            norm_rope(qkv, h * HD, lambda d, ai=ai: q_norm[ai, d], rope_cos, rope_sin, pos, t64, sq64, s1, eps)
-                        for h in list(range(KVH // NW)):
-                            norm_rope(qkv, QW + h * HD, lambda d, ai=ai: k_norm[ai, d], rope_cos, rope_sin, pos, t64, sq64, s1, eps)
-                            for d in T.Parallel(HD):
-                                kv_k[ai, w * (KVH // NW) + h, pos, d] = qkv[0, QW + h * HD + d]
-                                kv_v[ai, w * (KVH // NW) + h, pos, d] = qkv[0, QW + KW + h * HD + d]
-                        for h in list(range(KVH // NW)):
-                            attend(
-                                qkv,
-                                h * group * HD,
-                                kv_k,
-                                kv_v,
-                                ai,
-                                w * (KVH // NW) + h,
-                                pos,
-                                mix,
-                                w * QW + h * group * HD,
-                                group,
-                                qg,
-                                kb,
-                                vb,
-                                sc,
-                                pr,
-                                o,
-                                m,
-                                mb,
-                                ls,
-                                lb,
-                                alpha,
-                                cooperative,
-                            )
                         ai += 1
                     else:
                         st.run(
