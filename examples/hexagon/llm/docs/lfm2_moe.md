@@ -5,8 +5,9 @@
 The host reference runs `LiquidAI/LFM2-8B-A1B`, LFM2 with a sparse mixture
 of experts (MoE) in its FFNs. `quantize.py --rtn` packs it into a Q4
 bundle, and `quantize.py --eval` scores the bundle on the host with the
-decode kernels' arithmetic. It has no device kernels yet: `convert.py` and
-the DSP runtime reject it.
+decode kernels' arithmetic. Its staged Q4 decode kernel is
+[below](#decode-kernel); the DSP runtime does not run it yet, and
+`convert.py` rejects the model.
 
 ## Model
 
@@ -128,3 +129,42 @@ on this text, not because rounding helps.
 
 Compare quantizations of this model with each other, window by window,
 rather than with bf16.
+
+## Decode kernel
+
+[`engine/kernels/lfm/decode_moe_q4.py`](../engine/kernels/lfm/decode_moe_q4.py)
+runs one token through a stage, a contiguous range of the layers, a call.
+The bundle is larger than one DSP process maps, so a placement cuts the
+model into stages, as Qwen3's decode is cut:
+
+- the first stage reads the step's token by DMA and embeds it; the last runs
+  the tied int8 head, 64 rows at a time, and writes the next token, or the
+  log-probability of the forced one;
+- the fp32 residual goes from each stage to the next by DMA, in `xs`, and
+  each stage keeps its own KV cache and conv state;
+- `stage_shapes` gives the shape and dtype of each of a stage's arguments:
+  its slices of the bundle's stacks (`stage_ranges`; entries `l * 32` to
+  `l * 32 + 31` of `moe.w13` and `moe.w2` for MoE layer `l`), and 128-byte
+  placeholders for what the stage never reads.
+
+The layers are unrolled, and four workers share each one as in LFM2's
+decode. In a MoE layer every worker routes the token
+([`common/moe.py`](../engine/kernels/common/moe.py)) and runs the expert of
+one of the 4 selection slots. The experts stream in rings of their own,
+while the next layer's first blocks are already in flight. A MoE layer meets
+three times: after the operator, after `out_proj` and after the experts.
+Each worker then adds the 4 weighted outputs to its own copy of the whole
+residual, so `x` in DDR is written again only after the next operator's
+meeting.
+
+At the phone's first placement, cut at layer 13, with 4096 positions:
+
+| stage | worker arena | VTCM, 4 workers and the router | DMA queue | lowering |
+|---|---:|---:|---:|---:|
+| layers 0–12 | 1,106,048 B | 4.47 MiB | 12 groups | 49 s |
+| layers 13–23 | 1,458,688 B | 5.81 MiB | 12 groups | 53 s |
+
+In hexagon-sim, on a small model with every kind of layer
+(`tiny_lfm2_moe_decode`), in one, two or three stages, the kernels take the
+reference's routes and greedy tokens, with logits within 2.1e-4 of
+`BundleModel`'s.

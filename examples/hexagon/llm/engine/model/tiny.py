@@ -8,6 +8,8 @@ of 48 positions.
 
 ``tiny_lfm2_moe()`` returns an LFM2-MoE's: two dense conv layers, then an
 attention and a conv layer with 8 experts, 4 of them per token.
+``tiny_lfm2_moe_decode()`` returns one at the smallest shapes that the Q4
+decode's four workers divide (kernels/lfm/decode_moe_q4.py).
 """
 
 from __future__ import annotations
@@ -93,5 +95,26 @@ def tiny_lfm2_moe(seed: int = 0, **moe) -> tuple:
         head_dim=64,
         layer_types=(CONV, CONV, FULL, CONV),
         moe=MoE(**{"experts": 8, "top_k": 4, "ff": 128, "dense_layers": 2, **moe}),
+    )
+    return c, random_weights(c, seed)
+
+
+def tiny_lfm2_moe_decode(seed: int = 0) -> tuple:
+    """(config, weights) of a small random LFM2-MoE for the Q4 decode kernel:
+    each of its four workers owns two KV heads of two query heads each, and
+    whole 128-row blocks of every projection. The dense FFN is four experts
+    wide, so its w2 has eight K-slices, as LFM2-8B-A1B's. Conv and attention
+    layers alternate, the first two dense, so that a cut after layer 3 leaves
+    both kinds of operator in each stage, and dense and MoE layers in the
+    first."""
+    c = Config(
+        vocab=4096,
+        dim=1024,
+        ff=1024,
+        heads=16,
+        kv_heads=8,
+        head_dim=64,
+        layer_types=(CONV, FULL, CONV, FULL, CONV),
+        moe=MoE(experts=8, top_k=4, ff=256, dense_layers=2),
     )
     return c, random_weights(c, seed)
