@@ -316,7 +316,10 @@ def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=Non
 
 
 @T.macro
-def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int):
+def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int, weight=None):
+    """The hidden rows [base, base + valid) for down, each K-slice with its
+    own scale. weight(r), if given, multiplies the scale of row base + r: a
+    MoE expert's routing weight."""
     start(bf, 0)
     rows = DOWN_ROWS
     width = parts * K
@@ -354,7 +357,10 @@ def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int):
             off = part * K
             dst = part * slab + local
             for i in T.serial(rows):
-                bf.sa[dst + i] = peaks[i * parts + part] * T.float32(1 / 127)
+                if weight is None:
+                    bf.sa[dst + i] = peaks[i * parts + part] * T.float32(1 / 127)
+                else:
+                    bf.sa[dst + i] = peaks[i * parts + part] * T.float32(1 / 127) * weight(local + i)
             quantize_hidden(ring, slot, rec, codes, off, parts, part)
             T.copy(codes, bf.aq[dst : dst + rows, :K])
     finish(bf, 0, QUANTIZE)

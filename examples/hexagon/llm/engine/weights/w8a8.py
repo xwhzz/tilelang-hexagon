@@ -23,6 +23,9 @@ def validate_q4(header, config=None):
     if config.model_type == "qwen3" and config.tied:
         raise ValueError("tied Qwen3 supports host decode evaluation only. W8A8 requires untied Qwen3")
     kinds = PROJECTIONS if config.model_type == "qwen3" else LFM_PROJECTIONS
+    if config.is_moe:
+        # The dense FFN's stacks are absent without dense layers.
+        kinds = [name for name in (*LFM_PROJECTIONS, "moe.w13", "moe.w2") if name in header["tensors"]]
     for name in sorted(kinds):
         quant = header["quant"].get(name, {})
         if (quant.get("bits"), quant.get("group")) != (4, GROUP):

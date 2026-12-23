@@ -1,0 +1,411 @@
+"""The HVX and DMA parts of the LFM2-MoE W8A8 prefill (prefill_moe_w8a8.py) on
+the SDK's instruction simulator, which has no HMX: the routing pass, the
+routing table, the gather waves, the experts' hidden rows with their routing
+weights, their stores and the combine, against NumPy.
+
+One program runs each macro once a worker in turn, so that every worker's
+share is covered. A DMA copy happens at the first wait that retires it
+(test_tilelang_hexagon_llm_qwen3_decode_sim._simulate), so that a wrong
+wait count reads stale data.
+"""
+
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from tilelang.hexagon import language as T
+from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
+from test_tilelang_hexagon_llm_qwen3_decode_sim import _simulate
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
+from engine.kernels.common.moe import route  # noqa: E402
+from engine.kernels.lfm import prefill_moe_w8a8 as pk  # noqa: E402
+from engine.kernels.lfm.prefill_w8a8 import DOWN_ROWS, quantize_down  # noqa: E402
+from engine.weights import moe  # noqa: E402
+from engine.weights.evaluate import BundleModel  # noqa: E402
+from engine.weights.w8a8 import quantize_rows  # noqa: E402
+from llm_test_utils import ROUTE_TIE, SIGMOID_ERROR, near_tie_routes  # noqa: E402
+
+pytestmark = [
+    pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator"),
+    pytest.mark.parametrize("arch", ["v73", "v79"]),
+]
+
+TB, D, E, K = 128, 512, 32, 4
+EPS = 1e-5
+WORKERS = 3  # each macro runs once for each of three workers' shares
+
+
+def _scalar(value):
+    """A kernel's int32 scalar argument, for _simulate."""
+    return torch.tensor(value, dtype=torch.int32)
+
+
+def _ties(router, bias):
+    """Experts 3, 7 and 19 score alike for every row, above the others: the
+    same router row and a bias 2 above the others'. The lower expert comes
+    first."""
+    router[[7, 19]] = router[3]
+    bias[[3, 7, 19]] = bias.max() + 2
+
+
+def test_router_rows_and_routes(arch, tmp_path):
+    """Eight rows at a time: the router logits bit for bit as the decode's
+    (weights.moe.router_logits), and the decode's routing macro on them."""
+    rows = 64
+
+    @T.prim_func
+    def kernel(
+        X: T.Tensor((rows, D), "float32"),
+        router: T.Tensor((E, D), "float32"),
+        bias: T.Tensor((1, E), "float32"),
+        logits: T.Tensor((rows, E), "float32"),
+        scores: T.Tensor((rows, E), "float32"),
+        sel: T.Tensor((rows, K), "int32"),
+        wts: T.Tensor((rows, K), "float32"),
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            rt = pk.routing_state(rows, E, D, K)
+            group = T.alloc_shared((8, D), "float32")
+            lanes = T.alloc_shared((8 * E, pk.LANES), "float32")
+            logit = T.alloc_shared((8 * E,), "float32")
+            T.copy(router, rt.rv)
+            for g in T.serial(rows // 8):
+                T.copy(X[g * 8 : g * 8 + 8, :], group)
+                pk.router_rows(rt.rv, group, lanes, logit, 8, E, D)
+                for r in T.serial(8):
+                    for e in T.Parallel(E):
+                        logits[g * 8 + r, e] = logit[r * E + e]
+                    route(
+                        lambda j, r=r: logit[r * E + j],
+                        lambda j: bias[0, j],
+                        rt.s,
+                        rt.score,
+                        rt.idx,
+                        rt.best,
+                        rt.besti,
+                        rt.sel_r,
+                        rt.wts_r,
+                        E,
+                        K,
+                    )
+                    for e in T.Parallel(E):
+                        scores[g * 8 + r, e] = rt.s[0, e]
+                    for k in T.unroll(K):
+                        sel[g * 8 + r, k] = rt.sel_r[k]
+                        wts[g * 8 + r, k] = rt.wts_r[k]
+
+    rng = np.random.default_rng(11)
+    x = rng.normal(0, 1, (rows, D)).astype(np.float32)
+    router = (rng.normal(0, 1, (E, D)) / D**0.5).astype(np.float32)
+    bias = rng.normal(0, 0.05, E).astype(np.float32)
+    _ties(router, bias)
+    # Saturated and tiny scores.
+    x[1] *= 40
+    x[2] *= -40
+    args = [torch.from_numpy(t) for t in (x, router, bias[None])]
+    args += [torch.zeros(rows, E), torch.zeros(rows, E), torch.zeros(rows, K, dtype=torch.int32), torch.zeros(rows, K)]
+    ((logits, scores, sel, wts),) = _simulate(tmp_path, arch, kernel, [args], 4)
+    want = moe.router_logits(x, router)
+    assert np.array_equal(logits.numpy().view(np.int32), want.view(np.int32))
+    s = scores.numpy()
+    assert np.abs(s - moe.sigmoid(want)).max() <= SIGMOID_ERROR
+    own_sel, own_wts, _ = moe.route(s, bias, K)
+    assert np.array_equal(sel.numpy(), own_sel) and np.array_equal(wts.numpy().view(np.int32), own_wts.view(np.int32))
+    assert (sel.numpy()[:, :3] == [3, 7, 19]).all()
+    ref_sel, _, ref_score = moe.route(moe.sigmoid(want), bias, K)
+    ties = near_tie_routes(sel.numpy(), ref_sel, ref_score, ROUTE_TIE)
+    print(f"\n{arch}: {rows} rows routed, {ties} near ties")
+
+
+def _norm_route_kernel(valid_rows):
+    @T.prim_func
+    def kernel(
+        X: T.Tensor((TB, D), "float32"),
+        norm: T.Tensor((1, D), "float32"),
+        router: T.Tensor((1, E, D), "float32"),
+        bias: T.Tensor((1, E), "float32"),
+        codes: T.Tensor((TB, D), "uint8"),
+        sa: T.Tensor((TB,), "float32"),
+        sel: T.Tensor((TB, K), "int32"),
+        wts: T.Tensor((TB, K), "float32"),
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            T.annotate_dma_only(X, codes)
+            rt = pk.routing_state(TB, E, D, K)
+            work = T.alloc_shared((pk.NORM_BYTES * D + 8 * E * (pk.LANES + 1) * 4,), "uint8", align=2048)
+            T.copy(router[0, :, :], rt.rv)
+            for w in list(range(WORKERS)):
+                bf = SimpleNamespace(worker=w, profile=False, work=work, x=X, codes=codes, eps=EPS)
+                pk.norm_route(bf, rt, norm, 0, bias, 0, valid_rows, D, WORKERS)
+            T.copy(rt.sa, sa)
+            T.copy(rt.sel, sel)
+            T.copy(rt.wts, wts)
+
+    return kernel
+
+
+def test_norm_route_pass(arch, tmp_path):
+    """The FFN-norm pass of a MoE layer: each row's codes and scale as the
+    dense prefill's quantize gives them, and its routes; against the host's
+    normalized rows, whose sums run in another order."""
+    valid = 100
+    rng = np.random.default_rng(5)
+    x = rng.normal(0, 1, (TB, D)).astype(np.float32)
+    norm = (1 + 0.1 * rng.normal(0, 1, D)).astype(np.float32)
+    router = (rng.normal(0, 1, (E, D)) / D**0.5).astype(np.float32)
+    bias = rng.normal(0, 0.05, E).astype(np.float32)
+    _ties(router, bias)
+    args = [torch.from_numpy(t) for t in (x, norm[None], router[None], bias[None])]
+    args += [torch.zeros(TB, D, dtype=torch.uint8), torch.zeros(TB), torch.zeros(TB, K, dtype=torch.int32), torch.zeros(TB, K)]
+    ((codes, sa, sel, wts),) = _simulate(tmp_path, arch, _norm_route_kernel(valid), [args], 4)
+    # The host's normalization of the prefill: its fast rsqrt, with the sums
+    # in another order.
+    model = SimpleNamespace(half_math=True)
+    rows = BundleModel.normalize(model, torch.from_numpy(x), torch.from_numpy(norm), EPS).numpy()
+    want, scale = quantize_rows(rows, token_batch=True)
+    # Whole 128-row groups are coded, the rows past valid too.
+    np.testing.assert_allclose(sa.numpy(), scale[:, 0], rtol=4e-6, atol=0)
+    diff = codes.numpy().astype(np.int32) - want
+    assert np.abs(diff).max() <= 1 and (diff != 0).mean() < 1e-3, (np.abs(diff).max(), (diff != 0).mean())
+    logits = moe.router_logits(rows, router)
+    ref_sel, ref_wts, ref_score = moe.route(moe.sigmoid(logits), bias, K)
+    # The rows differ from the host's by the norm's rounding: near ties only.
+    ties = near_tie_routes(sel.numpy(), ref_sel, ref_score, ROUTE_TIE)
+    same = (sel.numpy() == ref_sel).all(-1)
+    np.testing.assert_allclose(wts.numpy()[same], ref_wts[same], rtol=1e-5, atol=1e-7)
+    assert (sel.numpy()[:, :3] == [3, 7, 19]).all()
+    print(f"\n{arch}: codes off by one {(diff != 0).sum()} of {diff.size}, near ties {ties}")
+
+
+def test_routing_table(arch, tmp_path):
+    """The counting sort of the valid rows' routes: each expert's rows in token
+    order, their weights, and each (row, k)'s place; routes past valid count
+    for nothing."""
+    tb = 64
+
+    @T.prim_func
+    def kernel(
+        sel: T.Tensor((tb, K), "int32"),
+        wts: T.Tensor((tb, K), "float32"),
+        offsets: T.Tensor((E + 1,), "int32"),
+        toks: T.Tensor((tb * K,), "int32"),
+        tw: T.Tensor((tb * K,), "float32"),
+        pos: T.Tensor((tb, K), "int32"),
+        valid: T.int32,
+    ):
+        with T.Kernel(1):
+            rt = pk.routing_state(tb, E, 64, K)
+            T.copy(sel, rt.sel)
+            T.copy(wts, rt.wts)
+            pk.route_table(rt, valid, E, K)
+            T.copy(rt.offsets, offsets)
+            T.copy(rt.toks, toks)
+            T.copy(rt.tw, tw)
+            T.copy(rt.pos, pos)
+
+    rng = np.random.default_rng(3)
+    cases = []
+    for valid in (tb, 45, 1):
+        # Every token picks expert 30, in any place, and none expert 0.
+        others = [e for e in range(1, E) if e != 30]
+        sel = np.stack([rng.permutation([30, *rng.choice(others, K - 1, replace=False)]) for _ in range(tb)]).astype(np.int32)
+        wts = rng.random((tb, K)).astype(np.float32)
+        # Rows past valid hold garbage.
+        sel[valid:] = 99
+        args = [torch.from_numpy(sel), torch.from_numpy(wts), torch.zeros(E + 1, dtype=torch.int32)]
+        args += [
+            torch.full((tb * K,), -1, dtype=torch.int32),
+            torch.zeros(tb * K),
+            torch.full((tb, K), -1, dtype=torch.int32),
+            _scalar(valid),
+        ]
+        cases.append(args)
+    results = _simulate(tmp_path, arch, kernel, cases, 5)
+    for args, (offsets, toks, tw, pos, _) in zip(cases, results):
+        sel, wts, valid = args[0].numpy(), args[1].numpy(), int(args[-1])
+        count = np.bincount(sel[:valid].ravel(), minlength=E)
+        assert np.array_equal(offsets.numpy(), np.concatenate([[0], np.cumsum(count)]))
+        assert count[0] == 0 and count[30] == valid
+        n = valid * K
+        order = [(e, t, k) for e in range(E) for t in range(valid) for k in range(K) if sel[t, k] == e]
+        assert np.array_equal(toks.numpy()[:n], [t for _, t, _ in order])
+        assert np.array_equal(tw.numpy()[:n], [wts[t, k] for _, t, k in order])
+        place = np.full((args[0].shape[0], K), -1)
+        for j, (_, t, k) in enumerate(order):
+            place[t, k] = j
+        assert np.array_equal(pos.numpy()[:valid], place[:valid])
+
+
+def _gather_kernel():
+    @T.prim_func
+    def kernel(
+        codes: T.Tensor((TB, D), "uint8"),
+        scales: T.Tensor((TB,), "float32"),
+        toks: T.Tensor((TB * K,), "int32"),
+        rows: T.Tensor((TB, D), "uint8"),
+        sa: T.Tensor((TB,), "float32"),
+        at: T.int32,
+        count: T.int32,
+    ):
+        with T.Kernel(1):
+            T.annotate_dma_only(codes)
+            rt = pk.routing_state(TB, E, 64, K)
+            aq = T.alloc_global((TB, D), "uint8", scope="global.vtcm")
+            sa_e = T.alloc_global((TB,), "float32", scope="global.vtcm")
+            work = T.alloc_shared((2 * pk.GATHER * D,), "uint8", align=2048)
+            T.annotate_layout({aq: make_hmx_activation_layout(aq)})
+            T.copy(scales, rt.sa)
+            T.copy(toks, rt.toks)
+            T.clear(aq)
+            T.clear(sa_e)
+            for w in list(range(WORKERS)):
+                bf = SimpleNamespace(worker=w, profile=False, work=work, codes=codes, aq=aq, sa=sa_e)
+                pk.gather(bf, rt, at, count, D, WORKERS)
+            T.copy(aq, rows)
+            T.copy(sa_e, sa)
+
+    return kernel
+
+
+def test_gather_waves(arch, tmp_path):
+    """An expert's rows into the HMX activation layout by DMA waves of eight,
+    over the workers' shares: full and partial waves, one row, and an expert
+    at the end of the table. A last partial wave repeats the last row."""
+    rng = np.random.default_rng(9)
+    codes = torch.from_numpy(rng.integers(0, 256, (TB, D), dtype=np.uint8))
+    scales = torch.from_numpy(rng.random(TB).astype(np.float32))
+    toks = torch.from_numpy(rng.integers(0, TB, TB * K).astype(np.int32))
+    cases = []
+    for at, count in ((0, 128), (5, 45), (300, 1), (TB * K - 61, 61), (17, 24)):
+        cases.append([codes, scales, toks, torch.zeros(TB, D, dtype=torch.uint8), torch.zeros(TB), _scalar(at), _scalar(count)])
+    results = _simulate(tmp_path, arch, _gather_kernel(), cases, 4)
+    for args, (rows, sa, _, _) in zip(cases, results):
+        at, count = int(args[-2]), int(args[-1])
+        padded = -(-count // pk.GATHER) * pk.GATHER
+        picked = toks[[min(at + j, at + count - 1) for j in range(padded)]].long()
+        assert torch.equal(rows[:padded], codes[picked]) and torch.equal(sa[:padded], scales[picked])
+        assert not rows[padded:].any() and not sa[padded:].any()
+
+
+def test_hidden_rows_with_routing_weights(arch, tmp_path):
+    """An expert's hidden rows for w2, two K-slices each with its own scale,
+    the routing weight folded into it: (peak / 127) * weight."""
+    F, parts, slab, rows = 512, 2, 128, 100
+    fq = F // parts
+
+    @T.prim_func
+    def kernel(
+        hid: T.Tensor((TB, F), "float16"),
+        tw: T.Tensor((TB * K,), "float32"),
+        codes: T.Tensor((parts * slab, fq), "uint8"),
+        sa: T.Tensor((parts * slab,), "float32"),
+        at: T.int32,
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            T.annotate_dma_only(hid)
+            rt = pk.routing_state(TB, E, 64, K)
+            aq = T.alloc_global((parts * slab, fq), "uint8", scope="global.vtcm")
+            sa_e = T.alloc_global((parts * slab,), "float32", scope="global.vtcm")
+            column = T.alloc_shared((2 * DOWN_ROWS * F * 2,), "uint8", align=2048)
+            T.annotate_layout({aq: make_hmx_activation_layout(aq)})
+            T.copy(tw, rt.tw)
+            T.clear(sa_e)
+            for w in list(range(WORKERS)):
+                bf = SimpleNamespace(
+                    worker=w,
+                    profile=False,
+                    hid=hid,
+                    aq=aq,
+                    sa=sa_e,
+                    down_ring=T.Tensor((2, DOWN_ROWS, F), "float16", data=column.data, scope="shared.dyn"),
+                    down_codes=T.alloc_shared((DOWN_ROWS, fq), "uint8"),
+                )
+                quantize_down(bf, 0, rows, slab, parts, fq, WORKERS, lambda i: rt.tw[T.min(at + i, TB * K - 1)])
+            T.copy(aq, codes)
+            T.copy(sa_e, sa)
+
+    rng = np.random.default_rng(13)
+    hid = (rng.normal(0, 1, (TB, F)) * rng.choice([1e-3, 1, 30], (TB, 1))).astype(np.float16)
+    hid[3] = 0
+    tw = rng.random(TB * K).astype(np.float32)
+    at = 77
+    args = [
+        torch.from_numpy(hid),
+        torch.from_numpy(tw),
+        torch.zeros(parts * slab, fq, dtype=torch.uint8),
+        torch.zeros(parts * slab),
+        _scalar(at),
+    ]
+    ((codes, sa, _),) = _simulate(tmp_path, arch, kernel, [args], 3)
+    for part in range(parts):
+        want, scale = quantize_rows(hid[:rows, part * fq : (part + 1) * fq].astype(np.float32), token_batch=True, hidden=True)
+        assert np.array_equal(codes.numpy()[part * slab : part * slab + rows], want)
+        weighted = scale[:, 0] * tw[at : at + rows]
+        assert np.array_equal(sa.numpy()[part * slab : part * slab + rows].view(np.int32), weighted.view(np.int32))
+
+
+def test_expert_row_stores(arch, tmp_path):
+    """A w2 pass's 64 columns to an expert's rows: the smallest whole span that
+    covers them, the rows before untouched."""
+    slab, slots = 512, 2048
+
+    @T.prim_func
+    def kernel(src: T.Tensor((slab, 64), "float32"), out: T.Tensor((slots, 128), "float32"), at: T.int32, count: T.int32):
+        with T.Kernel(1):
+            T.annotate_dma_only(out)
+            ycol = T.alloc_shared((slab, 64), "float32")
+            T.copy(src, ycol)
+            pk.store_rows(ycol, out, at, 64, count, slab)
+            T.dma_wait()
+
+    src = torch.randn(slab, 64)
+    cases = [
+        [src, torch.full((slots, 128), 7.0), _scalar(at), _scalar(count)]
+        for at, count in ((3, 1), (130, 128), (1000, 129), (9, 300), (1200, 512))
+    ]
+    results = _simulate(tmp_path, arch, kernel, cases, 3)
+    for args, (out, _, _) in zip(cases, results):
+        at, count = int(args[2]), int(args[3])
+        span = next(s for s in pk._spans(slab) if s >= count)
+        want = torch.full((slots, 128), 7.0)
+        want[at : at + span, 64:] = src[:span]
+        assert torch.equal(out, want), (at, count)
+
+
+def test_combine_in_top_k_order(arch, tmp_path):
+    """Each valid row of the residual plus its experts' rows, in top-k order,
+    bit for bit; the rows past valid in the last pair may change."""
+    slots = TB * K + 64
+
+    @T.prim_func
+    def kernel(x: T.Tensor((TB, D), "float32"), y: T.Tensor((slots, D), "float32"), pos: T.Tensor((TB, K), "int32"), valid: T.int32):
+        with T.Kernel(1):
+            T.annotate_dma_only(x, y)
+            rt = pk.routing_state(TB, E, 64, K)
+            work = T.alloc_shared((2 * pk.COMBINE * (K + 1) * D * 4,), "uint8", align=2048)
+            T.copy(pos, rt.pos)
+            for w in list(range(WORKERS)):
+                bf = SimpleNamespace(worker=w, profile=False, work=work, x=x, expert_out=y)
+                pk.combine_rows(bf, rt, valid, D, WORKERS)
+
+    rng = np.random.default_rng(21)
+    x = rng.normal(0, 1, (TB, D)).astype(np.float32)
+    # Values whose sum depends on its order.
+    y = (rng.normal(0, 1, (slots, D)) * rng.choice([1e-4, 1, 1e4], (slots, 1))).astype(np.float32)
+    pos = rng.permutation(TB * K).reshape(TB, K).astype(np.int32)
+    cases = [[torch.from_numpy(x), torch.from_numpy(y), torch.from_numpy(pos), _scalar(valid)] for valid in (TB, 77)]
+    results = _simulate(tmp_path, arch, kernel, cases, 4)
+    for args, (got, _, _, _) in zip(cases, results):
+        valid = int(args[-1])
+        want = x[:valid] + (((y[pos[:valid, 0]] + y[pos[:valid, 1]]) + y[pos[:valid, 2]]) + y[pos[:valid, 3]])
+        assert np.array_equal(got.numpy()[:valid].view(np.int32), want.view(np.int32))
+        assert np.array_equal(got.numpy()[-(-valid // 2) * 2 :], x[-(-valid // 2) * 2 :])

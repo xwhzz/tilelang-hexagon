@@ -488,5 +488,6 @@ def test_moe_streamed_bundle_matches_bundle_model(moe_bundle):
         want = eager.logits(eager.run(ids, eager.new_state()))
         torch.testing.assert_close(streamed.logits(streamed.layer_major([ids])[0]), want, rtol=0, atol=1e-5 * want.abs().max().item())
     assert streamed.generate(ids, 5) == eager.generate(ids, 5)
-    with pytest.raises(ValueError, match="decode arithmetic only"):
+    # The W8A8 prefill's arithmetic is BundleModel(token_batch=True)'s.
+    with pytest.raises(ValueError, match="no fp16 prefill"):
         BundleModel(path, prefill_int8="all")

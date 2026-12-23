@@ -31,7 +31,8 @@ token more. WikiText-2 perplexity (40 windows of 1024 tokens; bf16 16.29):
 `--eval` runs the bundle through the reference model with the device's
 arithmetic: its dequantized weights, and each projection's input rounded to
 int16 with one scale per row, as the decode kernels do. Use --prefill for
-the FP16 prefill reference or --w8a8 for token-batch integer prefill.
+the FP16 prefill reference or --w8a8 for token-batch integer prefill
+(LFM2-MoE: its W8A8 prefill, each window a 1024-row batch).
 """
 
 from __future__ import annotations
@@ -92,9 +93,9 @@ def main():
         config = Config.from_dict(bundle.read_header(args.eval)["config"])
         windows = text_windows(args.model, args.text or _wikitext("test"), config.bos, args.windows)
         if args.prefill or args.w8a8:
-            if config.model_type == "qwen3":
+            if config.model_type in ("qwen3", "lfm2_moe"):
                 if args.prefill:
-                    p.error("Qwen3 supports --w8a8 or streamed decode evaluation")
+                    p.error("Qwen3 and LFM2-MoE support --w8a8 or streamed decode evaluation")
                 model = StreamedW8A8Model(args.eval, arch=args.arch)
             else:
                 model = BundleModel(args.eval, prefill_int8=frozenset(), token_batch=args.w8a8, arch=args.arch)

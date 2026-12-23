@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import copy
 import math
 
+import numpy as np
 import torch
 
 from ..model.config import Config
@@ -27,14 +28,17 @@ class PrefillProjection:
             self.codes[:, rows], self.scales[:, rows], self.kind, packed, self.shifts[:, rows] if self.shifts is not None else None
         )
 
-    def linear(self, x, *, decode=False, residual=None, half_panels=None):
+    def linear(self, x, *, decode=False, residual=None, half_panels=None, row_weights=None):
+        """x @ W.T in the device's arithmetic. In the token-batch prefill,
+        row_weights [N] multiply each row's activation scale, as a MoE
+        expert's routing weights do."""
         width = self.codes.shape[-1]
         sum_parts = self.shifts is not None and self.kind == "ffn.w2" and residual is not None and not decode
         y = None if sum_parts else residual
         for i, a in enumerate(x.split(width, dim=-1)):
             w, scales = self.codes[i], self.scales[i]
             if self.packed_q4 and not decode:
-                hidden = self.kind in ("out_proj", "ffn.w2")
+                hidden = self.kind in ("out_proj", "ffn.w2", "moe.w2")
                 if hidden:
                     a = a.half().float()  # shared hid is fp16
                 q, sa = quantize_rows(a.numpy(), token_batch=self.shifts is not None, hidden=hidden)
@@ -49,6 +53,8 @@ class PrefillProjection:
                     acc = ((acc + (step >> 1)) >> p).to(torch.int16)
                     scales = scales * step
                 row_scale = torch.from_numpy(sa)
+                if row_weights is not None:
+                    row_scale = row_scale * row_weights[:, None]
                 part = acc.float() * row_scale * scales
                 if half_panels is not None:
                     full = len(sa) // 64 * 64
@@ -159,8 +165,12 @@ class _DecodeModel(Model):
             rows, slot = (experts == e).nonzero(as_tuple=True)
             p = f"model.layers.{layer}.feed_forward.experts.{e}."
             h = torch.nn.functional.silu(self.linear(p + "w1.weight", x[rows])) * self.linear(p + "w3.weight", x[rows])
-            pairs = zip(self._round_input(h).chunk(self.w2_slices, -1), self.w[p + "w2.weight"].chunk(self.w2_slices, -1))
-            parts[slot, rows] = sum(a @ w.t() for a, w in pairs) * weights[rows, slot, None]
+            w2 = self.w[p + "w2.weight"]
+            if isinstance(w2, PrefillProjection):  # a token-batch model's: it multiplies by K-slice too
+                y = w2.linear(self._round_input(h), decode=True)
+            else:
+                y = sum(a @ w.t() for a, w in zip(self._round_input(h).chunk(self.w2_slices, -1), w2.chunk(self.w2_slices, -1)))
+            parts[slot, rows] = y * weights[rows, slot, None]
         return parts
 
     def _moe(self, layer, x):
@@ -269,14 +279,27 @@ class StreamedBundleModel(_DecodeModel):
         return self._head(self._round_input(h), lambda rows: self._projection("head", 0, rows))
 
 
-class BundleModel(_DecodeModel):
-    """The reference model on a bundle, with the device's arithmetic."""
+# The experts' projections, which LFM2-MoE's token-batch prefill converts too.
+MOE_KINDS = frozenset(("moe.w13", "moe.w2"))
 
-    def __init__(self, path: str, *, prefill_int8=None, token_batch=False, arch="v79"):
+
+class BundleModel(_DecodeModel):
+    """The reference model on a bundle, with the device's arithmetic.
+
+    With token_batch, the projections take the W8A8 prefill's integer
+    arithmetic (prefill_w8a8.py). An LFM2-MoE bundle's then runs prompts in
+    batches of `rows` (prefill_moe_w8a8.py; None: 512 rows below 1024
+    tokens, else 1024, as the adaptive kernel runs them), its experts on the
+    rows routed to them (``_moe_prefill``)."""
+
+    rows = None
+    _batched = False
+
+    def __init__(self, path: str, *, prefill_int8=None, token_batch=False, arch="v79", rows=None):
         header = bundle.read_header(path)
         c = Config.from_dict(header["config"])
-        if c.is_moe and (prefill_int8 is not None or token_batch):
-            raise ValueError("LFM2-MoE bundles have the decode arithmetic only, not the W8A8 prefill's")
+        if c.is_moe and prefill_int8 is not None and not token_batch:
+            raise ValueError("LFM2-MoE bundles have the decode arithmetic and the W8A8 prefill's (token_batch), no fp16 prefill")
         self.header = header
         self.half_math = backend_half_tables(arch) if token_batch else None
         if token_batch:
@@ -284,6 +307,9 @@ class BundleModel(_DecodeModel):
         self.prefill_int8 = None if prefill_int8 is None else projection_kinds(prefill_int8)
         if self.prefill_int8 is not None:
             validate_q4(header, c)
+            if c.is_moe:
+                self.prefill_int8 |= MOE_KINDS
+                self._batched, self.rows = True, rows
         w = {}
 
         def dequant(name):
@@ -332,6 +358,33 @@ class BundleModel(_DecodeModel):
 
     def decode(self, token, state):
         return self.decode_model.decode(token, state)
+
+    def batches(self, n: int) -> list:
+        """The (first, stop) rows of each prefill batch of n prompt rows."""
+        rows = self.rows or (512 if n < 1024 else 1024)
+        return [(a, min(a + rows, n)) for a in range(0, n, rows)]
+
+    def run(self, tokens, state):
+        if not self._batched:
+            return super().run(tokens, state)
+        # A batch runs every layer before the next starts, as the stages of
+        # a pipeline step do.
+        return torch.cat([super(BundleModel, self).run(tokens[a:b], state) for a, b in self.batches(len(tokens))])
+
+    def layer_major(self, windows) -> list:
+        if not self._batched:
+            return super().layer_major(windows)
+        hidden = [self.embed(ids) for ids in windows]
+        for layer in range(self.c.layers):
+            block = self._for_layer(layer)
+            for j, x in enumerate(hidden):
+                state, parts = self.new_state(layer), []
+                for a, b in self.batches(len(x)):
+                    parts.append(block._layer(layer, x[a:b], state, 0))
+                    state.pos = b
+                hidden[j] = torch.cat(parts)
+            del block
+        return hidden
 
     def generate(self, tokens, n):
         if self.prefill_int8 is None:
@@ -413,10 +466,18 @@ class BundleModel(_DecodeModel):
     def _add_ffn(self, layer, x, residual):
         if self.prefill_int8 is None:
             return super()._add_ffn(layer, x, residual)
+        if self.c.is_moe_layer(layer):
+            return self._moe_prefill(layer, x, residual)
         p = f"model.layers.{layer}.feed_forward."
+        # Token-batch down sums the FP32 slices before adding the residual.
+        return self.w[p + "w2.weight"].linear(self._swiglu_rows(p, x), residual=residual)
+
+    def _swiglu_rows(self, p, x):
+        """The token-batch prefill's SwiGLU hidden rows of the FFN `p` (its
+        w1 and w3) for the rows x: fp16, as the kernel stores them."""
         w1, w3 = self.w[p + "w1.weight"], self.w[p + "w3.weight"]
         panels = None
-        if self.half_math is not None and self.c.model_type == "lfm2" and len(w1.scales) == 1:
+        if self.half_math is not None and self.c.model_type in ("lfm2", "lfm2_moe") and len(w1.scales) == 1:
 
             def safe_weights(w):
                 scale = (w.scales[0] * (1 << w.shifts[0])).view(-1, 64)
@@ -425,9 +486,32 @@ class BundleModel(_DecodeModel):
             panels = safe_weights(w1) & safe_weights(w3)
         gate = w1.linear(x, half_panels=panels).half()
         up = w3.linear(x, half_panels=panels).half()
-        # Token-batch down sums the FP32 slices before adding the residual.
         sigmoid = gate.sigmoid() if self.half_math is None else self._half_lookup(0, gate)
-        return self.w[p + "w2.weight"].linear((gate * sigmoid * up).float(), residual=residual)
+        return (gate * sigmoid * up).float()
+
+    def _moe_prefill(self, layer, x, residual):
+        """The MoE FFN of the W8A8 prefill for a batch's FFN-normed rows x:
+        the decode's routes (``_route``); each expert, in order, on its rows
+        in token order, its w2 rows' scales times their routing weights; and
+        each row's experts added to the residual in top-k order."""
+        experts, weights = self._route(layer, x)
+        sel, top_k = experts.numpy(), experts.shape[1]
+        out = x.new_empty(sel.size, x.shape[1])
+        pos = np.empty(sel.shape, np.int64)
+        first = 0
+        for e in range(self.c.moe.experts):
+            rows, slot = np.nonzero(sel == e)
+            if not len(rows):
+                continue
+            p = f"model.layers.{layer}.feed_forward.experts.{e}."
+            h = self._swiglu_rows(p, x[rows])
+            out[first : first + len(rows)] = self.w[p + "w2.weight"].linear(h, row_weights=weights[rows, slot])
+            pos[rows, slot] = np.arange(first, first + len(rows))
+            first += len(rows)
+        total = out[pos[:, 0]]
+        for k in range(1, top_k):
+            total = total + out[pos[:, k]]
+        return residual + total
 
     def linear(self, name: str, x: torch.Tensor) -> torch.Tensor:
         if isinstance(self.w[name], PrefillProjection):
@@ -436,20 +520,26 @@ class BundleModel(_DecodeModel):
 
 
 class StreamedW8A8Model(BundleModel):
-    """Qwen3 token-batch arithmetic, holding one layer of converted int8 panels.
+    """Qwen3 or LFM2-MoE token-batch arithmetic, holding one layer of
+    converted int8 panels (an LFM2-MoE layer's 32 experts are 0.35 GB of
+    them), in batches of `rows` as BundleModel's.
 
     The head and single-token continuation use the streamed decode reference.
     """
 
-    def __init__(self, path, *, arch="v79"):
+    def __init__(self, path, *, arch="v79", rows=None):
         self.decode_model = StreamedBundleModel(path)
         self.header = self.decode_model.header
-        validate_q4(self.header, self.decode_model.c)
-        if self.decode_model.c.model_type != "qwen3":
+        c = self.decode_model.c
+        validate_q4(self.header, c)
+        if c.model_type not in ("qwen3", "lfm2_moe"):
             raise ValueError("use BundleModel for tied LFM2 bundles")
         self.prefill_int8 = projection_kinds("all")
+        if c.is_moe:
+            self.prefill_int8 |= MOE_KINDS
+            self._batched, self.rows, self.w2_slices = True, rows, self.decode_model.w2_slices
         self.half_math = backend_half_tables(arch)
-        Model.__init__(self, self.decode_model.c, {})
+        Model.__init__(self, c, {})
 
     def embed(self, tokens):
         return self.decode_model.embed(tokens)
@@ -458,8 +548,13 @@ class StreamedW8A8Model(BundleModel):
         return self.decode_model.logits(x)
 
     def _for_layer(self, layer):
+        converted = {}
+
         def projection(name, i):
-            return _prefill_weights(self.decode_model.path, self.header, name, True, narrow=True, layer=i)[0]
+            # Each expert of a layer converts once, whatever the rows.
+            if (name, i) not in converted:
+                converted[name, i] = _prefill_weights(self.decode_model.path, self.header, name, True, narrow=True, layer=i)[0]
+            return converted[name, i]
 
         block = copy(self)
         block.w = _layer_weights(self.c, layer, projection, self.decode_model._tensor)
