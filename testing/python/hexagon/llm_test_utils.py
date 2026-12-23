@@ -55,46 +55,6 @@ def tiny_bundle(tmp_path_factory):
     return c, w, q, path
 
 
-def rounding_rows(cols: int = 1024) -> torch.Tensor:
-    """Rows of decode projection inputs [7, cols] for the int16 rounding.
-
-    With amax 32767 of either sign the multiplier is exactly 1, so each
-    product is its input: k + 0.5 and both neighbors for both signs, in
-    every lane. With amax 2.896484375, fp32 rounds the product of
-    0.873046875 up to 9876.5, of either sign. Then random rows at four scales.
-    """
-    ties = []
-    for k in (0, 1, 2, 3, 7, 9876, 16383, 32765, 32766):
-        tie = torch.tensor(k + 0.5)
-        ties += [tie, tie.nextafter(torch.tensor(0.0)), tie.nextafter(torch.tensor(math.inf))]
-    ties = torch.stack(ties)
-    pattern = torch.cat([ties, -ties, torch.tensor([0.25, -0.25, -0.0])])
-    exact = torch.cat([torch.tensor([32767.0]), pattern.repeat(-(-cols // len(pattern)))])[:cols]
-    computed = torch.full((cols,), -0.873046875)
-    computed[::2] *= -1
-    computed[0] = 2.896484375
-    random = torch.randn(4, cols, generator=torch.Generator().manual_seed(607)) * torch.tensor([[1e-3], [1.0], [50.0], [3e4]])
-    return torch.cat([exact[None], -exact[None], computed[None], random])
-
-
-def check_rounding(rows, codes, scales, *, copied_products=False):
-    """Check a decode quantizer's int16 codes and scales against the host's
-    (``quantize_int16``). With copied_products (v79 qfloat), a product that
-    fp32 rounds up to k + 0.5 may instead round toward zero. Nothing else
-    may differ."""
-    want, want_scales = quantize_int16(rows)
-    assert torch.equal(scales, want_scales[:, 0])
-    differ = codes != want
-    if copied_products:
-        inv = torch.div(32767, rows.abs().amax(-1, keepdim=True).clamp_min(1e-30))
-        product = rows * inv
-        rounded_up = (product.abs() % 1 == 0.5) & ((rows.double() * inv.double()).abs() < product.abs())
-        assert not (differ & ~rounded_up).any()
-        assert torch.equal(codes[differ], want[differ] - want[differ].sign())
-    else:
-        assert not differ.any()
-
-
 @pytest.fixture(scope="module")
 def fp16_bundle(tmp_path_factory):
     """The fp16 bundle of the tiny LFM2 or LFM3 (`fp16_bundle(model)`), written
@@ -144,3 +104,43 @@ def _write_model(path, wide):
         c, w, q = tiny_qwen3(vocab=3971)
         tensors, quant = build_tensors(c, w, q)
     return c, bundle.write(path, c.to_dict(), tensors, quant)
+
+
+def rounding_rows(cols: int = 1024) -> torch.Tensor:
+    """Rows of decode projection inputs [7, cols] for the int16 rounding.
+
+    With amax 32767 of either sign the multiplier is exactly 1, so each
+    product is its input: k + 0.5 and both neighbors for both signs, in
+    every lane. With amax 2.896484375, fp32 rounds the product of
+    0.873046875 up to 9876.5, of either sign. Then random rows at four scales.
+    """
+    ties = []
+    for k in (0, 1, 2, 3, 7, 9876, 16383, 32765, 32766):
+        tie = torch.tensor(k + 0.5)
+        ties += [tie, tie.nextafter(torch.tensor(0.0)), tie.nextafter(torch.tensor(math.inf))]
+    ties = torch.stack(ties)
+    pattern = torch.cat([ties, -ties, torch.tensor([0.25, -0.25, -0.0])])
+    exact = torch.cat([torch.tensor([32767.0]), pattern.repeat(-(-cols // len(pattern)))])[:cols]
+    computed = torch.full((cols,), -0.873046875)
+    computed[::2] *= -1
+    computed[0] = 2.896484375
+    random = torch.randn(4, cols, generator=torch.Generator().manual_seed(607)) * torch.tensor([[1e-3], [1.0], [50.0], [3e4]])
+    return torch.cat([exact[None], -exact[None], computed[None], random])
+
+
+def check_rounding(rows, codes, scales, *, copied_products=False):
+    """Check a decode quantizer's int16 codes and scales against the host's
+    (``quantize_int16``). With copied_products (v79 qfloat), a product that
+    fp32 rounds up to k + 0.5 may instead round toward zero. Nothing else
+    may differ."""
+    want, want_scales = quantize_int16(rows)
+    assert torch.equal(scales, want_scales[:, 0])
+    differ = codes != want
+    if copied_products:
+        inv = torch.div(32767, rows.abs().amax(-1, keepdim=True).clamp_min(1e-30))
+        product = rows * inv
+        rounded_up = (product.abs() % 1 == 0.5) & ((rows.double() * inv.double()).abs() < product.abs())
+        assert not (differ & ~rounded_up).any()
+        assert torch.equal(codes[differ], want[differ] - want[differ].sign())
+    else:
+        assert not differ.any()
