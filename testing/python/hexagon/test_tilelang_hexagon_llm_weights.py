@@ -91,6 +91,33 @@ def test_bundle_holds_the_quantized_weights(tiny_bundle):
     torch.testing.assert_close(model.w["model.layers.0.conv.conv.weight"], w["model.layers.0.conv.conv.weight"])
 
 
+def test_decode_input_rounds_as_the_kernels_do():
+    import numpy as np
+
+    from engine.weights.evaluate import _DecodeModel, quantize_int16
+    from llm_test_utils import rounding_rows
+
+    rows = rounding_rows()
+    codes, scale = quantize_int16(rows)
+    # amax 32767: each product is its input, k + 0.5 goes away from zero.
+    exact = rows[:2].double()
+    expected = exact.sign() * (exact.abs() + 0.5).floor()
+    # The largest float below 0.5 plus 0.5 rounds to 1 in fp32.
+    below_half = rows[:2].abs() == torch.tensor(0.5).nextafter(torch.tensor(0.0))
+    expected[below_half] = exact.sign()[below_half]
+    assert torch.equal(codes[:2], expected.short()) and torch.equal(scale[:2], torch.ones(2, 1))
+    assert codes[0, 1].item() == 1 and codes[1, 1].item() == -1  # 0.5 and -0.5
+    # With amax 2.896484375, fp32 rounds the product of 0.873046875 up to 9876.5.
+    assert codes[2, 0] == 32767 and (codes[2, 1::2] == -9877).all() and (codes[2, 2::2] == 9877).all()
+    # Each step in fp32, the division rounded once.
+    x = rows.numpy()
+    amax = np.maximum(np.abs(x).max(-1, keepdims=True), np.float32(1e-30))
+    v = x * (np.float32(32767) / amax)
+    assert np.array_equal(codes.numpy(), np.trunc(v + np.copysign(np.float32(0.5), v)).astype(np.int16))
+    assert np.array_equal(scale.numpy(), amax / np.float32(32767))
+    assert torch.equal(_DecodeModel._round_input(rows), codes * scale)
+
+
 def test_streamed_lfm2_bundle(tiny_bundle, tmp_path):
     c, w, _, path = tiny_bundle
     streamed = tmp_path / "rtn.bundle"

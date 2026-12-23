@@ -302,7 +302,14 @@ with `validate_q4` and supplies NumPy reference maps.
 ## Numerical checks
 
 For the Q4 bundle, [`BundleModel`](../engine/weights/evaluate.py) rounds projection inputs to int16 with one
-scale per row and evaluates the dequantized weights in fp32. The HMX prefill
+scale per row and evaluates the dequantized weights in fp32. Its rounding,
+`quantize_int16`, takes the decode kernels' steps in fp32: the multiplier
+32767 / amax, the product, then a half away from zero, so a product at
+exactly k + 0.5 rounds away from zero. v73 decodes compute the same codes.
+On v79 the product and the sum are qfloat, which gives the same codes unless
+the compiler copies a product to another register before the sum. Then a
+product that fp32 rounds up to k + 0.5 rounds toward zero instead. The v79
+LFM2 decode copies some of its products and the Qwen3 decode none. The HMX prefill
 rounds its activation and weight operands to fp16 and also uses fp16
 intermediates for softmax and SwiGLU. Rounding differences between these
 arithmetic paths can accumulate across layers and affect their logits.

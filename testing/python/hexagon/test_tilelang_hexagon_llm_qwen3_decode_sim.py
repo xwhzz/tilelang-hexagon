@@ -26,6 +26,7 @@ from engine.kernels.common.attention import attend, fetch_kv  # noqa: E402
 from engine.kernels.common.kv import kv_layouts  # noqa: E402
 from engine.kernels.qwen3.decode_q4 import LayerStream, fetch_layer, finish_head, gate_phase, glu_block, propose, quantize, store_block  # noqa: E402
 from engine.kernels.common.stream import Phase, Projection, Stream  # noqa: E402
+from llm_test_utils import check_rounding, rounding_rows  # noqa: E402
 
 pytestmark = [
     pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator"),
@@ -176,7 +177,7 @@ def test_sliced_q4_blocks(arch, tmp_path):
 
 def test_layer_quantization_rounding(arch, tmp_path):
     @T.prim_func
-    def convert(X: T.Tensor((1, 1024), "float32"), Q: T.Tensor((1, 1024), "int16")):
+    def convert(X: T.Tensor((1, 1024), "float32"), Q: T.Tensor((1, 1024), "int16"), S: T.Tensor((1,), "float32")):
         with T.Kernel(1):
             x = T.alloc_fragment((1, 1024), "float32")
             q = T.alloc_fragment((1, 1024), "int16")
@@ -185,14 +186,16 @@ def test_layer_quantization_rounding(arch, tmp_path):
             T.copy(X, x)
             quantize(x, q, sa, amax, 1024)
             T.copy(q, Q)
+            S[0] = sa[0]
 
-    # Tiny layer 1, first token, attention output. At this scale the
-    # unrolled decode rounds -0.873046875 to -9877 on the int16 grid.
-    x = torch.full((1024,), -0.873046875)
-    x[::2] *= -1
-    x[0] = 2.896484375
-    ((out,),) = _simulate(tmp_path, arch, convert, [[x, torch.zeros(1024, dtype=torch.int16)]], 1)
-    assert out[0] == 32767 and (out[1::2] == -9877).all() and (out[2::2] == 9877).all()
+    # Ties and their neighbors, then tiny layer 1's first attention output:
+    # at this scale the unrolled decode rounds -0.873046875 to -9877.
+    rows = rounding_rows()
+    cases = [[x[None], torch.zeros(1, 1024, dtype=torch.int16), torch.zeros(1)] for x in rows]
+    codes, scales = zip(*_simulate(tmp_path, arch, convert, cases, 2))
+    codes, scales = torch.cat(codes), torch.cat(scales)
+    assert codes[2, 0] == 32767 and (codes[2, 1::2] == -9877).all() and (codes[2, 2::2] == 9877).all()
+    check_rounding(rows, codes, scales)
 
 
 def test_layer_stream(arch, tmp_path):

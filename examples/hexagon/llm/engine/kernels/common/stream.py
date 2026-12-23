@@ -267,6 +267,7 @@ class Stream:
 @T.macro
 def _quantize_element(src, xq, amax, i, k):
     # Divide in this order and round halves away from zero on both schedules.
+    # weights.evaluate.quantize_int16 is the host reference's copy.
     v = src[i, k] * (T.float32(32767) / T.max(amax[0], T.float32(1e-30)))
     xq[i, k] = T.Cast("int16", v + T.if_then_else(v >= T.float32(0), T.float32(0.5), T.float32(-0.5)))
 

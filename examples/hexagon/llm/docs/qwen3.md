@@ -85,7 +85,8 @@ Each check used the first 16 disjoint windows of 1024 tokens from the
 WikiText-2 test split. Qwen3 omits the beginning-of-sequence token,
 so each window contributes 1023 targets, or 16368 in total. The
 [host Q4 reference](../engine/weights/evaluate.py) uses the device's
-decode arithmetic, rounding projection inputs to int16. On the v79 phone,
+decode arithmetic, rounding projection inputs to int16 as the LFM2
+[numerical checks](lfm2.md#numerical-checks) describe. On the v79 phone,
 `ppl.py` used forced decode on two processes. Dashes indicate unmeasured
 device results.
 

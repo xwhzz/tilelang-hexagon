@@ -108,11 +108,34 @@ def _prefill_weights(path, header, name, integer, narrow=False, layer=None):
     return result
 
 
+def quantize_int16(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row of fp32 x as the decode kernels quantize a projection's input
+    (``kernels.common.stream.quantize``): int16 codes and one fp32 scale.
+
+    Every step is one fp32 operation rounded to nearest even: the multiplier
+    32767 / max(amax, 1e-30), its product with x, and the sum of the product
+    and 0.5 of its sign, which the int16 cast truncates. A product at k + 0.5
+    therefore rounds away from zero, and so does the largest float below 0.5,
+    whose sum rounds up to 1. The scale is max(amax, 1e-30) / 32767.
+
+    v73 kernels compute exactly this, in IEEE HVX arithmetic. On v79 the
+    product and the sum are qfloat. They give these codes while the product
+    stays in the register that computed it, and at exact ties in any case.
+    Where the compiler copies the product to another register before the
+    sum, a product that fp32 rounds up to k + 0.5 rounds toward zero instead.
+    """
+    amax = x.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+    # `32767 / amax` would multiply by a rounded reciprocal instead.
+    v = x * torch.div(32767, amax)
+    codes = (v + torch.where(v >= 0, 0.5, -0.5)).trunc().to(torch.int16)
+    return codes, amax / 32767
+
+
 class _DecodeModel(Model):
     @staticmethod
     def _round_input(x):
-        s = x.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 32767
-        return (x / s).round() * s
+        codes, scale = quantize_int16(x)
+        return codes * scale
 
     def linear(self, name, x):
         a = self._round_input(x)
