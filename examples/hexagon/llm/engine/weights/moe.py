@@ -1,8 +1,8 @@
 """The decode's MoE FFN in NumPy, in the device's arithmetic.
 
-This models ``kernels/common/moe.py`` for its simulator tests and the host
-reference. It follows the device wherever a rounding decides a discrete
-outcome, and in the order of its sums:
+This models ``kernels/common/moe.py`` for its simulator tests, and the host
+decode reference (``evaluate``) routes with it. It follows the device
+wherever a rounding decides a discrete outcome, and in the order of its sums:
 
 - the router's fp32 logits, summed in the device's order (``router_logits``);
 - the routes: fp32 sigmoid scores plus the fp32 bias, the top k with ties to
@@ -29,8 +29,6 @@ from typing import Callable
 import numpy as np
 import torch
 
-from .evaluate import quantize_int16
-
 LANES = 32  # fp32 lanes of an HVX register
 EPS = np.float32(1e-6)  # in the weights' denominator, as Lfm2MoeTopKRouter adds it
 
@@ -44,21 +42,22 @@ def _pairwise(v: np.ndarray) -> np.ndarray:
 
 
 def router_logits(hf: np.ndarray, router: np.ndarray) -> np.ndarray:
-    """The fp32 logits [E] of hf [D] by router [E, D], both fp32, summed in the
-    order of ``kernels.common.moe.router_logits``: lane j of an expert sums
-    the products of columns j, j + 32, ... in turn, and then the lanes
-    combine pairwise.
+    """The fp32 logits [..., E] of hf [..., D] by router [E, D], both fp32,
+    summed in the order of ``kernels.common.moe.router_logits``: from zero,
+    lane j of an expert adds the products of columns j, j + 32, ... in turn,
+    and then the lanes combine pairwise. Each row is independent.
 
     Every step rounds to fp32 here. The simulated kernels of both targets
     match these logits bit for bit.
     """
-    p = router.astype(np.float32) * hf.astype(np.float32)
-    E, D = p.shape
-    cols = p.reshape(E, D // LANES, LANES)
-    acc = cols[:, 0]
-    for c in range(1, D // LANES):
-        acc = acc + cols[:, c]
-    return _pairwise(acc)
+    hf, router = np.asarray(hf, np.float32), np.asarray(router, np.float32)
+    E, D = router.shape
+    if D % LANES:
+        raise ValueError(f"the decode router sums {LANES} columns a step, not a part of {D}")
+    lanes = np.zeros((*hf.shape[:-1], E, LANES), np.float32)
+    for c in range(0, D, LANES):
+        lanes = lanes + router[:, c : c + LANES] * hf[..., None, c : c + LANES]
+    return _pairwise(lanes)
 
 
 def sigmoid(x: np.ndarray) -> np.ndarray:
@@ -67,28 +66,33 @@ def sigmoid(x: np.ndarray) -> np.ndarray:
         return (1.0 / (1.0 + np.exp(-x.astype(np.float64)))).astype(np.float32)
 
 
-def route(s: np.ndarray, bias: np.ndarray, top_k: int) -> tuple:
+def route(s: np.ndarray, bias: np.ndarray, top_k: int, norm_topk: bool = True, scaling: float = 1.0) -> tuple:
     """The experts [..., top_k], best first, their weights, and the scores, from
     sigmoid scores s [..., E] and the bias [E], both fp32.
 
     The top k of the score s + bias, the lower expert first among equal
-    scores, weighted by s / (sum of the selected s + 1e-6). Each step is one
-    fp32 operation: the sum adds in top-k order and the division is exact.
+    scores, weighted by s, with norm_topk over (sum of the selected s +
+    1e-6), then times scaling. Each step is one fp32 operation: the sum adds
+    in top-k order and the division is exact. The decode kernels route with
+    norm_topk and a scaling of 1.
     """
     s = np.asarray(s, np.float32)
     score = s + np.asarray(bias, np.float32)
     sel = np.argsort(-score, axis=-1, kind="stable")[..., :top_k]
-    picked = np.take_along_axis(s, sel, -1)
-    total = picked[..., 0]
-    for k in range(1, top_k):
-        total = total + picked[..., k]
-    total = total + EPS
-    return sel, picked / total[..., None], score
+    wts = np.take_along_axis(s, sel, -1)
+    if norm_topk:
+        total = wts[..., 0]
+        for k in range(1, top_k):
+            total = total + wts[..., k]
+        wts = wts / (total + EPS)[..., None]
+    return sel, wts * np.float32(scaling), score
 
 
 def quantize(v: np.ndarray) -> tuple:
     """The int16 codes and fp32 scale of an fp32 row, as the decode kernels
     quantize a projection's input."""
+    from .evaluate import quantize_int16  # evaluate imports this module
+
     codes, scale = quantize_int16(torch.from_numpy(np.asarray(v, np.float32))[None])
     return codes[0].numpy(), np.float32(scale.item())
 

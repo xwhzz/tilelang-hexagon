@@ -252,6 +252,9 @@ def test_model_router_sums_in_device_order():
     while len(lanes) > 1:
         lanes = lanes[0::2] + lanes[1::2]
     assert got[5] == lanes[0]
+    # Rows are independent: a batch sums each as alone.
+    rows = np.stack([hf, hf[::-1]])
+    assert np.array_equal(model.router_logits(rows, router), np.stack([got, model.router_logits(hf[::-1], router)]))
 
 
 def test_model_moe_ffn_follows_the_checkpoint_math():

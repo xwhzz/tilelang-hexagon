@@ -13,7 +13,7 @@ sys.path.insert(0, str(LLM))
 from engine.model.config import CONV, FULL, SLIDING, Config, MoE, is_lfm2  # noqa: E402
 from engine.model.reference import LazyWeights, Model  # noqa: E402
 from engine.model.tiny import tiny_lfm2_moe  # noqa: E402
-from engine.weights import bundle  # noqa: E402
+from engine.weights import bundle, moe  # noqa: E402
 from engine.weights.evaluate import BundleModel, StreamedBundleModel, quantize_int16  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
 from engine.weights.q4_layout import Q4Layout, row_scales, unpack_levels  # noqa: E402
@@ -389,9 +389,21 @@ def test_moe_bundle_from_lazy_checkpoint(moe_bundle, tmp_path):
     assert lazy.read_bytes() == Path(path).read_bytes()
 
 
+def device_logits(row, gate):
+    """fp32 router logits [experts] as the decode kernel sums them: from zero,
+    lane j of an expert adds the products of columns j, j + 32, ... in turn,
+    then the lanes add pairwise."""
+    lanes = torch.zeros(gate.shape[0], 32)
+    for c in range(0, gate.shape[1], 32):
+        lanes = lanes + gate[:, c : c + 32] * row[c : c + 32]
+    while lanes.shape[1] > 1:
+        lanes = lanes[:, 0::2] + lanes[:, 1::2]
+    return lanes[:, 0]
+
+
 def decode_moe(w, c, layer, x, residual, slices):
     """The decode kernel's MoE layer, one token (a row) at a time: fp32 router
-    logits; the sigmoid in fp64, rounded to fp32; the bias for the choice;
+    logits in the kernel's order; the sigmoid in fp64, rounded to fp32; the bias for the choice;
     top-k by score with the lower index on ties; weights s / (sum s + 1e-6);
     int16 input and hidden vectors; w2 one K-slice at a time; and the
     residual plus the weighted expert outputs summed best first."""
@@ -404,7 +416,7 @@ def decode_moe(w, c, layer, x, residual, slices):
     out = residual.clone()
     for t in range(len(x)):
         row = x[t : t + 1]
-        s = (1 / (1 + torch.exp(-(row @ w[f + "gate.weight"].t()).double()))).float()[0]
+        s = (1 / (1 + torch.exp(-device_logits(row[0], w[f + "gate.weight"]).double()))).float()
         choice = (s + w[f + "expert_bias"]).tolist()
         chosen = sorted(range(m.experts), key=lambda e: (-choice[e], e))[: m.top_k]
         total = s[chosen[0]]
@@ -436,6 +448,33 @@ def test_moe_device_arithmetic_matches_per_token(moe_bundle):
         # which can move a hidden value to the next int16 step.
         torch.testing.assert_close(model._add_ffn(layer, x, residual), want, rtol=0, atol=1e-4)
         torch.testing.assert_close(model._moe(layer, x), want - residual, rtol=0, atol=1e-4)
+
+
+def test_moe_decode_routes_as_the_device(tmp_path):
+    """BundleModel and StreamedBundleModel route a MoE layer as the decode
+    kernels do, bit for bit (weights.moe, which the simulator tests check
+    against the kernels), including the lower expert first where two experts
+    score alike."""
+    c, w = tiny_lfm2_moe()
+    first = c.moe_layers[0]
+    p = f"model.layers.{first}.feed_forward."
+    # Experts 2 and 3 have equal scores for every token, above the others'.
+    w[p + "gate.weight"][3] = w[p + "gate.weight"][2]
+    w[p + "expert_bias"][2:4] = 2.0
+    path = str(tmp_path / "ties.bundle")
+    bundle.write(path, c.to_dict(), *build_tensors(c, w))
+    eager, streamed = BundleModel(path), StreamedBundleModel(path)
+    torch.manual_seed(4)
+    x = torch.randn(32, c.dim)
+    for layer in c.moe_layers:
+        f = f"model.layers.{layer}.feed_forward."
+        logits = moe.router_logits(x.numpy(), w[f + "gate.weight"].numpy())
+        sel, wts, _ = moe.route(moe.sigmoid(logits), w[f + "expert_bias"].numpy(), c.moe.top_k)
+        for model in (eager, streamed._for_layer(layer)):
+            experts, weights = model._route(layer, x)
+            assert torch.equal(experts, torch.from_numpy(sel)) and torch.equal(weights, torch.from_numpy(wts))
+        if layer == first:
+            assert torch.equal(experts[:, :2], torch.tensor([[2, 3]] * len(x))) and torch.equal(weights[:, 0], weights[:, 1])
 
 
 def test_moe_streamed_bundle_matches_bundle_model(moe_bundle):
