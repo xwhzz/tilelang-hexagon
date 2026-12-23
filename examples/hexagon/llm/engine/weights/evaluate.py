@@ -6,13 +6,11 @@ from copy import copy
 import math
 
 import torch
-from tilelang.hexagon.intrinsics.panel import unpack_panel
 
 from ..model.config import Config
 from ..model.reference import Model, rms_norm
-from ..model.windows import token_windows
 from . import bundle
-from .q4_layout import row_scales
+from .q4_layout import Q4Layout, dequantize, row_scales, unpack_levels
 from .w8a8 import SIGMOID_MIN_INPUT, backend_half_tables, projection_kinds, quantize_rows, requantize_block, validate_q4
 
 
@@ -63,9 +61,8 @@ class PrefillProjection:
             else:
                 if self.packed_q4:
                     raw, groups = self.packed_q4
-                    w = unpack_panel(raw[i], w.shape, 4, True)
-                    scales = groups[i]
-                weight = (w.reshape(*scales.shape, -1).float() * scales.float().unsqueeze(-1)).reshape_as(w)
+                    w, scales = unpack_levels(raw[i], 4), groups[i]
+                weight = dequantize(w, scales).reshape_as(w)
                 # FP16 HMX stores a binary16 output tile before the FP32 epilogue.
                 part = a @ weight.t() if decode else (a.half().float() @ weight.half().float().t()).half().float()
             y = part if y is None else y + part
@@ -74,25 +71,21 @@ class PrefillProjection:
 
 def _prefill_weights(path, header, name, integer, narrow=False, layer=None):
     """Unpack a bounded number of rows at a time, including the large tied head."""
-    info = header["quant"][name]
-    layers, slices, rows, width = header["tensors"][name]["shape"]
-    bits = info["bits"]
+    layout = Q4Layout.of(header, name)
+    _, slices, rows, width = layout.shape
     # Select a layer before transposing group scales or expanding any codes.
-    raw = bundle.map_tensor(path, header, name).reshape(layers, slices, rows, -1)
+    raw = layout.row_bytes(bundle.map_tensor(path, header, name))
     scales = bundle.map_tensor(path, header, name + ".scale")
     if layer is not None:
         raw, scales = raw[layer : layer + 1], scales[layer : layer + 1]
-        layers = 1
     scales = row_scales(scales)
     result = []
-    for l in range(layers):
+    for l in range(len(raw)):
         codes = torch.empty((slices, rows, width), dtype=torch.int8)
         sw = torch.empty((slices, rows)) if integer else scales[l]
         shifts = torch.empty((slices, rows), dtype=torch.int32) if integer and narrow else None
-        for i in range(slices):
-            for j in range(0, rows, 1024):
-                span = slice(j, min(j + 1024, rows))
-                q = unpack_panel(raw[l, i, span], (span.stop - j, width), bits, True).to(torch.int8)
+        for span, block in layout.expand(raw[l]):
+            for i, q in enumerate(block):
                 if integer:
                     qw, scale = requantize_block(q.numpy(), scales[l, i, span].numpy(), token_batch=narrow)
                     q = torch.from_numpy(qw)
@@ -102,7 +95,7 @@ def _prefill_weights(path, header, name, integer, narrow=False, layer=None):
                         shifts[i, span] = (torch.frexp(bound.double()).exponent - 15).clamp_min(0)
                 codes[i, span] = q
         if name == "head":
-            result.append(codes[0].float() * sw[0].float())
+            result.append(dequantize(codes[0], sw[0]).flatten(-2))
         else:
             result.append(PrefillProjection(codes, sw, name, (raw[l], scales[l]) if integer else None, shifts))
     return result
@@ -164,29 +157,16 @@ class StreamedBundleModel(_DecodeModel):
         return self._tensor("embed")[tokens].float() * self._tensor("embed.scale")[tokens, None]
 
     def _projection(self, name, layer, rows=None):
-        """Expand panels a row block at a time. Keeping levels in int8 here
-        avoids an int64 temporary for every weight at every decode step."""
-        info = self.header["quant"][name]
-        bits, group = info["bits"], info["group"]
-        layers, slices, n, width = self.header["tensors"][name]["shape"]
-        raw = self._tensor(name).view(torch.int8).view(layers, slices, n, -1)[layer]
+        """Expand panels a span of rows at a time. Keeping levels in int8
+        here avoids an int64 temporary for every weight at every decode step."""
+        layout = Q4Layout.of(self.header, name)
+        raw = layout.row_bytes(self._tensor(name))[layer]
         scales = row_scales(self._tensor(name + ".scale")[layer])
-        start, end = (0, n) if rows is None else (rows.start, rows.stop)
-        weight = torch.empty(end - start, slices, width)
-        lane = 32 // bits
-        for first in range(start, end, 1024):
-            stop = min(first + 1024, n)
-            count = min(stop, end) - first
-            p = raw[:, first:stop]
-            if bits == 4:
-                # Sign-extend each nibble, low first. A panel is 32 rows
-                # with one 32-bit lane of each row at each column block.
-                p = torch.stack(((p << 4) >> 4, p >> 4), dim=-1)
-            panels = p.reshape(slices, -1, width // lane, 32, lane).transpose(2, 3)
-            codes = panels.reshape(slices, stop - first, width)[:, :count]
-            groups = codes.reshape(slices, count, width // group, group)
-            out = weight[first - start : first - start + count].transpose(0, 1)
-            torch.mul(groups, scales[:, first : first + count, :, None].float(), out=out.view_as(groups))
+        start, end = (0, layout.rows) if rows is None else (rows.start, rows.stop)
+        weight = torch.empty(end - start, layout.slices, layout.width)
+        for span, codes in layout.expand(raw, start, end):
+            out = weight[span.start - start : span.stop - start].transpose(0, 1)
+            dequantize(codes, scales[:, span], out)
         return weight.flatten(1)
 
     def _for_layer(self, layer):
@@ -215,13 +195,11 @@ class BundleModel(_DecodeModel):
         def dequant(name):
             if self.prefill_int8 is not None:
                 return _prefill_weights(path, header, name, name in self.prefill_int8, narrow=token_batch)
-            t = header["tensors"][name]
-            qinfo = header["quant"][name]
-            L, S, N, C = t["shape"]
-            codes = unpack_panel(bundle.read_tensor(path, header, name), t["shape"], qinfo["bits"], True).float()
-            s = bundle.read_tensor(path, header, name + ".scale").float()  # [L, S, nb, C / group, block]
-            s = row_scales(s).repeat_interleave(qinfo["group"], -1)
-            return (codes * s).transpose(1, 2).reshape(L, N, S * C)
+            layout = Q4Layout.of(header, name)
+            L, S, N, C = layout.shape
+            codes = unpack_levels(layout.row_bytes(bundle.read_tensor(path, header, name)), layout.bits)
+            scales = row_scales(bundle.read_tensor(path, header, name + ".scale"))  # [L, S, N, C / group]
+            return dequantize(codes, scales).reshape(L, S, N, C).transpose(1, 2).reshape(L, N, S * C)
 
         matrices = {name: dequant(name) for name in header["quant"]}
 
@@ -388,10 +366,9 @@ class StreamedW8A8Model(BundleModel):
         return block
 
 
-def perplexity(model: Model, ids: torch.Tensor, bos: int | None, nwin: int) -> float:
-    """Score positions 1..1023 of each window. Position zero is BOS when
-    the tokenizer adds one, otherwise the first token of the text."""
-    windows = list(token_windows(ids, bos, nwin))
+def perplexity(model: Model, windows: list) -> float:
+    """Score positions 1..1023 of each window (``text_windows``). Position
+    zero is BOS when the bundle has one, otherwise the first token of the text."""
     nll, count = 0.0, 0
     hidden = model.layer_major(windows)
     for x, h in zip(windows, hidden):

@@ -8,7 +8,7 @@ import pytest
 
 LFM = Path(__file__).resolve().parents[3] / "examples/hexagon/llm"
 sys.path.insert(0, str(LFM))
-from llm_test_utils import tiny_bundle as tiny_bundle  # noqa: E402
+from llm_test_utils import tiny_bundle as tiny_bundle, word_tokenizer  # noqa: E402
 
 
 @pytest.mark.parametrize("opt_in", [False, True])
@@ -93,14 +93,44 @@ def test_cli_w8a8_flags_exclude_each_other(monkeypatch, script, capsys):
     assert "not allowed with argument" in capsys.readouterr().err
 
 
-def test_ppl_still_scores_with_the_decode(monkeypatch, tmp_path):
+def _ppl_argv(directory, bundle_path, words):
+    """ppl.py's arguments for a text of `words` tokens."""
+    word_tokenizer(directory, 8)
+    corpus = directory / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 8}" for i in range(words)))
+    return ["ppl.py", bundle_path, "device", str(directory), "--text", str(corpus)]
+
+
+def test_ppl_still_scores_with_the_decode(monkeypatch, tmp_path, capsys, tiny_bundle):
+    import ppl
+    from engine.model.windows import text_windows
+
+    # The tiny LFM2 has a BOS, so 2046 text tokens fill two windows.
+    argv = _ppl_argv(tmp_path, tiny_bundle[-1], 2046)
+    scored, options = [], {}
+
+    def decoder(*args, **kwargs):
+        options.update(kwargs)
+        return SimpleNamespace(score=lambda tokens: scored.append(tokens) or [0.0] * (len(tokens) - 1), close=lambda: None)
+
+    monkeypatch.setattr(ppl, "Decoder", decoder)
+    monkeypatch.setattr(sys, "argv", argv)
+    ppl.main()
+    # Perplexity is the decode's, every token forced: no prefill, so no W8A8.
+    assert options == {"prefill_rows": None}
+    # The windows that quantize.py --eval scores on the host.
+    assert scored == [x.tolist() for x in text_windows(tmp_path, argv[-1], 1, 40)] and len(scored) == 2
+    assert "ppl on the device: 1.0000 over 2046 tokens" in capsys.readouterr().out
+
+
+def test_ppl_checks_the_text_before_the_decoder(monkeypatch, tmp_path, capsys, tiny_bundle):
     import ppl
 
-    corpus = tmp_path / "corpus.txt"
-    corpus.write_text("text")
-    kwargs = _decoder_kwargs(monkeypatch, ppl, ["ppl.py", "host", "device", "checkpoint", "--text", str(corpus)])
-    # Perplexity is the decode's, every token forced: no prefill, so no W8A8.
-    assert kwargs == {"prefill_rows": None}
+    monkeypatch.setattr(ppl, "Decoder", lambda *a, **kw: pytest.fail("opened decoder"))
+    monkeypatch.setattr(sys, "argv", _ppl_argv(tmp_path, tiny_bundle[-1], 1022))
+    with pytest.raises(SystemExit):
+        ppl.main()
+    assert "--text needs at least 1023 tokens for a perplexity window" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

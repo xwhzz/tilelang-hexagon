@@ -100,6 +100,48 @@ def test_streamed_lfm2_bundle(tiny_bundle, tmp_path):
     assert StreamedBundleModel(streamed).generate(ids, 3) == BundleModel(path).generate(ids, 3)
 
 
+@pytest.mark.parametrize("bits,slices,group,block", [(4, 3, 64, 128), (8, 1, 256, 64)])
+def test_q4_layout_round_trip(tmp_path, bits, slices, group, block):
+    from engine.weights.q4_layout import SPAN, Q4Layout, dequantize, row_scales, unpack_levels
+
+    # Two layers of whole blocks, more than one span of rows, and 256-column
+    # slices: an int4 projection, or an int8 head with one scale per row.
+    rows, width = 17 * 128, 256
+    layout = Q4Layout(2, slices, rows, width, bits, group, block)
+    half = 2 ** (bits - 1)
+    torch.manual_seed(bits)
+    levels = torch.randint(-half, half, (2, rows, slices * width), dtype=torch.int8)
+    scales = torch.rand(2, rows, slices * width // group).half()
+    tensors = {
+        "w": (lambda: map(layout.pack, levels), f"int{bits}", layout.shape, "panel"),
+        "w.scale": (lambda: map(layout.pack_scales, scales), "float16", layout.scale_shape, "row_major"),
+    }
+    path = tmp_path / "layout.bundle"
+    header = bundle.write(path, {}, tensors, {"w": layout.quant})
+    assert Q4Layout.of(header, "w") == layout
+    raw, stored = bundle.read_tensor(path, header, "w"), bundle.read_tensor(path, header, "w.scale")
+
+    # Codes [layer, slice, row, column] in the panel layout, and the scale
+    # [l, s, n // block, c // group, n % block] of column s * width + c of row n.
+    by_slice = levels.view(2, rows, slices, width).transpose(1, 2)
+    assert torch.equal(unpack_panel(raw, layout.shape, bits, True), by_slice.long())
+    for l, s, n, c in ((0, 0, 0, 0), (1, slices - 1, rows - 1, width - 1), (1, slices // 2, 300, 100)):
+        assert stored[l, s, n // block, c // group, n % block] == scales[l, n, (s * width + c) // group]
+    assert torch.equal(unpack_levels(layout.row_bytes(raw), bits), by_slice)
+    assert torch.equal(row_scales(stored), scales.view(2, rows, slices, -1).transpose(1, 2))
+    expanded = by_slice.float() * row_scales(stored).float().repeat_interleave(group, -1)
+    assert torch.equal(dequantize(by_slice, row_scales(stored)).flatten(-2), expanded)
+
+    # Expansions that start on a panel and may end inside one.
+    for start, stop in ((0, None), (32, rows - 5), (SPAN, SPAN + 33)):
+        spans = []
+        for span, block_levels in layout.expand(layout.row_bytes(raw)[1], start, stop):
+            assert torch.equal(block_levels, by_slice[1, :, span])
+            spans.append(span)
+        assert spans[0].start == start and spans[-1].stop == (rows if stop is None else stop)
+        assert all(span.stop - span.start <= SPAN for span in spans) and all(a.stop == b.start for a, b in zip(spans, spans[1:]))
+
+
 def test_qwen3_8b_bundle_shapes():
     # Only the norms are read before writing the first chunk.
     c = Config(vocab=151936, dim=4096, ff=12288, heads=32, kv_heads=8, head_dim=128, layer_types=(FULL,) * 36, bos=None, tied=False)

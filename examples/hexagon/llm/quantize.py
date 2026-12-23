@@ -39,7 +39,7 @@ import torch
 
 from engine.model.config import Config
 from engine.model.reference import LazyWeights
-from engine.model.windows import tokenize
+from engine.model.windows import text_windows
 from engine.weights import bundle
 from engine.weights.evaluate import BundleModel, StreamedBundleModel, StreamedW8A8Model, perplexity
 from engine.weights.gptq import _Q4Store, calibrate
@@ -85,9 +85,10 @@ def main():
                 q.close()
         print(f"wrote {args.out}: {os.path.getsize(args.out) / 1e6:.0f} MB")
     if args.eval:
-        ids = tokenize(args.model, args.text or _wikitext("test"))
+        config = Config.from_dict(bundle.read_header(args.eval)["config"])
+        windows = text_windows(args.model, args.text or _wikitext("test"), config.bos, args.windows)
         if args.prefill or args.w8a8:
-            if Config.from_dict(bundle.read_header(args.eval)["config"]).model_type == "qwen3":
+            if config.model_type == "qwen3":
                 if args.prefill:
                     p.error("Qwen3 supports --w8a8 or streamed decode evaluation")
                 model = StreamedW8A8Model(args.eval, arch=args.arch)
@@ -95,7 +96,7 @@ def main():
                 model = BundleModel(args.eval, prefill_int8=frozenset(), token_batch=args.w8a8, arch=args.arch)
         else:
             model = StreamedBundleModel(args.eval)
-        print(f"{args.eval}: WikiText-2 ppl {perplexity(model, ids, model.c.bos, args.windows):.4f}")
+        print(f"{args.eval}: WikiText-2 ppl {perplexity(model, windows):.4f}")
 
 
 def _wikitext(split: str) -> str:

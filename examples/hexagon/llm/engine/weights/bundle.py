@@ -14,7 +14,8 @@ Tensors stack layers along a leading dimension. Two writers fill it:
   of a slice are contiguous, and fp16 scales per group of ``group`` columns,
   blocked by ``block`` rows to stream with them: scale ``[l, s, n // block,
   c // group, n % block]`` weighs column s * SLICE + c of row n, as
-  ``T.gemm_blockscaled`` reads them.
+  ``T.gemm_blockscaled`` reads them. ``q4_layout.Q4Layout`` packs and
+  expands this layout.
 - ``convert.py``, LFM2 or LFM3 in fp16: a projection is the HMX weight
   operand [L, K, N] in Crouton tiles (layout ``hmx_weight``).
 

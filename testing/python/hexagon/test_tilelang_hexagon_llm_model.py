@@ -163,6 +163,8 @@ def test_token_windows(bos):
 
 @pytest.mark.parametrize("bos", [None, 1])
 def test_perplexity_windows(bos):
+    from engine.model.windows import token_windows
+
     c = Config(vocab=32, dim=16, ff=32, layer_types=(CONV,), bos=bos)
     model = Model(c, random_weights(c))
     ids = torch.randint(c.vocab, (2050,))
@@ -171,7 +173,25 @@ def test_perplexity_windows(bos):
         x = ids[i * 1024 : (i + 1) * 1024] if bos is None else torch.cat([torch.tensor([bos]), ids[i * 1023 : (i + 1) * 1023]])
         h = model.run(x, model.new_state())
         nll += torch.nn.functional.cross_entropy(model.logits(h[:-1]), x[1:], reduction="sum").item()
-    assert perplexity(model, ids, bos, 2) == math.exp(nll / 2046)
+    assert perplexity(model, list(token_windows(ids, bos, 3))) == math.exp(nll / 2046)
+
+
+@pytest.mark.parametrize("bos", [None, 1])
+def test_text_windows(tmp_path, bos):
+    # Host and device perplexity tokenize the text without its special BOS
+    # and put the bundle's own first, if any.
+    from engine.model.windows import text_windows
+    from llm_test_utils import word_tokenizer
+
+    word_tokenizer(tmp_path, 8)
+    ids = [i * 5 % 8 for i in range(2100)]
+    text = tmp_path / "text.txt"
+    text.write_text(" ".join(f"w{i}" for i in ids))
+    prefix = [] if bos is None else [bos]
+    step = 1024 - len(prefix)
+    windows = text_windows(tmp_path, text, bos, 3)
+    assert [x.tolist() for x in windows] == [prefix + ids[i * step : (i + 1) * step] for i in range(2)]
+    assert [x.tolist() for x in text_windows(tmp_path, text, bos, 1)] == [windows[0].tolist()]
 
 
 def test_reference_decodes_past_the_window():

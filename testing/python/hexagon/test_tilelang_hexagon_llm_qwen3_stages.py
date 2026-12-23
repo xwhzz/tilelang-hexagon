@@ -13,6 +13,7 @@ from tilelang.engine.lower import extrac_params
 from tilelang.hexagon.runtime import session as runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
+from engine.model import windows  # noqa: E402
 from engine.model.config import Config  # noqa: E402
 from engine.weights import bundle  # noqa: E402
 from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
@@ -20,6 +21,7 @@ from engine.runtime import stages  # noqa: E402
 from engine.runtime.decoder import Decoder  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
 from engine.weights.tiny_q4 import tiny_qwen3  # noqa: E402
+from llm_test_utils import word_tokenizer  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -762,19 +764,18 @@ def test_invalid_generate_arguments(model, no_build, monkeypatch, capsys):
 def test_ppl_rejects_unsupported_options(model, no_build, monkeypatch, tmp_path, capsys):
     import ppl
 
+    # Without a BOS, 1023 text tokens are one short of a window.
+    word_tokenizer(tmp_path, 8)
     corpus = tmp_path / "corpus.txt"
-    corpus.write_text("test")
-    text = Mock()
-    text.encode.return_value = list(range(1023))
-    monkeypatch.setattr(ppl, "Text", lambda _: text)
+    corpus.write_text(" ".join(["w1"] * 1023))
     for options, message in [(["--overlap"], "forced decode"), (["--max-pos", "512"], "--max-pos"), ([], "--text needs at least 1024")]:
-        monkeypatch.setattr(sys, "argv", ["ppl", model, "device", "ckpt", "--text", str(corpus), *options])
+        monkeypatch.setattr(sys, "argv", ["ppl", model, "device", str(tmp_path), "--text", str(corpus), *options])
         with pytest.raises(SystemExit) as exc:
             ppl.main()
         assert exc.value.code == 2 and message in capsys.readouterr().err
 
 
-def test_qwen3_cli(monkeypatch, tmp_path, capsys):
+def test_qwen3_cli(model, monkeypatch, tmp_path, capsys):
     import bench
     import generate
     import ppl
@@ -831,15 +832,15 @@ def test_qwen3_cli(monkeypatch, tmp_path, capsys):
 
     corpus = tmp_path / "text"
     corpus.write_text("two windows")
-    text.encode.return_value = list(range(2048))
+    monkeypatch.setattr(windows, "tokenize", lambda *_: torch.arange(2048))
     decoder.score.return_value = [-1.0] * 1023
     monkeypatch.setattr(ppl, "Decoder", make)
-    monkeypatch.setattr(ppl, "Text", lambda _: text)
-    monkeypatch.setattr(sys, "argv", ["ppl", "host", "device", "ckpt", "--text", str(corpus), "--processes", "2"])
+    # The windows take the BOS of the host bundle's header: none for Qwen3.
+    monkeypatch.setattr(sys, "argv", ["ppl", model, "device", "ckpt", "--text", str(corpus), "--processes", "2"])
     ppl.main()
     assert make.call_args.kwargs == {"prefill_rows": None, "processes": 2}
     assert [call.args[0] for call in decoder.score.call_args_list] == [list(range(1024)), list(range(1024, 2048))]
-    monkeypatch.setattr(sys, "argv", ["ppl", "host", "device", "ckpt", "--text", str(corpus), "--streamed-kv"])
+    monkeypatch.setattr(sys, "argv", ["ppl", model, "device", "ckpt", "--text", str(corpus), "--streamed-kv"])
     ppl.main()
     assert make.call_args.kwargs == {"prefill_rows": None, "streamed_kv": True}
 

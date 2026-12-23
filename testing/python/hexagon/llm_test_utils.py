@@ -54,6 +54,19 @@ def tiny_bundle(tmp_path_factory):
     return c, w, q, path
 
 
+def word_tokenizer(directory, words: int) -> None:
+    """tokenizer.json in `directory` for the words w0, w1, ... with ids 0, 1,
+    .... Its special BOS <s> comes only with the special tokens."""
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+
+    vocab = {f"w{i}": i for i in range(words)}
+    tokenizer = Tokenizer(models.WordLevel({**vocab, "<s>": words}, unk_token="w0"))
+    tokenizer.add_special_tokens(["<s>"])
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.post_processor = processors.TemplateProcessing(single="<s> $A", special_tokens=[("<s>", words)])
+    tokenizer.save(str(directory / "tokenizer.json"))
+
+
 @pytest.fixture(scope="module")
 def fp16_bundle(tmp_path_factory):
     """The fp16 bundle of the tiny LFM2 or LFM3 (`fp16_bundle(model)`), written

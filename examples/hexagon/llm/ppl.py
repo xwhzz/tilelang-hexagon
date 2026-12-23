@@ -12,13 +12,12 @@ The checkpoint directory needs only the tokenizer's files.
 import argparse
 import math
 import time
-from pathlib import Path
 
 from engine.weights import bundle
 from engine.runtime.decoder import Decoder
 from engine.runtime.cli import add_placement_arguments, placement_options
-from engine.model.text import Text
-from engine.model.windows import WINDOW, text_tokens, token_windows
+from engine.model.config import Config
+from engine.model.windows import WINDOW, text_tokens, text_windows
 
 
 def main():
@@ -36,15 +35,13 @@ def main():
         p.error("--windows must be positive")
     if args.max_pos is not None and args.max_pos < WINDOW:
         p.error("--max-pos must be at least 1024 for a perplexity window")
-    text = Text(args.checkpoint)
-    ids = text.encode(Path(args.text).read_text())
-    # A BOS can fill exactly one missing position. Check before constructing
-    # a Decoder even when the input is only just short of a complete window.
-    if len(ids) < WINDOW:
-        bos = bundle.read_header(args.bundle)["config"].get("bos", 1)
-        required = text_tokens(bos)
-        if len(ids) < required:
-            p.error(f"--text needs at least {required} tokens for a perplexity window")
+    # The windows quantize.py --eval scores on the host. Check them before
+    # constructing a Decoder: a BOS takes one position of each window.
+    bos = Config.from_dict(bundle.read_header(args.bundle)["config"]).bos
+    try:
+        windows = text_windows(args.checkpoint, args.text, bos, args.windows)
+    except ValueError:
+        p.error(f"--text needs at least {text_tokens(bos)} tokens for a perplexity window")
     try:
         decoder = Decoder(args.bundle, args.device_bundle, prefill_rows=None, **placement_options(args))
     except ValueError as error:
@@ -52,8 +49,8 @@ def main():
     nll, count = 0.0, 0
     t0 = time.time()
     try:
-        for i, tokens in enumerate(token_windows(ids, decoder.c.bos, args.windows)):
-            scores = decoder.score(tokens)
+        for i, tokens in enumerate(windows):
+            scores = decoder.score(tokens.tolist())
             nll -= sum(scores)
             count += len(scores)
             print(f"window {i + 1}: ppl {math.exp(nll / count):.4f} ({time.time() - t0:.0f} s)", flush=True)
