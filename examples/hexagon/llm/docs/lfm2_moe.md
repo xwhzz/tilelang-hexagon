@@ -55,4 +55,11 @@ when a token selects them, so a decode step reads 4 experts per layer.
 
 `perplexity` in [`engine/weights/evaluate.py`](../engine/weights/evaluate.py)
 scores the WikiText-2 windows of `quantize.py --eval` with this model, one
-layer at a time.
+layer at a time. Over 16 windows of 1024 tokens (BOS and 1023 tokens of the
+text), the reference scores **15.5202** on the bf16 checkpoint. LFM2-1.2B
+scores 16.2385 on the same windows ([fp16](lfm2.md#token-batch-w8a8-prefill)).
+
+On an 8-core laptop CPU with three threads and a 2 GB memory limit, the 16
+windows took 18 minutes at 1.1 GB peak RSS. A decode step took about 12 s,
+spent mostly mapping and widening the 2.9 GB of bf16 weights it reads, so
+the host reference is for checking, not for chat.
