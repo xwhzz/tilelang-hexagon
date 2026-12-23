@@ -120,11 +120,11 @@ def _write_model(path, wide):
     return c, bundle.write(path, c.to_dict(), tensors, quant)
 
 
-# The device routes a MoE token like the NumPy model (engine/weights/moe.py)
-# except at near ties. Its accurate sigmoid is within about 1e-6 of the
-# model's (7.9e-7 on v79, docs/hexagon_dsl_kernels.md) and its router sums
-# round differently, so two experts whose scores (sigmoid plus bias) lie
-# closer than this may trade places.
+# From the same logits the device routes a MoE token exactly as the NumPy
+# model (engine/weights/moe.py) does. Logits from another arithmetic, such as
+# a whole model's hidden state on the host, differ by their rounding, and the
+# HVX sigmoid (route's exact=False) by about 1e-6, so two experts whose scores
+# (sigmoid plus bias) lie closer than this may then trade places.
 ROUTE_TIE = 4e-6
 
 

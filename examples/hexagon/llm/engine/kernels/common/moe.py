@@ -9,7 +9,9 @@ from the same data, so they exchange nothing:
   expert keeps 32 running lanes over the columns and reduces them once: in
   hexagon-sim that takes 14.3k cycles on v79 and 17.6k on v73 at D = 2048,
   against 24.5k or more for a reduction per 128 columns on either;
-- the accurate fp32 sigmoid of each logit, plus the expert's fp32 bias;
+- the sigmoid of each logit in fp64, rounded to fp32, which is
+  weights.moe.sigmoid bit for bit, so that a host reference using it routes
+  as the device does. Then the expert's fp32 bias;
 - the top k by repeated maxima, the lowest expert first among equal scores;
 - the weights, each selected sigmoid over their sum plus 1e-6.
 
@@ -41,8 +43,8 @@ from .q4 import DEPTH
 from .stream import Phase, Projection, Stream, gemv_block, quantize
 
 LANES = 32  # fp32 lanes of an HVX register: the router's columns a step
-# The accurate sigmoid, also under tl.enable_fast_math, which turns T.sigmoid
-# into the fast one.
+# The accurate HVX sigmoid (route's exact=False), also under
+# tl.enable_fast_math, which turns T.sigmoid into the fast one.
 _SIGMOID = tvm.ir.Op.get("tl.hexagon_sigmoid")
 _MASKED = -3.0e38  # a selected expert's score, below every other
 _NOT_BEST = 3.0e38  # above every expert index
@@ -69,13 +71,26 @@ def _sum(values):
 
 
 @T.macro
-def route(logit, bias, s, score, idx, best, besti, sel, wts, E: int, top_k: int):
+def route(logit, bias, s, score, idx, best, besti, sel, wts, E: int, top_k: int, exact: bool = True):
     """The experts sel[0 : top_k], best first, and their weights wts, from the
     fp32 logits logit(j) and biases bias(j) of the E experts: s = sigmoid,
     the top k of s + bias, then s[sel] / (sum of s[sel] + 1e-6). s, score
-    and idx are [1, E] and best, besti [1] fragments; sel and wts are local."""
-    for j in T.Parallel(E):
-        s[0, j] = T.call_intrin("float32", _SIGMOID, logit(j))
+    and idx are [1, E] and best, besti [1] fragments; sel and wts are local.
+
+    `exact` takes the sigmoid in fp64, rounded to fp32: weights.moe.sigmoid
+    bit for bit. Otherwise it is the accurate HVX sigmoid, within about 1e-6
+    of that, so near ties can break unlike the host's. Fast math changes
+    neither."""
+    if exact:
+        # A libm exp a logit. In hexagon-sim that adds about 9k cycles a
+        # route (4.4 us) to the HVX sigmoid's; the decode's router path, about
+        # 13 us then, still ends under the ~27 us of DMA that the dense stream
+        # keeps in flight across it.
+        for j in T.serial(E):
+            s[0, j] = T.Cast("float32", T.float64(1) / (T.float64(1) + T.exp(-T.Cast("float64", logit(j)))))
+    else:
+        for j in T.Parallel(E):
+            s[0, j] = T.call_intrin("float32", _SIGMOID, logit(j))
     for j in T.Parallel(E):
         score[0, j] = s[0, j] + bias(j)
     for k in T.unroll(top_k):

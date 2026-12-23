@@ -15,10 +15,11 @@ outcome, and in the order of its sums:
   (``experts_ffn``).
 
 A projection is the exact sum of its products, rounded once to fp32. The
-device's fp32 accumulation differs from it by a few ulps. The sigmoid is the
-rounded exact one; the device's accurate HVX sigmoid is within about 1e-6 of
-it, so the device can route differently where two experts' scores are that
-close (``route`` reproduces the device exactly from the device's own scores).
+device's fp32 accumulation differs from it by a few ulps. The sigmoid is
+fp64 rounded to fp32, as the device routes by default, so the routes are the
+device's bit for bit wherever the logits are. (The device's HVX sigmoid, its
+other choice, is within about 1e-6 of it; ``route`` reproduces the device
+exactly from the device's own scores.)
 """
 
 from __future__ import annotations
