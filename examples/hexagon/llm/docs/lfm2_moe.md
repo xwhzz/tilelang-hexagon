@@ -102,3 +102,26 @@ decode kernel:
   multiplies w2 one K-slice at a time;
 - the weighted expert outputs are summed best first and then added to the
   residual.
+
+The RTN bundle is 4.63 GB. Packing took 4 minutes 19 seconds at 0.65 GB
+peak RSS, and scoring a window with the decode arithmetic takes about 75 s
+on the host. 41,280 scales of `moe.w13` (0.05 %) are 0, for weight groups
+that are all zero, so its quant entry records `normal_scales: false`.
+
+WikiText-2 perplexity over 40 windows of 1024 tokens:
+
+| | ppl |
+|---|---:|
+| bf16 checkpoint, host reference | 17.6940 |
+| RTN Q4 bundle, decode arithmetic (`quantize.py --eval`) | 16.6987 |
+
+The bundle scores below the checkpoint because LFM2-8B-A1B is overconfident
+on this text, not because rounding helps.
+- Its bf16 logits do best divided by 1.2, with 10 % lower perplexity over
+  the first 4 windows. LFM2-1.2B's do best as they are.
+- Rounding noise softens the predictions. It costs 0.11 nats a token where
+  the checkpoint is right (NLL below 2), and saves 0.36 to 1.0 where it is
+  confidently wrong (NLL above 5).
+
+Compare quantizations of this model with each other, window by window,
+rather than with bf16.
