@@ -239,9 +239,9 @@ Set `H` and `MODEL` as above and `D` to the bundle's path on the board.
         --prompt "Explain why the sky looks blue during the day in two short paragraphs."
     python ppl.py "$H" "$D" "$MODEL" --domains 3,4 --text wikitext2_test.txt --windows 4
 
-## Decode measurements
+## Measurements
 
-These measurements use the RTN bundle at 4096 positions. Each `tg128` figure is one `bench.py` run.
+These measurements use the RTN bundle at 4096 positions. Each `ppN` and `tg128` figure is one `bench.py` run.
 
 | Placement | Device | tg128 (t/s) |
 |---|---|---:|
@@ -255,6 +255,20 @@ These measurements use the RTN bundle at 4096 positions. Each `tg128` figure is 
 - **llama.cpp** is build `15fcfc7`, measured with `llama-bench -n 128 -r 5`, using its integer HMX matmuls (`GGML_HEXAGON_MM_SELECT=3`). Its runs read `LiquidAI/LFM2-8B-A1B-GGUF`'s `LFM2-8B-A1B-Q4_0.gguf`.
 - **Greedy decode.** For the prompt above, through forced decode, the 32 reply tokens on the phone (layer split) and on the board equal the host's `StreamedBundleModel` greedy tokens. They match at every step when the host is teacher-forced with the device's tokens.
 - **Perplexity.** On 4 WikiText-2 windows through forced decode, the phone scores 16.2159 and the board 16.2278, against 16.2308 for the host's decode arithmetic.
+
+Prefill with the W8A8 kernel: `pp512` runs one 512-row batch, and `pp1024` one 1024-row batch.
+
+| Placement | Device | pp512 (t/s) | pp1024 (t/s) |
+|---|---|---:|---:|
+| Layer split, two processes on cDSP 3 | v79 phone | 2425 | 3482 |
+| Streamed weights, one process | v79 phone | 2458 | 3497 |
+| Layer split over cDSP 3 and 4 (`--domains 3,4`) | v73 board | 1480 | 2091 |
+| llama.cpp, official Q4_0 GGUF, two virtual sessions | v79 phone | 2071 | 2709 |
+| llama.cpp, official Q4_0 GGUF, one windowed session | v79 phone | 2118 | 2783 |
+
+- **Greedy decode after the prefill.** For the prompt above, the 32 reply tokens equal the host's on the phone (layer split) and on the board. The host runs the prefill's emulation for the prompt and the decode reference after it.
+- **Perplexity.** The prefill's host emulation scores 16.3176 on the same 4 windows, 0.5 % above the decode arithmetic. LFM2-1.2B's W8A8 prefill shows the same cost.
+- **Where the time goes.** This first version grids about 131 barriers per MoE layer at 512 rows, and routes in a long HVX pass. Both run below the expert GEMMs' rate.
 
 ## Decode kernel
 
