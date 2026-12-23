@@ -96,7 +96,9 @@ Each 4-bit tensor has fp16 scales per 64 columns, blocked by 128 rows, in
 [`engine/weights/evaluate.py`](../engine/weights/evaluate.py)) follows the
 decode kernel:
 
-- the router logits are fp32, from the normed vector;
+- the router logits are fp32 sums from the normed vector, in the decode
+  kernel's order (`engine/weights/moe.py`, which the simulator tests check
+  against the kernel);
 - the sigmoid is computed in fp64 and rounded to fp32;
 - each selected expert rounds its input and hidden vectors to int16 and
   multiplies w2 one K-slice at a time;
