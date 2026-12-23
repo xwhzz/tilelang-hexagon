@@ -16,10 +16,10 @@ wherever a rounding decides a discrete outcome, and in the order of its sums:
 
 A projection is the exact sum of its products, rounded once to fp32. The
 device's fp32 accumulation differs from it by a few ulps. The sigmoid is
-fp64 rounded to fp32, as the device routes by default, so the routes are the
-device's bit for bit wherever the logits are. (The device's HVX sigmoid, its
-other choice, is within about 1e-6 of it; ``route`` reproduces the device
-exactly from the device's own scores.)
+fp64 rounded to fp32, the closest to the exact one. The device's, the
+accurate HVX sigmoid, is within about 1e-6 of it, so from the same logits
+the routes are the device's except where two scores lie that close.
+``route`` reproduces the device exactly from the device's own scores.
 """
 
 from __future__ import annotations
@@ -79,13 +79,20 @@ def route(s: np.ndarray, bias: np.ndarray, top_k: int, norm_topk: bool = True, s
     s = np.asarray(s, np.float32)
     score = s + np.asarray(bias, np.float32)
     sel = np.argsort(-score, axis=-1, kind="stable")[..., :top_k]
-    wts = np.take_along_axis(s, sel, -1)
+    return sel, weights(s, sel, norm_topk, scaling), score
+
+
+def weights(s: np.ndarray, sel: np.ndarray, norm_topk: bool = True, scaling: float = 1.0) -> np.ndarray:
+    """The weights of the experts sel [..., k] by their sigmoid scores s
+    [..., E], fp32, as ``route`` weighs its selection: for the routes of
+    another arithmetic, such as the device's at a near tie."""
+    wts = np.take_along_axis(np.asarray(s, np.float32), sel, -1)
     if norm_topk:
         total = wts[..., 0]
-        for k in range(1, top_k):
+        for k in range(1, np.shape(sel)[-1]):
             total = total + wts[..., k]
         wts = wts / (total + EPS)[..., None]
-    return sel, wts * np.float32(scaling), score
+    return wts * np.float32(scaling)
 
 
 def quantize(v: np.ndarray) -> tuple:

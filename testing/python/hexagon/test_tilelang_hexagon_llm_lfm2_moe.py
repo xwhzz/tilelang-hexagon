@@ -402,8 +402,9 @@ def device_logits(row, gate):
 
 
 def decode_moe(w, c, layer, x, residual, slices):
-    """The decode kernel's MoE layer, one token (a row) at a time: fp32 router
-    logits in the kernel's order; the sigmoid in fp64, rounded to fp32; the bias for the choice;
+    """The decode reference's MoE layer, one token (a row) at a time: fp32 router
+    logits in the kernel's order; the sigmoid in fp64, rounded to fp32 (the
+    kernel's HVX sigmoid is within about 1e-6 of it); the bias for the choice;
     top-k by score with the lower index on ties; weights s / (sum s + 1e-6);
     int16 input and hidden vectors; w2 one K-slice at a time; and the
     residual plus the weighted expert outputs summed best first."""

@@ -140,8 +140,10 @@ class _DecodeModel(Model):
     def _route(self, layer, x):
         """The experts and weights [T, top_k] of the normed rows x [T, dim], as
         the decode kernels route (weights.moe): the router's fp32 sums in
-        their order, the sigmoid in fp64 rounded to fp32, the fp32 bias for
-        the choice, the lower expert on ties, and the top-k-order sum."""
+        their order, the sigmoid, the fp32 bias for the choice, the lower
+        expert on ties, and the top-k-order sum. The sigmoid is fp64 rounded
+        to fp32; the kernels' HVX one is within about 1e-6 of it, so their
+        routes can differ where two scores lie that close."""
         m, p = self.c.moe, f"model.layers.{layer}.feed_forward."
         logits = moe.router_logits(x.numpy(), self.w[p + "gate.weight"].numpy())
         experts, weights, _ = moe.route(moe.sigmoid(logits), self.w[p + "expert_bias"].numpy(), m.top_k, m.norm_topk, m.scaling)

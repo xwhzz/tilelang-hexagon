@@ -120,11 +120,15 @@ def _write_model(path, wide):
     return c, bundle.write(path, c.to_dict(), tensors, quant)
 
 
-# From the same logits the device routes a MoE token exactly as the NumPy
-# model (engine/weights/moe.py) does. Logits from another arithmetic, such as
-# a whole model's hidden state on the host, differ by their rounding, and the
-# HVX sigmoid (route's exact=False) by about 1e-6, so two experts whose scores
-# (sigmoid plus bias) lie closer than this may then trade places.
+# The decode kernels route with the accurate HVX sigmoid. In hexagon-sim it is
+# within 8.4e-7 (v79) and 8.9e-7 (v73) of the NumPy model's
+# (engine/weights/moe.py), fp64 rounded to fp32: every fp32 in [-20, 20] at
+# steps of 2^-12, to +-100 at 2^-6, and random logits.
+SIGMOID_ERROR = 1e-6
+# From the same logits, two experts' scores (sigmoid plus bias) can then move
+# by up to twice that against each other, so experts whose scores lie closer
+# than this may trade places. Logits from another arithmetic, such as a whole
+# model's hidden state on the host, need a tie of their own.
 ROUTE_TIE = 4e-6
 
 

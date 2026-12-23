@@ -100,7 +100,9 @@ decode kernel:
 - the router logits are fp32 sums from the normed vector, in the decode
   kernel's order (`engine/weights/moe.py`, which the simulator tests check
   against the kernel);
-- the sigmoid is computed in fp64 and rounded to fp32;
+- the sigmoid is computed in fp64 and rounded to fp32. The kernel's, the
+  accurate HVX sigmoid, is within 9e-7 of it, so the two route alike except
+  where two experts' scores lie within about 2e-6;
 - each selected expert rounds its input and hidden vectors to int16 and
   multiplies w2 one K-slice at a time;
 - the weighted expert outputs are summed best first and then added to the
@@ -148,14 +150,14 @@ model into stages, as Qwen3's decode is cut:
   placeholders for what the stage never reads.
 
 The layers are unrolled, and four workers share each one as in LFM2's
-decode. In a MoE layer every worker routes the token
-([`common/moe.py`](../engine/kernels/common/moe.py)) and runs the expert of
-one of the 4 selection slots. The experts stream in rings of their own,
-while the next layer's first blocks are already in flight. A MoE layer meets
-three times: after the operator, after `out_proj` and after the experts.
-Each worker then adds the 4 weighted outputs to its own copy of the whole
-residual, so `x` in DDR is written again only after the next operator's
-meeting.
+decode. In a MoE layer every worker routes the token with the accurate HVX
+sigmoid ([`common/moe.py`](../engine/kernels/common/moe.py)) and runs the
+expert of one of the 4 selection slots. The experts stream in rings of their
+own, while the next layer's first blocks are already in flight. A MoE layer
+meets three times: after the operator, after `out_proj` and after the
+experts. Each worker then adds the 4 weighted outputs to its own copy of the
+whole residual, so `x` in DDR is written again only after the next
+operator's meeting.
 
 At the phone's first placement, cut at layer 13, with 4096 positions:
 

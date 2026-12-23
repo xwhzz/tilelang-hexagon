@@ -31,7 +31,7 @@ from engine.model.tiny import tiny_lfm2_moe_decode  # noqa: E402
 from engine.weights import bundle, moe  # noqa: E402
 from engine.weights.evaluate import BundleModel  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
-from llm_test_utils import DEVICE, MULTI_PROCESS  # noqa: E402
+from llm_test_utils import DEVICE, MULTI_PROCESS, ROUTE_TIE, near_tie_routes  # noqa: E402
 
 MAX_POS, MAX_TOKENS = 64, 16
 PROMPT = [1, 523, 77, 3001]
@@ -54,6 +54,12 @@ BITS = {"int4": 4, "int8": 8, "int32": 32, "float16": 16, "float32": 32}
 # 2.1e-4 of the logits and 2.6e-4 of the state on v79 and v73.
 LOGITS_TOL = 1e-3
 STATE_TOL = 1e-3
+# The kernels route from their own residual, the reference from its own, and
+# the two differ as above: in hexagon-sim, the scores (sigmoid plus bias) of
+# a stage's last MoE layer from the kernels' residual differ from the
+# reference's by up to 9.3e-5 on v79 and 1.1e-4 on v73 (check_run's
+# "scores"). Experts whose scores lie closer than this may trade places.
+MODEL_ROUTE_TIE = 5e-4
 
 
 def stages(c, cuts=()) -> list:
@@ -111,76 +117,95 @@ def stage_inputs(c, header, path, layers, args) -> dict:
     return out
 
 
-def reference(path, tokens, steps) -> tuple:
-    """BundleModel's decode of tokens[:steps], step by step: each step's
-    logits, each layer's output residual and each MoE layer's routes, and
-    the state after the last step."""
-    model = BundleModel(path).decode_model
-    layer, route = model._layer, model._route
-    hidden, routes = {}, {}
+def reference(model, tokens, steps, overrides=None) -> tuple:
+    """BundleModel's decode arithmetic (`model`, its decode_model) on
+    tokens[:steps], step by step: each step's logits, each layer's output
+    residual and each MoE layer's routes (experts, weights and scores), and
+    the state after the last step. `overrides` {(step, layer): experts}
+    teacher-forces the routes there, weighted as the model weighs them."""
+    overrides = overrides or {}
+    hidden, routes, step = {}, {}, [0]
+    m = model.c.moe
 
     def record_layer(i, x, state, slot):
-        out = layer(i, x, state, slot)
+        out = type(model)._layer(model, i, x, state, slot)
         hidden[i] = out[-1].clone()
         return out
 
     def record_route(i, x):
-        sel, wts = route(i, x)
-        routes[i] = sel[-1].numpy(), wts[-1].numpy()
-        return sel, wts
+        p = f"model.layers.{i}.feed_forward."
+        s = moe.sigmoid(moe.router_logits(x.numpy(), model.w[p + "gate.weight"].numpy()))
+        sel, wts, score = moe.route(s, model.w[p + "expert_bias"].numpy(), m.top_k)
+        if (step[0], i) in overrides:
+            sel = np.asarray(overrides[step[0], i])[None]
+            wts = moe.weights(s, sel)
+        routes[i] = sel[-1], wts[-1], score[-1]
+        return torch.from_numpy(sel), torch.from_numpy(wts)
 
     model._layer, model._route = record_layer, record_route
     state, out = model.new_state(), []
     with torch.no_grad():
         for t in range(steps):
+            step[0] = t
             logits = model.decode(int(tokens[t]), state)
             out.append({"logits": logits.numpy(), "hidden": dict(hidden), "routes": dict(routes)})
-    return model, out, state
+    return out, state
 
 
 def _rel(got, want) -> float:
     return float(np.abs(np.asarray(got, np.float64) - want).max() / np.abs(want).max())
 
 
-def check_run(c, path, parts, run, *, logits_tol, state_tol, label=""):
-    """Check a run of the stage kernels `parts` against the reference.
+def _margin(score, sel) -> float:
+    """How close a choice of experts sel is to another: its weakest score
+    over the best of the others."""
+    free = np.ones(len(score), bool)
+    free[sel] = False
+    return float(np.float64(score[sel]).min() - np.float64(score[free]).max())
 
-    run["steps"][t] holds, after step t, the tokens, the last stage's logits
-    and scores, the residual the last cut handed on (xs), and each stage's x
-    and part scratch; run["state"] holds each stage's kv_k, kv_v and
-    conv_state after the last step. Returns the largest differences."""
-    steps = len(run["steps"])
+
+def _swaps(score, sel, tie) -> list:
+    """The choices a kernel may make instead of sel at a near tie: one of its
+    experts for another whose score lies within `tie`, in score order."""
+    out = []
+    for a in sel:
+        for b in set(range(len(score))) - set(sel):
+            if abs(np.float64(score[a]) - score[b]) < tie:
+                out.append([int(e) for e in sorted((b if e == a else e for e in sel), key=lambda e: (-score[e], e))])
+    return out
+
+
+def _identify(part, outputs) -> tuple:
+    """The expert of a weighted output `part`: the one of `outputs` (each
+    expert's output, unweighted) that it is a multiple of. Returns the
+    expert, how far part is from that multiple, and from the next best."""
+    fits = sorted((_rel(part, float(np.dot(part, y) / np.dot(y, y)) * y), e) for e, y in enumerate(outputs))
+    return fits[0][1], fits[0][0], fits[1][0]
+
+
+def _compare(c, model, parts, run, overrides, logits_tol, label):
+    """One pass of check_run with the reference teacher-forced at
+    `overrides`: the statistics, or the first (step, layer), experts and
+    kind of a near-tie route that the reference must take instead."""
+    steps, K, E = len(run["steps"]), c.moe.top_k, c.moe.experts
     tokens = run["steps"][-1]["tokens"]
-    assert tokens[: len(PROMPT)].tolist() == PROMPT
-    model, ref, state = reference(path, tokens, steps)
-    w, eps, E, K = model.w, c.eps, c.moe.experts, c.moe.top_k
-    stats = {"logits": 0.0, "xs": 0.0, "weights": 0.0, "parts": 0.0, "routes": 0, "kv": 0.0, "conv": 0.0}
+    ref, state = reference(model, tokens, steps, overrides)
+    w = model.w
+    stats = {"logits": 0.0, "xs": 0.0, "weights": 0.0, "parts": 0.0, "scores": 0.0, "routes": 0, "sigmoid ties": 0, "reordered": 0}
+    observed = {(t, layers.stop - 1) for t in range(steps) for layers in parts if c.is_moe_layer(layers.stop - 1)}
     for t, (dev, want) in enumerate(zip(run["steps"], ref)):
-        logits = dev["logits"].reshape(-1)
-        stats["logits"] = max(stats["logits"], _rel(logits, want["logits"]))
-        if t + 1 >= len(PROMPT):
-            # Greedy from the last forced step on: the reference's argmax.
-            assert dev["tokens"][t + 1] == int(np.argmax(want["logits"])), f"{label} step {t}"
-        else:
-            logp = torch.log_softmax(torch.from_numpy(want["logits"]).double(), -1)[PROMPT[t + 1]].item()
-            assert abs(dev["scores"][t] - logp) <= 1e-3 * max(1.0, abs(logp)), f"{label} step {t}"
-        if len(parts) > 1:
-            # Each stage overwrites xs: the last cut's residual remains.
-            stats["xs"] = max(stats["xs"], _rel(dev["xs"].reshape(-1), want["hidden"][parts[-2].stop - 1].numpy()))
         for i, layers in enumerate(parts):
             last = layers.stop - 1
             if not c.is_moe_layer(last):
                 continue
             # The stage's last MoE layer from the kernel's own residual after
-            # out_proj (x): the routes of its normed vector, and each slot's
-            # weighted expert output (part) the reference's expert for it.
+            # its out_proj (x): the routes of its normed vector, and the
+            # expert of each slot's weighted output (part).
             p = f"model.layers.{last}.feed_forward."
             x = torch.from_numpy(dev["x"][i].reshape(-1).copy())
-            hf = model.normalize(x, w[f"model.layers.{last}.ffn_norm.weight"], eps).numpy()
-            sel, wts, _ = moe.route(moe.sigmoid(moe.router_logits(hf, w[p + "gate.weight"].numpy())), w[p + "expert_bias"].numpy(), K)
-            ref_sel, ref_wts = want["routes"][last]
-            assert sel.tolist() == ref_sel.tolist(), f"{label} step {t} layer {last}: routes {sel.tolist()}, reference {ref_sel.tolist()}"
-            stats["weights"] = max(stats["weights"], _rel(wts, ref_wts))
+            hf = model.normalize(x, w[f"model.layers.{last}.ffn_norm.weight"], c.eps).numpy()
+            s = moe.sigmoid(moe.router_logits(hf, w[p + "gate.weight"].numpy()))
+            own_sel, _, own_score = moe.route(s, w[p + "expert_bias"].numpy(), K)
             xq, sa = moe.quantize(hf)
             outputs = []
             for e in range(E):
@@ -188,13 +213,60 @@ def check_run(c, path, parts, run, *, logits_tol, state_tol, label=""):
                 w13 = torch.cat([w[q + "w1.weight"], w[q + "w3.weight"]]).double().numpy()
                 outputs.append(moe.linear(w[q + "w2.weight"].double().numpy(), *moe.hidden(w13, xq, sa)))
             part = dev["part"][i].reshape(K, -1)
+            sel = []
             for k in range(K):
-                error = [_rel(part[k], wts[k] * y) for y in outputs]
-                # Another expert's output differs entirely, so the slot's
-                # expert is the reference's.
-                assert int(np.argmin(error)) == sel[k] and sorted(error)[1] > 0.1, f"{label} step {t} slot {k}: {error}"
-                stats["parts"] = max(stats["parts"], error[sel[k]])
+                e, error, other = _identify(part[k], outputs)
+                # Another expert's output differs entirely.
+                assert other > 0.1, f"{label} step {t} slot {k}: no expert's output fits"
+                sel.append(e)
+            sel = np.array(sel)
+            # From the same residual the kernel's routes are the model's but
+            # at the HVX sigmoid's near ties.
+            stats["sigmoid ties"] += near_tie_routes(sel, own_sel, own_score, ROUTE_TIE)
+            wts = moe.weights(s, sel)
+            stats["parts"] = max(stats["parts"], *(_rel(part[k], wts[k] * outputs[sel[k]]) for k in range(K)))
+            ref_sel, ref_wts, ref_score = want["routes"][last]
+            stats["scores"] = max(stats["scores"], float(np.abs(np.float64(own_score) - ref_score).max()))
             stats["routes"] += 1
+            if set(sel) != set(ref_sel):
+                # From its own residual the kernel may take other experts only
+                # at a near tie. The reference takes them too from here on.
+                near_tie_routes(sel, ref_sel, ref_score, MODEL_ROUTE_TIE)
+                assert (t, last) not in overrides, f"{label} step {t} layer {last}: {sel.tolist()} after teacher-forcing"
+                return (t, last), sel.tolist(), "observed"
+            stats["reordered"] += int(not np.array_equal(sel, ref_sel))
+            stats["weights"] = max(stats["weights"], _rel(moe.weights(s, ref_sel), ref_wts))
+        rel = _rel(dev["logits"].reshape(-1), want["logits"])
+        if rel > logits_tol:
+            # Only a near tie the test cannot observe may explain it: a route
+            # of a MoE layer that is not a stage's last, which the kernel
+            # broke the other way, if teacher-forcing the reference to that
+            # route brings the logits back.
+            for u in range(t + 1):
+                for layer in c.moe_layers:
+                    if (u, layer) in observed or (u, layer) in overrides:
+                        continue
+                    sel_u, _, score_u = ref[u]["routes"][layer]
+                    for alt in _swaps(score_u, sel_u, MODEL_ROUTE_TIE):
+                        trial, _ = reference(model, tokens, t + 1, {**overrides, (u, layer): alt})
+                        if all(_rel(run["steps"][v]["logits"].reshape(-1), trial[v]["logits"]) <= logits_tol for v in range(t + 1)):
+                            return (u, layer), alt, "inferred"
+            pytest.fail(f"{label} step {t}: logits {rel:.2e} from the reference, and no near-tie route explains it")
+        stats["logits"] = max(stats["logits"], rel)
+        if t + 1 >= len(PROMPT):
+            # Greedy from the last forced step on: the reference's argmax,
+            # unless a near-tie route came before.
+            token, argmax = int(dev["tokens"][t + 1]), int(np.argmax(want["logits"]))
+            if token != argmax:
+                assert any(u <= t for u, _ in overrides), f"{label} step {t}: token {token}, the reference's {argmax}"
+                print(f"{label} step {t}: token {token}, the reference's {argmax}, after a near-tie route")
+        else:
+            logp = torch.log_softmax(torch.from_numpy(want["logits"]).double(), -1)[PROMPT[t + 1]].item()
+            assert abs(dev["scores"][t] - logp) <= 1e-3 * max(1.0, abs(logp)), f"{label} step {t}"
+        if len(parts) > 1:
+            # Each stage overwrites xs: the last cut's residual remains.
+            stats["xs"] = max(stats["xs"], _rel(dev["xs"].reshape(-1), want["hidden"][parts[-2].stop - 1].numpy()))
+    stats["kv"] = stats["conv"] = 0.0
     ai = ci = 0
     for i, layers in enumerate(parts):
         kv_k, kv_v, conv = (run["state"][i][k] for k in ("kv_k", "kv_v", "conv_state"))
@@ -209,13 +281,128 @@ def check_run(c, path, parts, run, *, logits_tol, state_tol, label=""):
                 got = conv.reshape(-1, 2, c.dim)[c_]
                 stats["conv"] = max(stats["conv"], _rel(got, state.conv[ci].numpy()))
                 c_, ci = c_ + 1, ci + 1
+    return stats
+
+
+def check_run(c, path, parts, run, *, logits_tol, state_tol, label=""):
+    """Check a run of the stage kernels `parts` against the reference.
+
+    run["steps"][t] holds, after step t, the tokens, the last stage's logits
+    and scores, the residual the last cut handed on (xs), and each stage's x
+    and part scratch; run["state"] holds each stage's kv_k, kv_v and
+    conv_state after the last step.
+
+    The kernels route with the HVX sigmoid, the reference with an fp64 one,
+    each from its own residual, so near ties may break apart. Where the
+    kernel took other experts, the reference is teacher-forced to them: at a
+    stage's last MoE layer, whose experts the test reads, or at another
+    whose alternative explains the logits. Returns the largest differences
+    and the counts of such routes."""
+    assert run["steps"][-1]["tokens"][: len(PROMPT)].tolist() == PROMPT
+    model = BundleModel(path).decode_model
+    overrides, kinds = {}, {"observed": 0, "inferred": 0}
+    while True:
+        result = _compare(c, model, parts, run, overrides, logits_tol, label)
+        if isinstance(result, dict):
+            break
+        key, sel, kind = result
+        print(f"{label}: step {key[0]} layer {key[1]} took experts {sel}, a near tie ({kind}); teacher-forcing the reference")
+        overrides[key], kinds[kind] = sel, kinds[kind] + 1
+    stats = {**result, "near ties": kinds["observed"], "inferred": kinds["inferred"]}
     print(f"\n{label}: " + ", ".join(f"{k} {v:.2e}" if isinstance(v, float) else f"{k} {v}" for k, v in stats.items()))
-    assert stats["logits"] <= logits_tol and stats["xs"] <= state_tol and stats["weights"] <= state_tol, stats
-    assert stats["kv"] <= state_tol and stats["conv"] <= state_tol and stats["parts"] <= state_tol, stats
+    assert stats["xs"] <= state_tol and stats["weights"] <= state_tol and stats["parts"] <= state_tol, stats
+    assert stats["kv"] <= state_tol and stats["conv"] <= state_tol and stats["scores"] < MODEL_ROUTE_TIE, stats
     return stats
 
 
 # ---------------------------------------------------------------- host
+
+
+def _as_kernels(c, path, parts, overrides) -> dict:
+    """The run that stage kernels taking the routes `overrides` would leave:
+    the reference's own, teacher-forced there, in check_run's format."""
+    model = BundleModel(path).decode_model
+    tokens = np.full(MAX_TOKENS, -1, np.int32)
+    tokens[: len(PROMPT)] = PROMPT
+    residuals, outputs = {}, {}
+    add_ffn, moe_parts = type(model)._add_ffn, type(model)._moe_parts
+
+    def record_add_ffn(layer, h, residual):
+        residuals[layer] = residual[-1].numpy().copy()
+        return add_ffn(model, layer, h, residual)
+
+    def record_moe_parts(layer, x):
+        out = moe_parts(model, layer, x)
+        outputs[layer] = out[:, -1].numpy().copy()
+        return out
+
+    model._add_ffn, model._moe_parts = record_add_ffn, record_moe_parts
+    lasts = [layers.stop - 1 for layers in parts]
+    run = {"steps": []}
+    for t in range(STEPS):
+        ref, state = reference(model, tokens, t + 1, overrides)
+        if t + 1 >= len(PROMPT):
+            tokens[t + 1] = int(np.argmax(ref[t]["logits"]))
+        scores = np.full(MAX_TOKENS, np.nan, np.float32)
+        for u in range(min(t + 1, len(PROMPT) - 1)):
+            scores[u] = torch.log_softmax(torch.from_numpy(ref[u]["logits"]).double(), -1)[PROMPT[u + 1]].item()
+        xs = ref[t]["hidden"][parts[-2].stop - 1].numpy() if len(parts) > 1 else None
+        x = [residuals.get(layer, np.zeros(c.dim, np.float32)) for layer in lasts]
+        part = [outputs.get(layer, np.zeros((c.moe.top_k, c.dim), np.float32)) for layer in lasts]
+        run["steps"].append({"tokens": tokens.copy(), "logits": ref[t]["logits"], "scores": scores, "xs": xs, "x": x, "part": part})
+    run["state"], ai, ci = [], 0, 0
+    for layers in parts:
+        La = sum(map(c.is_attention, layers))
+        kv = np.zeros((2, max(La, 1), c.kv_heads, MAX_POS, c.head_dim), np.float32)
+        conv = np.zeros((max(len(layers) - La, 1), 2, c.dim), np.float32)
+        for layer in layers:
+            if c.is_attention(layer):
+                a = sum(map(c.is_attention, range(layers.start, layer)))
+                kv[0, a, :, :STEPS], kv[1, a, :, :STEPS] = state.k[ai].numpy(), state.v[ai].numpy()
+                ai += 1
+            else:
+                conv[layer - layers.start - sum(map(c.is_attention, range(layers.start, layer)))] = state.conv[ci].numpy()
+                ci += 1
+        run["state"].append({"kv_k": kv[0], "kv_v": kv[1], "conv_state": conv})
+    return run
+
+
+@pytest.mark.parametrize("observed", [True, False], ids=["stage_last_layer", "other_layer"])
+def test_check_run_teacher_forces_near_ties(moe_bundle, monkeypatch, observed):
+    """A run that took the other expert at the reference's closest call to
+    route, at a layer the test observes or at another: check_run counts it
+    and teacher-forces the reference where the tie covers that call, and
+    fails where it does not."""
+    c, path = moe_bundle
+    parts = stages(c, (CUT,))
+    model = BundleModel(path).decode_model
+    own = _as_kernels(c, path, parts, {})
+    ref, _ = reference(model, own["steps"][-1]["tokens"], STEPS)
+    lasts = {layers.stop - 1 for layers in parts}
+    calls = sorted(
+        (_margin(score, sel), t, layer)
+        for t in range(STEPS)
+        for layer in c.moe_layers
+        if (layer in lasts) == observed
+        for sel, _, score in [ref[t]["routes"][layer]]
+    )
+    for margin, t, layer in calls:
+        sel, _, score = ref[t]["routes"][layer]
+        (alt,) = _swaps(score, sel, margin * 1.01)
+        run = _as_kernels(c, path, parts, {(t, layer): alt})
+        # The other expert must change the logits for the test to see it.
+        if _rel(run["steps"][t]["logits"], own["steps"][t]["logits"]) > 10 * LOGITS_TOL:
+            break
+    # This run takes the other expert from the reference's own residual, not
+    # from one that favors it, as a kernel would: both ties must cover it.
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "ROUTE_TIE", 2 * margin)
+    monkeypatch.setattr(module, "MODEL_ROUTE_TIE", 2 * margin)
+    stats = check_run(c, path, parts, run, logits_tol=LOGITS_TOL, state_tol=STATE_TOL, label=f"took {alt} at step {t} layer {layer}")
+    assert (stats["near ties"], stats["inferred"]) == ((1, 0) if observed else (0, 1))
+    monkeypatch.setattr(module, "MODEL_ROUTE_TIE", margin / 2)
+    with pytest.raises((AssertionError, pytest.fail.Exception), match="route 0|no near-tie route"):
+        check_run(c, path, parts, run, logits_tol=LOGITS_TOL, state_tol=STATE_TOL)
 
 
 def _real_config():
@@ -296,15 +483,15 @@ def test_stage_shapes_reject_what_the_kernel_cannot_run(moe_bundle):
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_tiny_stages_lower(moe_bundle, arch):
     """Three meetings a MoE layer and four a dense one, attention's one a key
-    block and the head's every 16 blocks; the libm exp of the routing; and
-    the experts' w2 in the dense w2's ring."""
+    block and the head's every 16 blocks; no libm call; and the VTCM
+    budget."""
     c, path = moe_bundle
     shapes = {k: tuple(t["shape"]) for k, t in bundle.read_header(path)["tensors"].items()}
     target = {"kind": "hexagon", "mcpu": "hexagon" + arch}
     for layers, meetings in ((range(5), 4 + 6 + 3 + 5 + 3 + 2), (range(3), 4 + 6 + 3), (range(3, 5), 5 + 3 + 2)):
         ((_, src, _, _),) = lower_kernels([(stage_kernel.make_decode(c, shapes, MAX_POS, MAX_TOKENS, layers), [])], target=target)
         assert src.count("tl_cooperative_checkpoint(") == meetings, layers
-        assert len(re.findall(r"[^_a-z]exp\(", src)) == sum(map(c.is_moe_layer, layers))
+        assert not re.search(r"[^_a-z]exp\(", src)
         arena, shared = map(int, re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", src).groups())
         assert shared == c.moe.experts * c.dim * 4 and NW * arena + shared <= 8 << 20
     ((_, src, _, _),) = lower_kernels(

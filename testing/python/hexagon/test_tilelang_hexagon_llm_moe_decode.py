@@ -26,6 +26,7 @@ from engine.kernels.common.q4 import DEPTH  # noqa: E402
 from engine.kernels.common.stream import Phase, Projection, Stream, gemv_block, quantize  # noqa: E402
 from engine.weights import moe as model  # noqa: E402
 from engine.weights.q4_layout import BLOCK, GROUP, Q4Layout, scale_shape  # noqa: E402
+from llm_test_utils import SIGMOID_ERROR, near_tie_routes  # noqa: E402
 
 SIMULATOR = pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator")
 EPS = 1e-5  # the FFN norm's
@@ -38,7 +39,7 @@ def _target(arch):
 # ---------------------------------------------------------------- kernels
 
 
-def _routing_kernel(rows, E, top_k, fast, exact=True):
+def _routing_kernel(rows, E, top_k, fast):
     """Route each row of logits: the sigmoid scores, experts and weights."""
 
     @T.prim_func
@@ -60,7 +61,7 @@ def _routing_kernel(rows, E, top_k, fast, exact=True):
             sel = T.alloc_local((top_k,), "int32")
             wts = T.alloc_local((top_k,), "float32")
             for r in T.serial(rows):
-                route(lambda j, r=r: logit[r, j], lambda j: bias[0, j], s, score, idx, best, besti, sel, wts, E, top_k, exact)
+                route(lambda j, r=r: logit[r, j], lambda j: bias[0, j], s, score, idx, best, besti, sel, wts, E, top_k)
                 for j in T.Parallel(E):
                     s_out[r, j] = s[0, j]
                 for k in T.unroll(top_k):
@@ -284,11 +285,11 @@ def test_model_moe_ffn_follows_the_checkpoint_math():
 
 @pytest.mark.parametrize("arch", ["v79", "v73"])
 def test_routing_stays_accurate_under_fast_math(arch):
-    for exact in (True, False):
-        ((_, src, _, _),) = lower_kernels([(_routing_kernel(4, 32, 4, True, exact), [])], target=_target(arch))
-        assert "tl_hvx_sigmoid_fast" not in src and "tl_hvx_div_fast" not in src and "((double)" in src
-        # The fp64 sigmoid is libm's exp, the other the accurate HVX builtin.
-        assert bool(re.search(r"[^_]exp\(", src)) == exact and ("tl_hvx_sigmoid(" in src) != exact
+    """The accurate HVX sigmoid and the exact division, with no libm call."""
+    ((_, src, _, _),) = lower_kernels([(_routing_kernel(4, 32, 4, True), [])], target=_target(arch))
+    assert "tl_hvx_sigmoid(" in src and "tl_hvx_sigmoid_fast" not in src and not re.search(r"[^_]exp\(", src)
+    # fp64 operands keep the division exact: an IEEE fp32 division in the end.
+    assert "tl_hvx_div_fast" not in src and "((double)" in src
 
 
 @pytest.mark.parametrize("arch", ["v79", "v73"])
@@ -334,21 +335,27 @@ def test_routing_matches_the_model(arch, fast, tmp_path):
     s = np.stack([o[0].numpy() for o in out])
     sel = np.stack([o[1].numpy() for o in out])
     wts = np.stack([o[2].numpy() for o in out])
-    # The fp64 sigmoid is the model's bit for bit, and from there so are the
-    # bias, the lower expert of a tie, the sum in top-k order, the 1e-6 and
-    # the exact division.
-    ref = [model.route(model.sigmoid(logits[c]), bias[c, 0], top_k) for c in range(calls)]
-    assert np.array_equal(s.view(np.int32), model.sigmoid(logits).view(np.int32))
-    assert np.array_equal(sel, np.stack([r[0] for r in ref]))
-    assert np.array_equal(wts.view(np.int32), np.stack([r[1] for r in ref]).view(np.int32))
+    want = model.sigmoid(logits)
+    assert np.abs(s.astype(np.float64) - want).max() <= SIGMOID_ERROR
+    # From the device's own scores, the bias, the lower expert of a tie, the
+    # sum in top-k order, the 1e-6 and the exact division are the model's
+    # bit for bit.
+    own = [model.route(s[c], bias[c, 0], top_k) for c in range(calls)]
+    assert np.array_equal(sel, np.stack([r[0] for r in own]))
+    assert np.array_equal(wts.view(np.int32), np.stack([r[1] for r in own]).view(np.int32))
+    # From the model's own scores, the routes differ only at near ties.
+    ref = [model.route(want[c], bias[c, 0], top_k) for c in range(calls)]
+    ties = near_tie_routes(sel, np.stack([r[0] for r in ref]), np.stack([r[2] for r in ref]))
+    print(f"\n{arch}: {ties} of {rows * calls} routes differ from the model's, at near ties")
 
 
 def check_moe_phase(arch, tmp_path, seed=11, calls=3):
     """Run 2 stacked layers of D=512, F=256, E=32, k=4 in one program, each
     call with new activations and routers, and check them against the model,
-    each layer from the device's residual and normed vector. The routes must
-    be the model's bit for bit. Returns the largest residual differences and
-    the hidden codes off by one."""
+    each layer from the device's residual and normed vector. From the device's
+    own sigmoid scores the routes must be the model's bit for bit, and from
+    the model's own they may differ only at near ties. Returns the largest
+    residual differences, the hidden codes off by one and the near ties."""
     D, F, E, top_k, stack, slices = 512, 256, 32, 4, 2, 2
     layers = [0, 1]
     rng = np.random.default_rng(seed)
@@ -384,7 +391,7 @@ def check_moe_phase(arch, tmp_path, seed=11, calls=3):
 
     dense_w = _weights(levelsd[0], scalesd[0])
     selections = set()
-    stats = dict(forced=0.0, residual=0.0, flips=0)
+    stats = dict(forced=0.0, residual=0.0, flips=0, ties=0)
     for (x, g, router, bias), (dense, hfs, logits, scores, routes, hq, sh, y) in zip(data, out):
         # The dense phases around the experts read their prefetched blocks.
         want = model.linear(dense_w, *model.quantize(x[0]))
@@ -394,13 +401,18 @@ def check_moe_phase(arch, tmp_path, seed=11, calls=3):
             hf = hfs[i].numpy()
             np.testing.assert_allclose(hf, _rms_norm(residual, g[layer]), rtol=0, atol=2e-6 * np.abs(hf).max())
             # From here on, teacher-forced with the device's normed vector:
-            # the model sums the router in the device's order, and the routes
-            # follow bit for bit.
+            # the model sums the router in the device's order.
             assert np.array_equal(logits[i].numpy().view(np.int32), model.router_logits(hf, router[layer]).view(np.int32))
-            ref_y, ref_sel, ref_wts, _ = model.moe_ffn(residual, hf, router[layer], bias[layer], experts(layer), top_k)
-            assert np.array_equal(scores[i].numpy().view(np.int32), model.sigmoid(logits[i].numpy()).view(np.int32))
+            s, ref_s = scores[i].numpy(), model.sigmoid(logits[i].numpy())
+            assert np.abs(s.astype(np.float64) - ref_s).max() <= SIGMOID_ERROR
             sel, wts = routes[i, 0].numpy().astype(int), routes[i, 1].numpy()
-            assert np.array_equal(sel, ref_sel) and np.array_equal(wts.view(np.int32), ref_wts.view(np.int32))
+            own_sel, own_wts, _ = model.route(s, bias[layer], top_k)
+            assert np.array_equal(sel, own_sel) and np.array_equal(wts.view(np.int32), own_wts.view(np.int32))
+            ref_sel, _, ref_score = model.route(ref_s, bias[layer], top_k)
+            stats["ties"] += near_tie_routes(sel, ref_sel, ref_score)
+            # The model alone, routed as the device: its own weights of the
+            # device's experts.
+            ref_y = model.experts_ffn(residual, hf, experts(layer), sel, model.weights(ref_s, sel))
             selections.add(tuple(sel))
             got = y[i].numpy()
             stats["residual"] = max(stats["residual"], np.abs(got - ref_y).max() / np.abs(ref_y).max())
@@ -431,8 +443,9 @@ def test_moe_phase_matches_the_model(arch, tmp_path):
     print(f"\n{arch}: " + ", ".join(f"{k} {v:.2e}" if isinstance(v, float | np.floating) else f"{k} {v}" for k, v in stats.items()))
     # With the device's hidden codes, only the projections' fp32 sums differ.
     assert stats["forced"] <= 5e-7
-    # The model alone: the SwiGLU's HVX sigmoid is within about 1e-6 of the
-    # model's, enough to move a few hidden values across an int16 rounding
-    # boundary (2 to 6 codes over the 24 expert runs here). One flipped code
-    # moves every w2 output row, up to 2.1e-6 of the residual here (v73).
+    # The model alone, routed as the device: the HVX sigmoid, in the SwiGLU
+    # and the routing weights, is within about 1e-6 of the model's, enough
+    # to move a few hidden values across an int16 rounding boundary (5 and 6
+    # codes over the 24 expert runs here). One flipped code moves every w2
+    # output row, up to 2.1e-6 of the residual here (v73).
     assert stats["residual"] <= 1e-5
