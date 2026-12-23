@@ -3,9 +3,10 @@
 [LLM examples](../README.md) · [LFM2-1.2B](lfm2.md)
 
 The host reference runs `LiquidAI/LFM2-8B-A1B`, LFM2 with a sparse mixture
-of experts (MoE) in its FFNs. It has no bundle format or device kernels
-yet: `quantize.py` and `convert.py` reject the checkpoint, and so does the
-DSP runtime.
+of experts (MoE) in its FFNs. `quantize.py --rtn` packs it into a Q4
+bundle, and `quantize.py --eval` scores the bundle on the host with the
+decode kernels' arithmetic. It has no device kernels yet: `convert.py` and
+the DSP runtime reject it.
 
 ## Model
 
@@ -67,3 +68,33 @@ On an 8-core laptop CPU with three threads and a 2 GB memory limit, the 16
 windows took 18 minutes at 1.1 GB peak RSS. A decode step took about 12 s,
 spent mostly mapping and widening the 3.1 GB of bf16 weights it reads, so
 the host reference is for checking, not for chat.
+
+## Q4 bundle
+
+Pack with round to nearest (GPTQ does not support MoE yet), one expert at a
+time:
+
+    python quantize.py --model "$MODEL" --rtn --out lfm2-8b-a1b-rtn.bundle
+
+The bundle has LFM2's tensors, with `ffn.w13` and `ffn.w2` for the two dense
+layers only, and adds the experts, stacked on a flattened (MoE layer,
+expert) axis: entry `l * 32 + e` is expert `e` of MoE layer `l`.
+
+| tensor | shape | contents |
+|---|---|---|
+| `moe.w13` | [704, 1, 3584, 2048] | 4-bit panel: an expert's w1 rows, then its w3 rows |
+| `moe.w2` | [704, 2, 2048, 896] | 4-bit panel: an expert's w2 in two K-slices of 896 columns |
+| `moe.router` | [22, 32, 2048] | fp32, the bf16 router weights exactly |
+| `moe.bias` | [22, 32] | fp32 expert bias, as stored |
+| `ffn.w2` | [2, 8, 2048, 896] | the dense layers' w2 in the experts' K-slice width |
+
+Each 4-bit tensor has fp16 scales per 64 columns, blocked by 128 rows, in
+`<name>.scale`. The header's config holds `model_type: lfm2_moe` and the
+`moe` settings.
+
+`quantize.py --eval` (`StreamedBundleModel` in
+[`engine/weights/evaluate.py`](../engine/weights/evaluate.py)) follows the
+decode kernel. Routing is in fp32 from the normed vector. Each selected
+expert rounds its input and hidden vectors to int16 and multiplies w2 one
+K-slice at a time. The weighted expert outputs are added to the residual
+one by one, best first.

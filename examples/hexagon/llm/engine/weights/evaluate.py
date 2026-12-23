@@ -125,6 +125,8 @@ def quantize_int16(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class _DecodeModel(Model):
+    w2_slices = 1  # K-slices of an expert's w2, which the decode kernel multiplies in turn
+
     @staticmethod
     def _round_input(x):
         codes, scale = quantize_int16(x)
@@ -134,6 +136,58 @@ class _DecodeModel(Model):
         a = self._round_input(x)
         w = self.w[name]
         return w.linear(a, decode=True) if isinstance(w, PrefillProjection) else a @ w.t()
+
+    def _moe_parts(self, layer, x):
+        """The decode kernel's MoE layer: the weighted output of each selected
+        expert [top_k, T, dim], best first. The router is fp32 on the normed
+        vector. An expert rounds its input and its hidden vector to int16 and
+        multiplies w2 one K-slice at a time."""
+        experts, weights = self._route(layer, x)
+        parts = x.new_empty(experts.shape[1], *x.shape)
+        for e in experts.unique().tolist():
+            rows, slot = (experts == e).nonzero(as_tuple=True)
+            p = f"model.layers.{layer}.feed_forward.experts.{e}."
+            h = torch.nn.functional.silu(self.linear(p + "w1.weight", x[rows])) * self.linear(p + "w3.weight", x[rows])
+            pairs = zip(self._round_input(h).chunk(self.w2_slices, -1), self.w[p + "w2.weight"].chunk(self.w2_slices, -1))
+            parts[slot, rows] = sum(a @ w.t() for a, w in pairs) * weights[rows, slot, None]
+        return parts
+
+    def _moe(self, layer, x):
+        parts = self._moe_parts(layer, x)
+        out = parts[0]
+        for part in parts[1:]:
+            out = out + part
+        return out
+
+    def _add_ffn(self, layer, h, residual):
+        if not self.c.is_moe_layer(layer):
+            return super()._add_ffn(layer, h, residual)
+        # The kernel adds each weighted expert output to the residual in turn, best first.
+        for part in self._moe_parts(layer, h):
+            residual = residual + part
+        return residual
+
+
+class _Experts(dict):
+    """A layer's weights. Its experts are expanded from the stacked moe.w13
+    and moe.w2 when read, one at a time: w1 and w3 share an entry of
+    moe.w13, kept until another expert is read."""
+
+    def __init__(self, weights, prefix, first, projection, ff):
+        super().__init__(weights)
+        self.prefix, self.first, self.projection, self.ff = prefix, first, projection, ff
+        self.w13 = None  # (entry, its expanded rows)
+
+    def __missing__(self, name):
+        expert, _, part = name.removeprefix(self.prefix).partition(".")
+        if not name.startswith(self.prefix) or not expert.isdigit() or part not in ("w1.weight", "w3.weight", "w2.weight"):
+            raise KeyError(name)
+        entry = self.first + int(expert)
+        if part == "w2.weight":
+            return self.projection("moe.w2", entry)
+        if self.w13 is None or self.w13[0] != entry:
+            self.w13 = (entry, self.projection("moe.w13", entry))
+        return self.w13[1][: self.ff] if part == "w1.weight" else self.w13[1][self.ff :]
 
 
 def _layer_weights(c, i, projection, tensor):
@@ -154,9 +208,16 @@ def _layer_weights(c, i, projection, tensor):
         w[p + "conv.in_proj.weight"] = projection("conv.in_proj", i - ai)
         w[p + "conv.conv.weight"] = tensor("conv")[i - ai].t()[:, None, :]
     w[p + ("self_attn" if c.is_attention(i) else "conv") + ".out_proj.weight"] = projection("out_proj", i)
-    w13 = projection("ffn.w13", i)
-    w[p + "feed_forward.w1.weight"], w[p + "feed_forward.w3.weight"] = w13[: c.ff], w13[c.ff :]
-    w[p + "feed_forward.w2.weight"] = projection("ffn.w2", i)
+    if c.is_moe_layer(i):
+        # MoE layers follow the dense ones. Expert e of MoE layer m is entry m * experts + e.
+        m, f = i - c.moe.dense_layers, p + "feed_forward."
+        w[f + "gate.weight"] = tensor("moe.router")[m]
+        w[f + "expert_bias"] = tensor("moe.bias")[m]
+        w = _Experts(w, f + "experts.", m * c.moe.experts, projection, c.moe.ff)
+    else:
+        w13 = projection("ffn.w13", i)
+        w[p + "feed_forward.w1.weight"], w[p + "feed_forward.w3.weight"] = w13[: c.ff], w13[c.ff :]
+        w[p + "feed_forward.w2.weight"] = projection("ffn.w2", i)
     w[p + "operator_norm.weight"] = tensor("op_norm")[i]
     w[p + "ffn_norm.weight"] = tensor("ffn_norm")[i]
     if c.sandwich_norm:
@@ -172,6 +233,8 @@ class StreamedBundleModel(_DecodeModel):
         self.path = path
         self.header = bundle.read_header(path)
         super().__init__(Config.from_dict(self.header["config"]), {"model.embedding_norm.weight": self._tensor("final_norm")})
+        if self.c.is_moe:
+            self.w2_slices = self.header["tensors"]["moe.w2"]["shape"][1]
 
     def _tensor(self, name):
         return bundle.map_tensor(self.path, self.header, name)
@@ -193,7 +256,9 @@ class StreamedBundleModel(_DecodeModel):
         return weight.flatten(1)
 
     def _for_layer(self, layer):
-        return _DecodeModel(self.c, _layer_weights(self.c, layer, self._projection, self._tensor))
+        block = _DecodeModel(self.c, _layer_weights(self.c, layer, self._projection, self._tensor))
+        block.w2_slices = self.w2_slices
+        return block
 
     def logits(self, x):
         h = rms_norm(x, self.w["model.embedding_norm.weight"], self.c.eps)
@@ -206,6 +271,8 @@ class BundleModel(_DecodeModel):
     def __init__(self, path: str, *, prefill_int8=None, token_batch=False, arch="v79"):
         header = bundle.read_header(path)
         c = Config.from_dict(header["config"])
+        if c.is_moe and (prefill_int8 is not None or token_batch):
+            raise ValueError("LFM2-MoE bundles have the decode arithmetic only, not the W8A8 prefill's")
         self.header = header
         self.half_math = backend_half_tables(arch) if token_batch else None
         if token_batch:
@@ -233,13 +300,21 @@ class BundleModel(_DecodeModel):
             return bundle.read_tensor(path, header, name)
 
         for i in range(c.layers):
-            w.update(_layer_weights(c, i, projection, tensor))
+            layer = _layer_weights(c, i, projection, tensor)
+            w.update(layer)
+            if c.is_moe_layer(i):  # Expand every expert, as befits a small bundle.
+                for e in range(c.moe.experts):
+                    for part in ("w1", "w3", "w2"):
+                        name = f"model.layers.{i}.feed_forward.experts.{e}.{part}.weight"
+                        w[name] = layer[name]
         w["lm_head.weight"] = projection("head", 0)[: c.vocab]
         embed = bundle.read_tensor(path, header, "embed").float()
         w["model.embed_tokens.weight"] = embed * bundle.read_tensor(path, header, "embed.scale")[:, None]
         w["model.embedding_norm.weight"] = bundle.read_tensor(path, header, "final_norm")
         super().__init__(c, w)
         self.decode_model = _DecodeModel(c, w)
+        if c.is_moe:
+            self.w2_slices = self.decode_model.w2_slices = header["tensors"]["moe.w2"]["shape"][1]
 
     def normalize(self, x, weight, eps):
         if self.half_math is None:

@@ -13,7 +13,11 @@ sys.path.insert(0, str(LLM))
 from engine.model.config import CONV, FULL, SLIDING, Config, MoE, is_lfm2  # noqa: E402
 from engine.model.reference import LazyWeights, Model  # noqa: E402
 from engine.model.tiny import tiny_lfm2_moe  # noqa: E402
+from engine.weights import bundle  # noqa: E402
+from engine.weights.evaluate import BundleModel, StreamedBundleModel, quantize_int16  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
+from engine.weights.q4_layout import Q4Layout, row_scales, unpack_levels  # noqa: E402
+from engine.weights.rtn import rtn  # noqa: E402
 
 silu = torch.nn.functional.silu
 
@@ -185,8 +189,10 @@ def test_lfm2_moe_config(tmp_path):
     assert Config.from_dict(header) == c
     with pytest.raises(ValueError, match="no device kernels"):
         c.require_device_model(fp16=False)
-    with pytest.raises(ValueError, match="no Q4 bundle format"):
-        build_tensors(c, {})
+    with pytest.raises(ValueError, match="round to nearest"):
+        build_tensors(c, {}, {})
+    with pytest.raises(ValueError, match="expert width divisible by 128"):
+        build_tensors(tiny_lfm2_moe(ff=96)[0], {})
 
 
 @pytest.mark.parametrize(
@@ -319,3 +325,122 @@ def test_moe_lazy_checkpoint(tmp_path):
         logits, _ = eager.prefill(ids)
         torch.testing.assert_close(lazy.logits(h[-1]), logits, rtol=0, atol=0)
     assert lazy.generate(windows[0], 6) == eager.generate(windows[0], 6)
+
+
+@pytest.fixture(scope="module")
+def moe_bundle(tmp_path_factory):
+    """The tiny LFM2-MoE's RTN Q4 bundle: (config, fp32 weights, path, header)."""
+    c, w = tiny_lfm2_moe()
+    path = str(tmp_path_factory.mktemp("lfm2_moe") / "tiny.bundle")
+    header = bundle.write(path, c.to_dict(), *build_tensors(c, w))
+    return c, w, path, header
+
+
+def test_moe_bundle_layout(moe_bundle):
+    c, w, path, header = moe_bundle
+    m, entries = c.moe, len(c.moe_layers) * c.moe.experts
+    shapes = {name: tuple(t["shape"]) for name, t in header["tensors"].items()}
+    assert shapes["moe.w13"] == (entries, 1, 2 * m.ff, c.dim) and shapes["moe.w2"] == (entries, 2, c.dim, m.ff // 2)
+    assert shapes["moe.w13.scale"] == (entries, 1, 2 * m.ff // 128, c.dim // 64, 128)
+    assert shapes["moe.w2.scale"] == (entries, 2, c.dim // 128, m.ff // 2 // 64, 128)
+    # The dense layers' w2 has the experts' K-slice width.
+    assert shapes["ffn.w13"] == (m.dense_layers, 1, 2 * c.ff, c.dim) and shapes["ffn.w2"] == (
+        m.dense_layers,
+        2 * c.ff // m.ff,
+        c.dim,
+        m.ff // 2,
+    )
+    assert shapes["op_norm"] == shapes["ffn_norm"] == (c.layers, c.dim)
+    for name, key in (("moe.router", "gate.weight"), ("moe.bias", "expert_bias")):
+        stored = torch.stack([w[f"model.layers.{i}.feed_forward.{key}"] for i in c.moe_layers])
+        assert torch.equal(bundle.read_tensor(path, header, name), stored)
+    assert all(header["quant"][name] == {"bits": 4, "group": 64, "block": 128, "normal_scales": True} for name in ("moe.w13", "moe.w2"))
+    assert header["config"]["model_type"] == "lfm2_moe" and Config.from_dict(header["config"]) == c
+
+
+def test_moe_bundle_round_trip(moe_bundle):
+    """Unpacking the panels and blocked scales gives each expert's RTN levels and fp16 scales."""
+    c, w, path, header = moe_bundle
+
+    def read(name):
+        layout = Q4Layout.of(header, name)
+        codes = unpack_levels(layout.row_bytes(bundle.read_tensor(path, header, name)), layout.bits)
+        return codes.long(), row_scales(bundle.read_tensor(path, header, name + ".scale"))  # [entries, slices, rows, ...]
+
+    (w13, s13), (w2, s2) = read("moe.w13"), read("moe.w2")
+    experts = [f"model.layers.{i}.feed_forward.experts.{e}." for i in c.moe_layers for e in range(c.moe.experts)]
+    for entry, p in enumerate(experts):
+        (u1, sc1, _, _), (u3, sc3, _, _), (u2, sc2, _, _) = (rtn(w[p + name], 4, 64) for name in ("w1.weight", "w3.weight", "w2.weight"))
+        assert torch.equal(w13[entry, 0], torch.cat([u1, u3]).long() - 8)
+        assert torch.equal(s13[entry, 0], torch.cat([sc1, sc3]).half())
+        # The two K-slices are w2's column halves.
+        assert torch.equal(w2[entry].transpose(0, 1).reshape(c.dim, c.moe.ff), u2.long() - 8)
+        assert torch.equal(s2[entry].transpose(0, 1).reshape(c.dim, -1), sc2.half())
+
+
+def test_moe_bundle_from_lazy_checkpoint(moe_bundle, tmp_path):
+    """quantize.py --rtn reads a checkpoint one tensor at a time: the same bundle."""
+    from safetensors.torch import save_file
+
+    c, w, path, _ = moe_bundle
+    save_file({name: t for name, t in w.items() if name != "lm_head.weight"}, tmp_path / "model.safetensors")
+    lazy = tmp_path / "lazy.bundle"
+    bundle.write(str(lazy), c.to_dict(), *build_tensors(c, LazyWeights(tmp_path)))
+    assert lazy.read_bytes() == Path(path).read_bytes()
+
+
+def decode_moe(w, c, layer, x, residual, slices):
+    """The decode kernel's MoE layer, one token (a row) at a time: an fp32
+    router and sigmoid, the bias for the choice, top-k by score with the
+    lower index on ties, int16 input and hidden vectors, w2 one K-slice at a
+    time, and the residual plus each weighted expert output, best first."""
+
+    def int16(v):
+        codes, scale = quantize_int16(v)
+        return codes * scale
+
+    m, f = c.moe, f"model.layers.{layer}.feed_forward."
+    out = residual.clone()
+    for t in range(len(x)):
+        row = x[t : t + 1]
+        s = torch.sigmoid(row @ w[f + "gate.weight"].t())[0]
+        choice = (s + w[f + "expert_bias"]).tolist()
+        chosen = sorted(range(m.experts), key=lambda e: (-choice[e], e))[: m.top_k]
+        weights = s[chosen] / (s[chosen].sum() + 1e-6) * m.scaling
+        a = int16(row)
+        for e, weight in zip(chosen, weights):
+            q = f"{f}experts.{e}."
+            h = int16(silu(a @ w[q + "w1.weight"].t()) * (a @ w[q + "w3.weight"].t()))
+            y = sum(part @ w2.t() for part, w2 in zip(h.chunk(slices, 1), w[q + "w2.weight"].chunk(slices, 1)))
+            out[t] = out[t] + (y * weight)[0]
+    return out
+
+
+def test_moe_device_arithmetic_matches_per_token(moe_bundle):
+    c, _, path, _ = moe_bundle
+    model = BundleModel(path)
+    assert model.w2_slices == model.decode_model.w2_slices == 2
+    torch.manual_seed(2)
+    x, residual = torch.randn(12, c.dim), torch.randn(12, c.dim)
+    for layer in c.moe_layers:
+        want = decode_moe(model.w, c, layer, x, residual, 2)
+        # A decode step is one token: bit for bit.
+        for t in range(len(x)):
+            assert torch.equal(model._add_ffn(layer, x[t : t + 1], residual[t : t + 1])[0], want[t])
+        # Rows batched by expert: the same, up to the order of fp32 sums,
+        # which can move a hidden value to the next int16 step.
+        torch.testing.assert_close(model._add_ffn(layer, x, residual), want, rtol=0, atol=1e-4)
+        torch.testing.assert_close(model._moe(layer, x), want - residual, rtol=0, atol=1e-4)
+
+
+def test_moe_streamed_bundle_matches_bundle_model(moe_bundle):
+    c, _, path, _ = moe_bundle
+    streamed, eager = StreamedBundleModel(path), BundleModel(path)
+    torch.manual_seed(3)
+    ids = torch.randint(c.vocab, (21,))
+    with torch.no_grad():
+        want = eager.logits(eager.run(ids, eager.new_state()))
+        torch.testing.assert_close(streamed.logits(streamed.layer_major([ids])[0]), want, rtol=0, atol=1e-5 * want.abs().max().item())
+    assert streamed.generate(ids, 5) == eager.generate(ids, 5)
+    with pytest.raises(ValueError, match="decode arithmetic only"):
+        BundleModel(path, prefill_int8="all")

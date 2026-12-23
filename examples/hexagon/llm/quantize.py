@@ -3,12 +3,16 @@
     python quantize.py --model Qwen3-8B-dir --rtn --out qwen3.bundle
     python quantize.py --model Qwen3-8B-dir --calib train.txt --samples 32 --out qwen3-gptq.bundle
     python quantize.py --model LiquidAI-LFM2-1.2B-dir --out lfm2.bundle
+    python quantize.py --model LiquidAI-LFM2-8B-A1B-dir --rtn --out lfm2-8b-a1b.bundle
     python quantize.py --model ... --eval lfm2.bundle --text wikitext2_test.txt
 
 RTN reads one layer at a time, with symmetric 4-bit codes and one fp16
 scale per 64 columns. Qwen3's embedding and head each have 8-bit rows.
 For an untied head the panel has zero rows up to the next multiple of 512.
 The reference scores just the vocabulary in the config.
+
+LFM2-MoE packs with RTN only, one expert at a time
+([docs/lfm2_moe.md](docs/lfm2_moe.md)).
 
 Qwen3 GPTQ calibrates the projections layer by layer, keeping the same
 8-bit RTN embedding and head. Use a disk-backed TMPDIR for the packed
