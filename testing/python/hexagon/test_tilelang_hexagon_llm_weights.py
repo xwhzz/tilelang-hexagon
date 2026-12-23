@@ -17,6 +17,7 @@ from engine.model.config import CONV, FULL, Config  # noqa: E402
 from engine.model.reference import LazyWeights  # noqa: E402
 from engine.weights.evaluate import BundleModel, StreamedBundleModel  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
+from engine.weights.q4_layout import row_scales  # noqa: E402
 from engine.model.tiny import random_weights, tiny_lfm3  # noqa: E402
 from engine.weights.rtn import rtn  # noqa: E402
 from engine.weights.tiny_q4 import tiny_qwen3  # noqa: E402
@@ -53,6 +54,28 @@ def test_quantization_records_stored_scale_classification(tmp_path, scale):
     with open(path, "r+b") as f:
         f.truncate(header["data_offset"])
     assert bundle.has_normal_scales(path, bundle.read_header(path)) is expected
+
+
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_all_zero_group_gets_the_smallest_normal_scale(tmp_path, calibrated):
+    """An all-zero group's levels are all 0, so any scale is exact. The
+    packer stores 2^-14, which keeps normal_scales, for RTN and GPTQ alike."""
+    c = Config(vocab=128, dim=128, ff=128, heads=2, kv_heads=1, head_dim=64, layer_types=(CONV, FULL))
+    weights = random_weights(c)
+    key = "model.layers.0.conv.in_proj.weight"
+    weights[key][5, 64:] = 0  # row 5's second group of 64 columns
+    q = None
+    if calibrated:
+        q = {name: rtn(t, 4, 64) for name, t in weights.items() if name.endswith("_proj.weight") or ".feed_forward." in name}
+        q["lm_head.weight"] = rtn(weights["lm_head.weight"], 8, None)
+    path = str(tmp_path / "zero.bundle")
+    header = bundle.write(path, c.to_dict(), *build_tensors(c, weights, q))
+    assert header["quant"]["conv.in_proj"]["normal_scales"] and bundle.has_normal_scales(path, header)
+    expected = rtn(weights[key], 4, 64)[1].half()
+    assert expected[5, 1] == 0  # RTN's clamped scale rounds to an fp16 zero
+    expected[5, 1] = 2**-14
+    assert torch.equal(row_scales(bundle.read_tensor(path, header, "conv.in_proj.scale"))[0, 0], expected)
+    assert torch.equal(BundleModel(path).w[key][5, 64:], torch.zeros(64))
 
 
 @pytest.mark.parametrize("recorded", [{}, {"a": True}, {"a": True, "b": True}, {"a": False, "b": True}, {"a": True, "b": False}])

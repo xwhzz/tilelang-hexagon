@@ -13,6 +13,8 @@ from .gptq import _Q4Store
 from .q4_layout import BLOCK, GROUP, HEAD_ALIGNMENT, SLICE, Q4Layout
 from .rtn import rtn
 
+ZERO_GROUP_SCALE = 2.0**-14  # the smallest normal fp16
+
 
 def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
     """Pack GPTQ results `q`, or round the checkpoint to nearest as it is read.
@@ -49,8 +51,11 @@ def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
                 sc = torch.nn.functional.pad(sc, (0, 0, 0, rows - c.heads))
             if codes.shape != (rows, cols):
                 raise ValueError(f"{name} has shape {tuple(codes.shape)}, expected {(rows, cols)}")
-            scales.append(layout.pack_scales(sc))
-            return layout.pack(codes.sub_(2 ** (bits - 1)))
+            levels = codes.sub_(2 ** (bits - 1))
+            # An all-zero group's scale is arbitrary: the smallest normal fp16 keeps normal_scales for the prefill paths.
+            zero = (levels.view(*sc.shape, group) == 0).all(-1)
+            scales.append(layout.pack_scales(torch.where(zero, ZERO_GROUP_SCALE, sc)))
+            return layout.pack(levels)
 
         def chunks():
             scales.clear()
