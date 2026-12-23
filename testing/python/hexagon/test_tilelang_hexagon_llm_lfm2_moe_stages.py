@@ -1,0 +1,704 @@
+"""LFM2-MoE's placements (stages.plan_lfm2_moe): the layer split over DSP
+processes, over both SA8650 cDSPs, and streamed weights on one process; their
+buffers and argument binding against a fake Session; the Decoder, bench.py,
+generate.py and ppl.py on LFM2-MoE bundles; and, on the device, the tiny model
+through the Decoder against the host decode reference.
+"""
+
+import json
+import os
+import struct
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+import torch
+
+from tilelang.engine.lower import extrac_params
+from tilelang.hexagon.runtime import session as runtime
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
+from engine.kernels.lfm import decode_moe_q4 as moe  # noqa: E402
+from engine.kernels.lfm.decode_q4 import rope_tables  # noqa: E402
+from engine.model import windows  # noqa: E402
+from engine.model.config import Config  # noqa: E402
+from engine.model.tiny import tiny_lfm2_moe_decode  # noqa: E402
+from engine.runtime import stages  # noqa: E402
+from engine.runtime.decoder import Decoder  # noqa: E402
+from engine.weights import bundle  # noqa: E402
+from engine.weights.q4 import build_tensors  # noqa: E402
+from llm_test_utils import DEVICE, MULTI_PROCESS  # noqa: E402
+from test_tilelang_hexagon_llm_lfm2_moe_decode import LOGITS_TOL, STATE_TOL, _real_config, reference  # noqa: E402
+
+GiB = 1 << 30
+V73, V79 = ({"kind": "hexagon", "mcpu": f"hexagon{arch}"} for arch in ("v73", "v79"))
+
+
+@pytest.fixture(scope="module")
+def moe_bundle(tmp_path_factory):
+    """The tiny LFM2-MoE decode model (tiny_lfm2_moe_decode), rounded to nearest into a Q4 bundle."""
+    c, w = tiny_lfm2_moe_decode()
+    path = str(tmp_path_factory.mktemp("lfm2_moe_stages") / "tiny.bundle")
+    bundle.write(path, c.to_dict(), *build_tensors(c, w))
+    return c, path
+
+
+def _header(c: Config) -> dict:
+    """The bundle header of config c, without the weights: LFM2-8B-A1B's
+    for _real_config()."""
+    D, HD, E = c.dim, c.head_dim, c.moe.experts
+    weights = {"model.embedding_norm.weight": torch.ones(D)}
+    for i in range(c.layers):
+        p = f"model.layers.{i}."
+        weights[p + "operator_norm.weight"] = weights[p + "ffn_norm.weight"] = torch.ones(D)
+        if c.is_attention(i):
+            weights[p + "self_attn.q_layernorm.weight"] = weights[p + "self_attn.k_layernorm.weight"] = torch.ones(HD)
+        else:
+            weights[p + "conv.conv.weight"] = torch.ones(D, 1, 3)
+        if c.is_moe_layer(i):
+            weights[p + "feed_forward.gate.weight"] = torch.zeros(E, D)
+            weights[p + "feed_forward.expert_bias"] = torch.zeros(E)
+    tensors, quant = build_tensors(c, weights)
+    entries = {}
+    for name, (_, dtype, shape, layout) in tensors.items():
+        entries[name] = dict(dtype=dtype, shape=list(shape), layout=layout, nbytes=int(np.prod(shape)) * bundle._BITS[dtype] // 8)
+    return {"config": c.to_dict(), "tensors": entries, "quant": quant}
+
+
+@pytest.fixture(scope="module")
+def big():
+    c = _real_config()
+    return c, _header(c)
+
+
+def _write_header(path, header) -> str:
+    """A header-only bundle: all a host needs of a bundle on the device."""
+    tensors, offset = {}, 0
+    for name, t in header["tensors"].items():
+        tensors[name] = {**t, "offset": offset}
+        offset = bundle._pad(offset + t["nbytes"])
+    raw = json.dumps({"config": header["config"], "quant": header["quant"], "tensors": tensors}).encode()
+    Path(path).write_bytes(bundle.MAGIC + struct.pack("<Q", len(raw)) + raw)
+    return str(path)
+
+
+# ---------------------------------------------------------------- planner
+
+
+@pytest.mark.parametrize("capacity", [4096, 16384, 32768])
+@pytest.mark.parametrize("target", [V79, V73, "domains"], ids=["phone", "board", "domains_3_4"])
+def test_8b_layer_split(big, target, capacity):
+    """Two processes, cut at layer 13, where the larger of the two mappings is
+    the smallest; each stage's experts in a buffer of their own, below 2 GiB."""
+    c, h = big
+    options = {"domains": [3, 4]} if target == "domains" else {"target": target}
+    parts, plan = stages.plan_lfm2_moe(c, h, capacity, "auto", capacity, **options)
+    assert [(st.layers, st.process, st.first, st.last) for st in parts] == [(range(13), 0, True, False), (range(13, 24), 1, False, True)]
+    v73 = target != V79
+    assert plan.budget == (3584 if v73 else 3960) << 20 and plan.turn_bytes == 4096 and plan.streamed_budget == 0
+    totals = plan.check()
+    assert max(totals) <= plan.budget
+    cost = [stages.lfm2_moe_stage_bytes(c, h, capacity, r) for r in (range(13), range(13, 24))]
+    for cut in (12, 14):
+        assert max(stages.lfm2_moe_stage_bytes(c, h, capacity, r) for r in (range(cut), range(cut, 24))) > max(cost)
+    # The bytes the cost counts are all mapped, and scratch adds little.
+    assert all(0 < total - n < 4 << 20 for total, n in zip(totals, cost))
+    b = plan.buffers
+    assert b["tokens"].processes == [0, 1] and b["xs"].processes is None and b["stops"].processes == [1]
+    assert b["embedding"].processes == [0] and b["classifier"].processes == [1] and b["logits"].processes == [1]
+    assert b["cos"].processes == [0, 1] and plan.temporary == [18 * 2 * 2048 * 4, 0]
+    entry = sum(h["tensors"][k]["nbytes"] // 704 for k in stages.MOE_EXPERTS)
+    for i, moe_layers in enumerate((11, 11)):
+        assert b[i, "experts"].nbytes == -(-moe_layers * 32 * entry // 4096) * 4096
+        for key in ("experts", "weights", "kv_k", "kv_v", "scratch"):
+            assert b[i, key].nbytes < 1 << 31 and b[i, key].processes == [i] and not b[i, key].streamed
+        assert b[i, "kv_k"].nbytes == 3 * 8 * capacity * 64 * 4
+        root, offset, size = plan.views[i, "moe.w2"]
+        assert root == (i, "weights") and offset % 128 == 0 and size == h["tensors"]["moe.w2"]["nbytes"] // 704 * 32 * moe_layers
+    # Each stage's absent arguments are 128-byte placeholders of its own.
+    assert plan.views[0, "head"][2] == plan.views[1, "embed"][2] == plan.views[1, "ffn.w13"][2] == 128
+    assert (0, "tokens") not in plan.views and (1, "tokens") not in plan.views
+
+
+@pytest.mark.parametrize(
+    ("target", "capacity", "counts"),
+    [
+        (V79, 4096, [8] * 3),
+        (V79, 16384, [8] * 3),
+        (V79, 32768, [6] * 4),
+        (V73, 4096, [8] * 3),
+        (V73, 16384, [6] * 4),
+        (V73, 32768, [6] * 4),
+    ],
+)
+def test_8b_streamed(big, target, capacity, counts):
+    """The fewest equal stages from three whose largest pair of consecutive
+    stages fits beside the resident KV, endpoints and scratch."""
+    c, h = big
+    parts, plan = stages.plan_lfm2_moe(c, h, capacity, "auto", capacity, target=target, streamed=True)
+    assert [len(st.layers) for st in parts] == counts and {st.process for st in parts} == {0}
+    assert [i for st in parts for i in st.layers] == list(range(24))
+    streamed = [k for k, buf in plan.buffers.items() if buf.streamed]
+    assert streamed == [(i, k) for i in range(len(counts)) for k in ("experts", "weights")]
+    sizes = [plan.buffers[i, "experts"].nbytes + plan.buffers[i, "weights"].nbytes for i in range(len(counts))]
+    assert plan.streamed_budget == max(a + b for a, b in zip(sizes, sizes[1:] + sizes[:1]))
+    pinned = sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)
+    # The chat checkpoint's copy of the 18 conv states may join them.
+    assert plan.temporary == [18 * 2 * 2048 * 4]
+    assert plan.check() == [pinned + plan.temporary[0] + plan.streamed_budget + plan.turn_bytes + plan.schedule_bytes]
+    assert plan.check()[0] <= plan.budget
+    assert all(not plan.buffers[i, k].streamed for i in range(len(counts)) for k in ("kv_k", "kv_v", "scratch") if (i, k) in plan.buffers)
+    if target == V73:
+        assert plan.turn_bytes == 4096 and plan.streamed_budget <= plan.grant_limit
+    # One stage fewer does not fit.
+    fewer = [range(i * 24 // (len(counts) - 1), (i + 1) * 24 // (len(counts) - 1)) for i in range(len(counts) - 1)]
+    if len(fewer) >= 3:
+        stage_list = stages._stages(fewer, True)
+        with pytest.raises(ValueError, match="budget"):
+            stages._lfm2_moe_buffers(c, h, capacity, capacity, stage_list, True, arch=target["mcpu"][-3:]).check()
+
+
+def test_8b_long_contexts(big):
+    """Resident fp32 KV: the phone's layer split reaches the model's 128K;
+    the board needs a third process, so both cDSPs alone do not fit."""
+    c, h = big
+    parts, plan = stages.plan_lfm2_moe(c, h, 131072, "auto", 131072, target=V79)
+    assert [st.layers for st in parts] == [range(13), range(13, 24)] and max(plan.check()) <= plan.budget
+    parts, _ = stages.plan_lfm2_moe(c, h, 131072, "auto", 131072, target=V73)
+    assert len(parts) == 3
+    with pytest.raises(ValueError, match="layers 0 to 12 need at least .* v73 IOVA bank budget"):
+        stages.plan_lfm2_moe(c, h, 131072, "auto", 131072, domains=[3, 4])
+    with pytest.raises(ValueError, match="process 0 needs .* v73 IOVA bank budget"):
+        stages.plan_lfm2_moe(c, h, 131072, "auto", 131072, target=V73, streamed=True)
+    # Streamed weights on the phone keep KV resident with more, smaller stages.
+    parts, plan = stages.plan_lfm2_moe(c, h, 65536, "auto", 65536, target=V79, streamed=True)
+    assert len(parts) == 5 and not plan.buffers[0, "kv_k"].streamed
+
+
+def test_8b_limits(big):
+    c, h = big
+    with pytest.raises(ValueError, match="layers 0 to 23 need at least .* process VA budget"):
+        stages.plan_lfm2_moe(c, h, 4096, 1, 4096, target=V79)
+    # A stage of 18 MoE layers: its experts pass a buffer's 2 GiB.
+    plan = stages._lfm2_moe_buffers(c, h, 4096, 4096, stages._stages([range(20), range(20, 24)]), False, arch="v79")
+    with pytest.raises(ValueError, match=r"buffer \(0, 'experts'\) needs 2246049792 bytes, expected a positive size below 2 GiB"):
+        plan.check()
+    with pytest.raises(ValueError, match="64-aligned"):
+        stages.plan_lfm2_moe(c, h, 4000, 2, 4000, target=V79)
+    with pytest.raises(ValueError, match="--streamed uses one process"):
+        stages.plan_lfm2_moe(c, h, 4096, 2, 4096, streamed=True)
+    with pytest.raises(ValueError, match="one domain per process"):
+        stages.plan_lfm2_moe(c, h, 4096, 3, 4096, domains=[3, 4])
+    with pytest.raises(ValueError, match="LFM2-MoE --processes must be auto or 1 to 4, got 5"):
+        stages.plan_lfm2_moe(c, h, 4096, 5, 4096)
+    h = json.loads(json.dumps(h))
+    h["quant"]["moe.w13"]["group"] = 128
+    with pytest.raises(ValueError, match="quantization for moe.w13"):
+        stages.plan_lfm2_moe(c, h, 4096, 2, 4096)
+    h["quant"]["moe.w13"]["group"] = 64
+    h["tensors"]["moe.router"]["dtype"] = "float16"
+    with pytest.raises(ValueError, match="byte count for moe.router"):
+        stages.plan_lfm2_moe(c, h, 4096, 2, 4096)
+
+
+@pytest.fixture
+def no_build(monkeypatch):
+    """Fail if an invalid request reaches a kernel, its lowering or a Session."""
+
+    def fail(*args, **kwargs):
+        pytest.fail("invalid options reached kernel creation, lowering or session setup")
+
+    monkeypatch.setattr(moe, "make_decode", fail)
+    monkeypatch.setattr(runtime, "lower_kernels", fail)
+    monkeypatch.setattr(runtime, "device_worker_capacity", fail)
+    for entry in ("__init__", "of_lowered", "_open"):
+        monkeypatch.setattr(runtime.Session, entry, fail)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"processes": 1}, "no LFM2-MoE placement fits at 4096 positions .* layers 0 to 23 need at least"),
+        ({"tensor_parallel": True}, "LFM2-MoE does not support --tensor-parallel yet. Use --domains 3,4"),
+        ({"overlap": True}, "--overlap overlaps W8A8 prefill batches"),
+        ({"streamed_kv": True}, "LFM2-MoE keeps its KV resident. Use --streamed"),
+        ({"w8a8": True}, "LFM2-MoE has no W8A8 prefill yet"),
+        ({"prefill_rows": 512}, "--prefill-rows takes auto or none, got 512"),
+        ({"prefill_workers": 4}, "Remove --workers"),
+        ({"profile_prefill": True}, "Remove --workers and --profile-prefill"),
+        ({"profile_decode": True}, "--profile-decode requires --tensor-parallel"),
+        ({"max_pos": 4000, "max_tokens": 4000}, "64-aligned"),
+        ({"streamed": True, "processes": 2}, "--streamed uses one process"),
+        ({"domains": [3, 4]}, "requires cDSP 4 on SA8650 Linux"),
+    ],
+)
+def test_8b_rejected_before_any_kernel(big, no_build, monkeypatch, tmp_path, options, message):
+    from tilelang.hexagon import target
+    from tilelang.hexagon.runtime import config
+
+    # The phone.
+    monkeypatch.setattr(config, "hlos", lambda: "android")
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: "v79")
+    path = _write_header(tmp_path / "8b.header", big[1])
+    with pytest.raises(ValueError, match=message):
+        Decoder(path, "/data/local/tmp/lfm2-8b-a1b-rtn.bundle", **options)
+
+
+def test_config_allows_q4_only():
+    c = _real_config()
+    c.require_device_model(fp16=False)
+    with pytest.raises(ValueError, match="LFM2-MoE device kernels require a Q4 bundle"):
+        c.require_device_model(fp16=True)
+
+
+# ---------------------------------------------------------------- binding
+
+
+class HostSession(runtime.Session):
+    """The real parameter plans and buffer views, in host memory. A step adds
+    pos0 + t and each stage's layer count to the token on its way through:
+    tokens[t + 1] = (tokens[t] + pos0 + t + layers) % vocab, or
+    scores[t] = -(...) while forced."""
+
+    @classmethod
+    def of_lowered(cls, lowered, *, dsp_arch, **options):
+        return cls(lowered, **options)
+
+    def __init__(self, kernels, *, processes, domains, streamed_budget=0):
+        self.processes, self._domains = processes, tuple(domains or [3] * processes)
+        self._multiple_domains = len(set(self._domains)) > 1
+        self.streamed_budget = streamed_budget
+        self._closed = False
+        self._allocations, self.storage, self.calls = {}, [], []
+        self.kernels = [runtime.SessionKernel(self, i, name, params, out) for i, (name, _, params, out) in enumerate(kernels)]
+
+    @property
+    def worker_capacities(self):
+        return (4,) * self.processes
+
+    def buffer(self, nbytes, processes=None, *, streamed=False, writable=False):
+        bid = len(self.storage)
+        procs = tuple(range(self.processes) if processes is None else processes)
+        a = runtime._BufferAllocation(bid, nbytes, 1, processes=procs, streamed=streamed, writable=writable)
+        self._allocations[bid] = a
+        self.storage.append(bytearray(nbytes))
+        return runtime.DeviceBuffer(self, bid, nbytes, processes=procs, _allocation=a)
+
+    def _read(self, bid, offset, n):
+        return bytes(self.storage[bid][offset : offset + n])
+
+    def _write(self, bid, offset, raw):
+        self.storage[bid][offset : offset + len(raw)] = raw
+
+    def _load(self, bid, offset, nbytes, path, start):
+        with open(path, "rb") as f:
+            f.seek(start)
+            return f.readinto(memoryview(self.storage[bid])[offset : offset + nbytes])
+
+    def run_sequence(self, operations):
+        # The chat checkpoint copies every stage's conv state.
+        from tilelang.hexagon.runtime.sequence import Copy
+
+        for op in operations:
+            assert isinstance(op, Copy)
+            op.dst.write(op.src.read(op.nbytes, op.src_offset), op.dst_offset)
+
+    def pipeline(self, calls, steps, *, dynamic=False, on_event=None, control=None):
+        _, groups, _ = self._pipeline_plan(calls)
+        for p, local in groups.items():
+            runtime._stage_schedule(p, local, steps, self.streamed_budget)
+        assert control is None
+        if dynamic:
+            *calls, (kernel, process, args) = calls
+            assert kernel is self.kernels[-1] and process == calls[-1][1]
+            output, stops, offset, n_forced, n_new = args
+            assert output is calls[-1][2][moe.BUFFER_ARGS.index("tokens")] and stops.processes == (process,) and offset.first == 0
+            stop_ids = struct.unpack("8i", stops.read())
+        named = [dict(zip(moe.BUFFER_ARGS, args)) for _, _, args in calls]
+        assert named[0]["tokens"] is named[-1]["tokens"] and all(a["xs"] is named[0]["xs"] for a in named)
+        self.calls.append((calls[0][2][-1].first, steps))
+        vocab = named[-1]["logits"].nbytes // 4
+        for s in range(steps):
+            for i, ((kernel, _, args), a) in enumerate(zip(calls, named)):
+                pos0, forced, step = args[-3:]
+                t = step.first + s
+                if i == 0:
+                    value = struct.unpack("i", a["tokens"].read(4, 4 * t))[0] + pos0 + t
+                else:
+                    value = struct.unpack("i", a["xs"].read(4))[0]
+                value += int(kernel.params[moe.BUFFER_ARGS.index("op_norm")].shape[0])
+                if i + 1 < len(calls):
+                    a["xs"].write(struct.pack("i", value))
+                elif t + 1 < forced:
+                    a["scores"].write(struct.pack("f", -value), 4 * t)
+                elif t + 1 < a["tokens"].nbytes // 4:
+                    a["tokens"].write(struct.pack("i", value % vocab), 4 * (t + 1))
+            if dynamic and s + 1 >= n_forced:
+                token = struct.unpack("i", output.read(4, 4 * (s + 1)))[0]
+                on_event(runtime.PipelineEvent(process, s, len(calls), 0, token))
+                if token in stop_ids or s + 2 == n_forced + n_new:
+                    return runtime.PipelineResult(s + 1, True)
+
+    def last_run_seconds(self):
+        return 0.25
+
+    def close(self):
+        self._closed = True
+        self.storage.clear()
+
+
+@pytest.fixture
+def host_session(monkeypatch):
+    # A Linux board with two cDSPs, even in a phone SDK environment.
+    from tilelang.hexagon import target
+    from tilelang.hexagon.runtime import config
+
+    monkeypatch.setattr(config, "hlos", lambda: "linux")
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: "v73")
+    monkeypatch.setattr(runtime, "Session", HostSession)
+    monkeypatch.setattr(runtime, "lower_kernels", lambda kernels, target: [("decode", "", extrac_params(f), out) for f, out in kernels])
+
+
+# The tiny model's placements: its layers (conv, attention, conv, attention,
+# conv; the first two dense) in one process, cut at 3 over two processes or
+# both cDSPs, and in three streamed stages, the first a single dense layer.
+PLACEMENTS = [
+    ({"processes": 1}, [range(5)]),
+    ({"processes": 2}, [range(3), range(3, 5)]),
+    ({"domains": [3, 4]}, [range(3), range(3, 5)]),
+    ({"processes": 3}, [range(2), range(2, 4), range(4, 5)]),
+    ({"streamed": True}, [range(1), range(1, 3), range(3, 5)]),
+]
+
+
+@pytest.mark.parametrize(("options", "parts"), PLACEMENTS, ids=["one", "two", "domains", "three", "streamed"])
+def test_bindings_and_feedback(moe_bundle, host_session, tmp_path, options, parts):
+    c, path = moe_bundle
+    h = bundle.read_header(path)
+    # The host needs only the header when the device loads the bundle.
+    header = tmp_path / "tiny.header"
+    header.write_bytes(Path(path).read_bytes()[: h["data_offset"]])
+    d = Decoder(str(header), path, 512, 300, **options)
+    try:
+        streamed = bool(options.get("streamed"))
+        assert d.moe and d.staged and d.prefill_rows is None and not d.w8a8
+        assert [st.layers for st in d.stages] == parts
+        assert d.session.domains == tuple(options.get("domains", [3] * (1 if streamed else len(parts))))
+        assert [st.process for st in d.stages] == [0 if streamed else i for i in range(len(parts))]
+        # One kernel per stage (no two have the same layer kinds), then the control stage.
+        assert [st.kernel for st in d.stages] == list(range(len(parts))) and len(d.session.kernels) == len(parts) + 1
+        sizes = list(map(len, d.session.storage))
+        assert sizes == sorted(sizes, reverse=True)
+        tables = [t.numpy().tobytes() for t in rope_tables(c, 512)]
+        for st in d.stages:
+            args = dict(zip(moe.BUFFER_ARGS, st.decode, strict=True))
+            plans = d.session.kernels[st.kernel].plans
+            assert [b.nbytes for b in st.decode] == [p.nbytes for p in plans[: len(moe.BUFFER_ARGS)]]
+            assert st.kv == [args["kv_k"], args["kv_v"]] and st.conv_state is args["conv_state"]
+            ranges = moe.stage_ranges(c, st.layers)
+            with open(path, "rb") as f:
+                for name in moe.BUNDLE_ARGS:
+                    buf = args[name]
+                    assert buf.streamed == (streamed and name in moe.STACKS)
+                    start = h["data_offset"] + h["tensors"][name]["offset"]
+                    if name in moe.STACKS:
+                        first, count = ranges[name]
+                        if not count:
+                            assert buf.nbytes == 128
+                            continue
+                        start += bundle.part_nbytes(h, name, first)
+                    elif not (st.first if name.startswith("embed") else st.last):
+                        assert buf.nbytes == 128
+                        continue
+                    f.seek(start)
+                    assert buf.read() == f.read(buf.nbytes), name
+            attends = any(map(c.is_attention, st.layers))
+            assert [args[k].read() == t for k, t in zip(("cos", "sin"), tables)] == [attends] * 2
+            # The token, the residual and the endpoints' outputs cross processes; the rest is the stage's own.
+            ends = sorted({d.stages[0].process, d.stages[-1].process})
+            assert args["tokens"].processes == (tuple(ends) if st.first or st.last else (st.process,))
+            assert args["xs"].processes == tuple(range(d.session.processes))
+            for key in ("logits", "scores", "sampling", "head", "final_norm"):
+                assert args[key].processes == (d.stages[-1].process if st.last else st.process,)
+            for key in ("kv_k", "kv_v", "conv_state", "x", "part", "ff", "cand", "moe.w13", "conv"):
+                assert args[key].processes == (st.process,) and not args[key]._allocation.writable
+        assert d.stops.processes == (d.stages[-1].process,)
+
+        ids = [1, 9, 23]
+        actual, _ = d.run(ids, 11, 257, len(ids))
+        for t in range(2, 257):
+            ids.append((ids[t] + 11 + t + 5) % c.vocab)
+        assert actual == ids
+        assert d.session.calls == [(0, 128), (128, 128), (256, 1)]
+        assert d.last_run_seconds() == 0.75
+        assert d.score([5, 8, 1]) == [-10.0, -14.0]
+        # A whole-capacity prompt through forced decode: the kernel suppresses the last prediction.
+        d.session.calls.clear()
+        d.prefill(ids + [0] * (300 - len(ids)))
+        assert d.session.calls == [(0, 128), (128, 128), (256, 44)] and d.last_run_seconds() == 0.75
+        # Token events through the control stage, a reused prefix, and a stop.
+        answer = next(d.stream([5, 8, 1], 4, chunk=4, reuse=True))
+        changed = [5, 8, 1, answer[0], 91]
+        assert [t for part in d.stream(changed, 2, reuse=True) for t in part] == d.generate(changed, 2)
+        expected = d.generate([5, 8, 1], 254)
+        assert list(d.stream([5, 8, 1], 254)) == [[t] for t in expected]
+        assert d.session.calls[-1] == (0, 256)
+        timings = []
+        assert list(d.stream([5, 8, 1], 254, stop_tokens=[8, 1, expected[0]], timings=timings)) == [[expected[0]]]
+        assert timings == [("decode", 3, 0.25)]
+        # The states the device keeps: KV of each attention layer, conv of each conv layer.
+        for st in d.stages:
+            for buf in st.kv:
+                buf.write(torch.arange(buf.nbytes // 4, dtype=torch.float32))
+            st.conv_state.write(torch.full((st.conv_state.nbytes // 4,), float(st.index)))
+        cache = d.kv_positions(3)
+        assert len(cache) == 2
+        for k, v, positions in cache:
+            assert k.shape == v.shape == (c.kv_heads, 3, c.head_dim) and positions.tolist() == [0, 1, 2]
+            assert k[1, 2, 5].item() == 512 * 64 + 2 * 64 + 5 + k[0, 0, 0].item()
+        conv = d.conv_states()
+        assert conv.shape == (3, 2, c.dim)
+        assert conv[:, 0, 0].tolist() == [float(i) for i, st in enumerate(d.stages) for layer in st.layers if not c.is_attention(layer)]
+        d.reset()
+        assert not d.conv_states().any()
+        with pytest.raises(ValueError, match="forced token"):
+            d.generate([c.vocab], 1)
+    finally:
+        d.close()
+
+
+def test_equal_stages_share_a_kernel(host_session, monkeypatch, tmp_path):
+    """Stages of the same layer kinds in the same order, with the same ends,
+    share a kernel: here two middle stages of one conv MoE layer each."""
+    from dataclasses import replace
+
+    from engine.model.config import CONV, FULL
+    from engine.model.tiny import random_weights
+
+    c = replace(tiny_lfm2_moe_decode()[0], layer_types=(CONV, FULL, CONV, CONV, CONV))
+    path = str(tmp_path / "convs.bundle")
+    bundle.write(path, c.to_dict(), *build_tensors(c, random_weights(c)))
+    parts = [range(2), range(2, 3), range(3, 4), range(4, 5)]
+
+    def plan(c, header, max_pos, max_tokens, placement):
+        chosen = stages._stages(parts)
+        buffers = stages._lfm2_moe_buffers(c, header, max_pos, max_tokens, chosen, False, arch=placement.arch)
+        buffers.check()
+        return chosen, buffers
+
+    monkeypatch.setattr(stages, "_plan_lfm2_moe", plan)
+    d = Decoder(path, max_pos=64, max_tokens=32, processes=4)
+    try:
+        assert [st.layers for st in d.stages] == parts
+        assert [st.kernel for st in d.stages] == [0, 1, 1, 2] and len(d.session.kernels) == 4
+        assert d.generate([7], 3) == [12, 18, 25]
+    finally:
+        d.close()
+
+
+def test_setup_closes_the_session_on_a_short_bundle(moe_bundle, host_session, monkeypatch, tmp_path):
+    closed = []
+
+    class ShortLoad(HostSession):
+        def close(self):
+            if not self._closed:
+                closed.append(self.calls)
+            super().close()
+
+    monkeypatch.setattr(runtime, "Session", ShortLoad)
+    empty = tmp_path / "empty"
+    empty.touch()
+    with pytest.raises(ValueError, match="ends inside"):
+        Decoder(moe_bundle[1], str(empty), max_pos=64, max_tokens=32, streamed=True)
+    assert closed == [[]]
+
+
+def test_binding_checks_every_argument_size(moe_bundle, host_session, monkeypatch):
+    allocate = stages.BufferPlan.allocate
+
+    def shorten(plan, *args):
+        bufs = allocate(plan, *args)
+        bufs[1, "part"] = bufs[1, "part"].at(0, 128)
+        return bufs
+
+    monkeypatch.setattr(stages.BufferPlan, "allocate", shorten)
+    with pytest.raises(ValueError, match="stage 1's part buffer has 128 bytes, its kernel takes 16384"):
+        Decoder(moe_bundle[1], max_pos=64, max_tokens=32, processes=2)
+
+
+# ---------------------------------------------------------------- command line
+
+
+def test_cli(big, monkeypatch, tmp_path, capsys):
+    import bench
+    import generate
+    import ppl
+
+    path = _write_header(tmp_path / "8b.header", big[1])
+    decoder = Mock(prefill_rows=None, w8a8=False, qwen3=False, moe=True, fp16=False, profile_decode=False, profile_prefill=False)
+    decoder.c.bos, decoder.c.vocab = 1, 65536
+    decoder.stages = [Mock(layers=range(13)), Mock(layers=range(13, 24))]
+    decoder.session.domains = (3, 4)
+    decoder.last_run_seconds.return_value = 0.25
+    make = Mock(return_value=decoder)
+    monkeypatch.setattr(bench, "Decoder", make)
+    # A whole-capacity forced prompt needs no extra token slot, as on Qwen3.
+    argv = ["bench", path, "device", "--domains", "3,4", "--max-pos", "4096", "--pp", "4096", "--tg", "128", "--prefill-rows", "none"]
+    monkeypatch.setattr(sys, "argv", argv)
+    bench.main()
+    assert make.call_args.kwargs["domains"] == [3, 4] and make.call_args.kwargs["max_pos"] == 4096
+    out = capsys.readouterr().out
+    assert "prefill: none, LFM2-MoE has no prefill kernel yet (forced decode, a token a step)" in out
+    assert "the layers' stages: [0, 13) [13, 24) on domains (3, 4)" in out
+    assert len(decoder.prefill.call_args.args[0]) == 4096
+    decoder.run.assert_called_with([1], 0, 128, 1, 0.0)
+
+    text = Mock(eos=7, stop_tokens=(7,))
+    text.chat.return_value = [1, 13, 27]
+    text.decode.return_value = "answer"
+
+    def stream(prompt, n, temperature, seed, *, chunk, timings, reuse, stop_tokens):
+        assert chunk is None and stop_tokens == (7,)
+        timings.append(("decode", 4, 0.25))
+        yield [17]
+        yield [7]
+
+    decoder.stream.side_effect = stream
+    monkeypatch.setattr(generate, "Decoder", make)
+    monkeypatch.setattr(generate, "Text", lambda _: text)
+    monkeypatch.setattr(sys, "argv", ["generate", path, "device", "ckpt", "--prompt", "hi", "--streamed", "--show-ids", "--max-new", "32"])
+    generate.main()
+    assert make.call_args.kwargs["streamed"] and make.call_args.kwargs["prefill_rows"] == "auto"
+    assert "reply IDs [17]" in capsys.readouterr().out
+
+    corpus = tmp_path / "text"
+    corpus.write_text("two windows")
+    monkeypatch.setattr(windows, "tokenize", lambda *_: torch.arange(2048))
+    decoder.score.return_value = [-1.0] * 1023
+    monkeypatch.setattr(ppl, "Decoder", make)
+    monkeypatch.setattr(sys, "argv", ["ppl", path, "device", "ckpt", "--text", str(corpus), "--windows", "2", "--processes", "2"])
+    ppl.main()
+    assert make.call_args.kwargs == {"prefill_rows": None, "processes": 2}
+    # The bundle's BOS starts each window.
+    assert [call.args[0][:2] for call in decoder.score.call_args_list] == [[1, 0], [1, 1023]]
+
+
+@pytest.mark.parametrize(
+    ("script", "options", "message"),
+    [
+        ("bench", "--tensor-parallel", "LFM2-MoE does not support --tensor-parallel"),
+        ("bench", "--domains 3,4 --overlap", "--overlap overlaps W8A8 prefill batches"),
+        ("bench", "--streamed-kv", "LFM2-MoE keeps its KV resident"),
+        ("bench", "--prefill-rows 512", "--prefill-rows takes auto or none"),
+        ("bench", "--w8a8", "LFM2-MoE has no W8A8 prefill yet"),
+        ("generate", "--tensor-parallel", "LFM2-MoE does not support --tensor-parallel"),
+        ("ppl", "--streamed-kv", "LFM2-MoE keeps its KV resident"),
+    ],
+)
+def test_cli_rejects_before_any_kernel(big, no_build, monkeypatch, tmp_path, capsys, script, options, message):
+    import importlib
+
+    module = importlib.import_module(script)
+    path = _write_header(tmp_path / "8b.header", big[1])
+    argv = [script, path, "device"]
+    if script == "generate":
+        monkeypatch.setattr(module, "Text", lambda _: Mock(chat=Mock(return_value=[1, 2])))
+        argv += ["ckpt", "--prompt", "hi"]
+    if script == "ppl":
+        monkeypatch.setattr(windows, "tokenize", lambda *_: torch.arange(2048))
+        corpus = tmp_path / "text"
+        corpus.write_text("text")
+        argv += ["ckpt", "--text", str(corpus)]
+    monkeypatch.setattr(sys, "argv", argv + options.split())
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 2 and message in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- device
+
+MAX_POS, MAX_TOKENS = 128, 64
+PROMPT = [1, 523, 77, 3001]
+STEPS = 9  # four forced steps, then six greedy ones
+
+
+def _device_run(c, path, **options) -> dict:
+    """The tiny model through the Decoder: greedy after a forced prompt, the
+    caches, forced scores, and the same tokens by events and in host chunks."""
+    d = Decoder(path, max_pos=MAX_POS, max_tokens=MAX_TOKENS, **options)
+    try:
+        out = {"stages": [st.layers for st in d.stages]}
+        out["ids"], out["logits"] = d.run(PROMPT, 0, STEPS, len(PROMPT))
+        out["kv"] = [t for k, v, _ in d.kv_positions(STEPS) for t in (k, v)]
+        out["conv"] = d.conv_states()
+        out["scores"] = d.score(out["ids"])
+        new = out["ids"][len(PROMPT) :]
+        # Events through the control stage, stopping at a token.
+        assert [t for part in d.stream(PROMPT, len(new)) for t in part] == new
+        assert list(d.stream(PROMPT, len(new), stop_tokens=[new[1]])) == [[t] for t in new[: new.index(new[1]) + 1]]
+        assert d.generate(PROMPT, len(new)) == new
+        # Calls of three steps continue where the last stopped.
+        d.CALL_STEPS = 3
+        d.reset()
+        ids, logits = d.run(PROMPT, 0, STEPS, len(PROMPT))
+        assert ids == out["ids"] and torch.equal(logits, out["logits"])
+        return out
+    finally:
+        d.close()
+
+
+def check_device_run(c, path, run, label):
+    """Teacher-forced with the device's tokens, the reference's greedy token
+    at every free step, its forced log-probabilities, final logits and state."""
+    ids = run["ids"]
+    _, ref, state = reference(path, ids, STEPS)
+
+    def rel(got, want):
+        got, want = np.asarray(got, np.float64), np.asarray(want, np.float64)
+        return float(np.abs(got - want).max() / np.abs(want).max())
+
+    for t in range(len(PROMPT) - 1, STEPS):
+        assert ids[t + 1] == int(np.argmax(ref[t]["logits"])), f"{label}: step {t}"
+    logp = [torch.log_softmax(torch.from_numpy(r["logits"]).double(), -1)[ids[t + 1]].item() for t, r in enumerate(ref)]
+    assert np.allclose(run["scores"], logp, rtol=1e-3, atol=1e-3), (run["scores"], logp)
+    stats = {"logits": rel(run["logits"], ref[-1]["logits"])}
+    kv = [t.numpy() for pair in zip(state.k, state.v) for t in pair]
+    stats["kv"] = max(rel(got.numpy(), want) for got, want in zip(run["kv"], kv, strict=True))
+    stats["conv"] = rel(run["conv"].numpy(), torch.stack(state.conv).numpy())
+    print(
+        f"\n{label}: stages {[(r.start, r.stop) for r in run['stages']]}, ids {ids[len(PROMPT) :]}, "
+        + ", ".join(f"{k} {v:.2e}" for k, v in stats.items())
+    )
+    assert stats["logits"] <= LOGITS_TOL and stats["kv"] <= STATE_TOL and stats["conv"] <= STATE_TOL, stats
+
+
+DEVICE_PLACEMENTS = [
+    pytest.param({"processes": 1}, id="one"),
+    pytest.param({"processes": 2}, id="two", marks=MULTI_PROCESS),
+    pytest.param({"streamed": True}, id="streamed"),
+]
+
+
+@DEVICE
+@pytest.mark.parametrize("options", DEVICE_PLACEMENTS)
+def test_decoder_matches_the_reference_device(moe_bundle, options):
+    c, path = moe_bundle
+    run = _device_run(c, path, **options)
+    check_device_run(c, path, run, f"Decoder({options})")
+
+
+@pytest.mark.skipif(
+    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("TL_HEXAGON_DOMAINS") != "3,4",
+    reason="requires both SA8650 cDSPs",
+)
+def test_domains_match_the_reference_device(moe_bundle):
+    """The layer split over both cDSPs, and the same kernels on one."""
+    c, path = moe_bundle
+    across = _device_run(c, path, domains=[3, 4])
+    check_device_run(c, path, across, "Decoder(domains=[3, 4])")
+    local = _device_run(c, path, domains=[3, 3])
+    assert local["ids"] == across["ids"] and local["scores"] == across["scores"]
+    for a, b in zip([local["logits"], *local["kv"], local["conv"]], [across["logits"], *across["kv"], across["conv"]], strict=True):
+        assert torch.equal(a, b)

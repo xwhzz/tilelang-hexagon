@@ -1,13 +1,17 @@
-# LFM2-8B-A1B (LFM2-MoE) on the host
+# LFM2-8B-A1B (LFM2-MoE) on Hexagon
 
-[LLM examples](../README.md) · [LFM2-1.2B](lfm2.md)
+[LLM examples](../README.md) · [LFM2-1.2B](lfm2.md) · [Placements](placements.md) · [Phone commands](#phone-commands-android-v79) · [Board commands](#board-commands-sa8650-linux-v73)
 
 The host reference runs `LiquidAI/LFM2-8B-A1B`, LFM2 with a sparse mixture
 of experts (MoE) in its FFNs. `quantize.py --rtn` packs it into a Q4
 bundle, and `quantize.py --eval` scores the bundle on the host with the
-decode kernels' arithmetic. Its staged Q4 decode kernel is
-[below](#decode-kernel); the DSP runtime does not run it yet, and
-`convert.py` rejects the model.
+decode kernels' arithmetic. On the device, `generate.py`, `bench.py` and
+`ppl.py` run the bundle through its [staged Q4 decode](#decode-kernel), on
+two processes of the phone's cDSP, on both cDSPs of the SA8650 board, or
+on one process with streamed weights ([placements](#placements)). The
+model has no prefill kernel yet, so prompts run through the decode, a
+token a step. `convert.py` rejects the model: its device kernels need the
+Q4 bundle.
 
 ## Model
 
@@ -131,6 +135,101 @@ on this text, not because rounding helps.
 
 Compare quantizations of this model with each other, window by window,
 rather than with bf16.
+
+## Placements
+
+The bundle is larger than the 3960 MiB a DSP process maps, so every
+placement cuts the layers into [stages](#decode-kernel) that run in strict
+order for each token. A stage's experts are 32 a layer, all mapped: the
+routes only choose which of them a worker reads.
+
+| Placement | Options | Stages at 4096 positions | Mapped per process |
+|---|---|---|---|
+| Layer split, one cDSP | `--processes auto` (the default) or `--processes 2` | layers 0–12 and 13–23, a process each | 2.24 and 2.18 GiB |
+| Layer split, both SA8650 cDSPs | `--domains 3,4` | the same, one on each cDSP | 2.24 and 2.18 GiB |
+| Streamed weights, one process | `--streamed` | three stages of eight layers | 3.26 GiB at most, 2.91 GiB of it streamed |
+
+- **Layer split.** `--processes auto` takes the fewest processes that fit,
+  two, and cuts where the larger process maps the least. The first process
+  holds the embedding, the last the head, and each its layers' weights,
+  KV cache and conv state. A larger `--processes` count or a `--domains`
+  list with repeated IDs splits further.
+- **Both cDSPs.** `--domains 3,4` runs the same two stages, the first on
+  cDSP0 and the second on cDSP1, in strict turns.
+- **Streamed weights.** One process maps only the current and the next
+  stage's weights. The planner takes the fewest stages, from three, of equal
+  layer counts whose largest pair of consecutive stages fits beside the
+  resident KV, embedding, head and scratch: three of eight layers up to
+  16K positions on the phone and four of six at 32K. KV always stays
+  resident; `--streamed-kv` is Qwen3's. On the board, prefer `--domains
+  3,4`: [releasing streamed mappings](placements.md#mapping-budgets) is slow
+  there.
+- `--tensor-parallel` and `--overlap` do not run LFM2-MoE yet.
+
+The planner checks each placement's mappings, the [per-target
+budgets](placements.md#mapping-budgets) and the 2 GiB limit of a buffer
+before it opens a Session. A stage's experts' w1 and w3 map as a buffer of
+their own, 1.37 GB for 11 MoE layers, and the rest of its weights as
+another. `--max-pos` sets the context and the token capacity, 4096 by
+default and a multiple of 64. The fp32 KV cache takes 24 KiB a position
+for the 6 attention layers, half of it in each process of the layer split.
+These planner limits use the RTN bundle, with token slots equal to the
+context. Each row gives the last context that fits and the next one the
+planner rejects:
+
+| Target and placement | Last fit | First rejection |
+|---|---:|---:|
+| Phone, layer split, two processes | 143616 | 143680 |
+| Phone, streamed weights (24 stages at the limit) | 139904 | 139968 |
+| Board, layer split on `--domains 3,4` or `3,3` | 112192 | 112256 |
+| Board, streamed weights (24 stages at the limit) | 124096 | 124160 |
+
+So the phone's layer split covers the model's 128K context. Streamed
+weights take more stages as the resident KV grows: three at 4096 positions,
+four at 32K on the phone, and 24, a layer each, at the limit.
+
+Each stage is a kernel of its own, since a stage unrolls its layers;
+stages of the same layer kinds in the same order share one. The first run
+of a placement lowers and builds its kernels: for the 8B, about a minute to
+lower and two to four minutes to build each. Later runs reuse them.
+
+## Phone commands (Android, v79)
+
+Copy the full bundle to the phone, and keep the bundle or its
+[header](qwen3.md#copy-the-header) on the host. `MODEL` needs only the
+tokenizer's files. Use domain 3 and run one command at a time.
+
+    H=lfm2-8b-a1b-rtn.bundle
+    D=/data/local/tmp/lfm2-8b-a1b-rtn.bundle
+    MODEL=/path/to/LFM2-8B-A1B
+
+    # Layer split: two resident processes on one cDSP
+    python bench.py "$H" "$D" --pp 0 --tg 128
+
+    # Streamed weights: one process
+    python bench.py "$H" "$D" --streamed --pp 0 --tg 128
+
+    python generate.py "$H" "$D" "$MODEL" --show-ids --max-new 32 \
+        --prompt "Explain why the sky looks blue during the day in two short paragraphs."
+    python ppl.py "$H" "$D" "$MODEL" --text wikitext2_test.txt --windows 4
+
+`generate.py` prints the reply as its tokens arrive and stops on the end of
+the turn. `bench.py --pp N` measures forced decode of a prompt, until the
+prefill kernel lands; it reports `prefill: none, LFM2-MoE has no prefill
+kernel yet`.
+
+## Board commands (SA8650 Linux, v73)
+
+Set `H` and `MODEL` as above and `D` to the bundle's path on the board.
+
+    D=/data/local/tmp/lfm2-8b-a1b-rtn.bundle
+
+    # Layer split across both cDSPs, in strict turns
+    python bench.py "$H" "$D" --domains 3,4 --pp 0 --tg 128
+
+    python generate.py "$H" "$D" "$MODEL" --domains 3,4 --show-ids --max-new 32 \
+        --prompt "Explain why the sky looks blue during the day in two short paragraphs."
+    python ppl.py "$H" "$D" "$MODEL" --domains 3,4 --text wikitext2_test.txt --windows 4
 
 ## Decode kernel
 

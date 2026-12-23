@@ -2,7 +2,8 @@
 including BOS when present), each scored by the decode with every token forced
 (``Decoder.score``), the windows that ``quantize.py --eval`` scores on the
 host. Scoring builds no prefill kernel (`prefill_rows=None`), so neither
-the W8A8 prefill nor its opt-out applies: the perplexity is the decode's.
+the W8A8 prefill nor its opt-out applies: the perplexity is the decode's. The
+placement options apply as in generate.py, for Qwen3 and LFM2-MoE too.
 
     python ppl.py <bundle> <bundle on the device> <checkpoint dir> --text wikitext2_test.txt --windows 40
 

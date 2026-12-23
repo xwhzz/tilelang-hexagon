@@ -780,7 +780,7 @@ def test_qwen3_cli(model, monkeypatch, tmp_path, capsys):
     import generate
     import ppl
 
-    decoder = Mock(prefill_rows=None, stages=[], qwen3=True, profile_decode=False, profile_prefill=False)
+    decoder = Mock(prefill_rows=None, stages=[], qwen3=True, moe=False, profile_decode=False, profile_prefill=False)
     decoder.c.bos, decoder.c.vocab = None, 1409
     decoder.last_run_seconds.return_value = 0.25
     make = Mock(return_value=decoder)
@@ -857,7 +857,7 @@ def test_qwen3_prefill_summary(monkeypatch, capsys):
     for key, cycles in (("epilogue", 800000), ("I/O wait", 400000)):
         counts[..., -1, COUNTERS.index(key)] = cycles
     counts[..., -2, COUNTERS.index("FP32 chunks")] = 10
-    d = Mock(qwen3=True, w8a8=True, prefill_workers=2, prefill_rows=512, profile_prefill=True)
+    d = Mock(qwen3=True, moe=False, w8a8=True, prefill_workers=2, prefill_rows=512, profile_prefill=True)
     d.c.bos, d.c.vocab, d.c.attention_layers = None, 1409, range(3)
     d.stages = [Mock(layers=range(2)), Mock(layers=range(2, 3))]
     d.last_run_seconds.side_effect = [0.030, 0.032, 0.040]

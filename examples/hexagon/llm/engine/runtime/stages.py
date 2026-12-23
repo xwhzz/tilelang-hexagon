@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, partial
 from itertools import accumulate, combinations, pairwise, product
 from math import prod
 from queue import SimpleQueue
@@ -21,7 +21,9 @@ import torch
 from ..kernels.common import profile_decode as prof, kv, rope as rotary
 from ..kernels.common.control import MAX_STOPS, make_control
 from ..kernels.common.profile_prefill import PROFILE_WORDS
-from ..kernels.lfm import decode_fp16 as fp, prefill_fp16
+from ..kernels.common.q4 import NW
+from ..kernels.lfm import decode_fp16 as fp, decode_moe_q4 as moe, prefill_fp16
+from ..kernels.lfm.decode_q4 import rope_tables as lfm_rope_tables
 from ..kernels.qwen3 import decode_q4 as q, prefill_w8a8
 from ..model.config import Config
 from ..weights import bundle
@@ -951,3 +953,234 @@ def open_qwen3(
         session.close()
         raise
     return session, stages, bufs
+
+
+# The bits of each dtype of the LFM2-MoE stage kernel's arguments.
+_BITS = {"int4": 4, "int8": 8, "int32": 32, "float16": 16, "float32": 32}
+# A stage's slices of the experts' w1 and w3, the bulk of its weights, map
+# as a buffer of their own: with the rest of its slices, a stage of
+# LFM2-8B-A1B would pass a buffer's 2 GiB.
+MOE_EXPERTS = ("moe.w13", "moe.w13.scale")
+
+
+def _arg_nbytes(arg: tuple) -> int:
+    shape, dtype = arg
+    return prod(shape) * _BITS[dtype] // 8
+
+
+def lfm2_moe_stage_bytes(c: Config, header: dict, max_pos: int, layers: range) -> int:
+    """The bytes a stage of LFM2-MoE's `layers` maps that grow with the model
+    and the context: its slices of the stacks (decode_moe_q4.stage_ranges),
+    the embedding in the first stage, the head and its logits in the last,
+    and its fp32 KV cache and the RoPE tables where it attends."""
+    total = sum(bundle.part_nbytes(header, name, count) for name, (_, count) in moe.stage_ranges(c, layers).items() if count)
+    if layers.start == 0:
+        total += sum(bundle.part_nbytes(header, k) for k in ("embed", "embed.scale"))
+    if layers.stop == c.layers:
+        total += sum(bundle.part_nbytes(header, k) for k in ("head", "head.scale", "final_norm")) + c.vocab * 4
+    attention = sum(map(c.is_attention, layers))
+    if attention:
+        total += 2 * attention * c.kv_heads * max_pos * c.head_dim * 4 + 2 * max_pos * c.head_dim // 2 * 4
+    return total
+
+
+def _validate_lfm2_moe(c: Config, header: dict):
+    """Check the writer's dtypes, layouts and quantization. The stages check
+    the shapes (decode_moe_q4.stage_shapes)."""
+    for name in moe.BUNDLE_ARGS:
+        t = header["tensors"].get(name)
+        if t is None:  # A stack of a kind of layer the model lacks.
+            continue
+        if name in moe.PROJECTIONS or name == "head":
+            bits, group, block = (8, c.dim, HEAD_BLOCK) if name == "head" else (4, GROUP, BLOCK)
+            meta = header["quant"].get(name, {})
+            if (meta.get("bits"), meta.get("group"), meta.get("block")) != (bits, group, block):
+                raise ValueError(f"invalid quantization for {name}")
+            dtype, layout = f"int{bits}", "panel"
+        elif name == "embed":
+            dtype, bits, layout = "int8", 8, "row_major"
+        elif name.endswith(".scale") and name != "embed.scale":
+            dtype, bits, layout = "float16", 16, "row_major"
+        else:
+            dtype, bits, layout = "float32", 32, "row_major"
+        if (t["dtype"], t["layout"], t["nbytes"]) != (dtype, layout, prod(t["shape"]) * bits // 8):
+            raise ValueError(f"invalid dtype, layout or byte count for {name}")
+
+
+def _lfm2_moe_buffers(
+    c: Config, header: dict, max_pos: int, max_tokens: int, stages: list[Stage], streamed: bool, *, arch: str
+) -> BufferPlan:
+    """Each stage's slices in two packs below 2 GiB, the experts' w1 and w3
+    (MOE_EXPERTS) and the rest, which streamed weights map only in the
+    stage's turn; its KV cache in resident buffers of their own; its other
+    arguments in one more, with 128-byte placeholders for those it never
+    reads (decode_moe_q4.stage_shapes). The embedding, the head, the token
+    and the RoPE tables map only on the processes whose stages read them."""
+    plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed)
+    first, last = stages[0].process, stages[-1].process
+    plan.add_generation(last)
+    shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
+
+    def tensor(key, name, start=0, count=None):
+        def fill(buf, path, device_path):
+            bundle.load_part(buf, path, header, name, start, count, device_path)
+
+        return key, bundle.part_nbytes(header, name, count), fill
+
+    @cache
+    def tables():
+        return lfm_rope_tables(c, max_pos)
+
+    attends = sorted({st.process for st in stages if any(map(c.is_attention, st.layers))})
+    if attends:
+        for j, key in enumerate(("cos", "sin")):
+            plan.add(key, max_pos * c.head_dim // 2 * 4, attends, lambda buf, path, device, j=j: buf.write(tables()[j]))
+    plan.add("xs", c.dim * 4)
+    plan.add("tokens", max_tokens * 4, sorted({first, last}))
+    for key, size in (("logits", c.vocab * 4), ("scores", max_tokens * 4), ("sampling", 8)):
+        plan.add(key, size, [last])
+    plan.pack("embedding", [tensor(k, k) for k in ("embed", "embed.scale")], [first])
+    plan.pack("classifier", [tensor(k, k) for k in ("head", "head.scale", "final_norm")], [last])
+
+    for st in stages:
+        i, procs = st.index, [st.process]
+        args = moe.stage_shapes(c, shapes, st.layers, max_pos, max_tokens)
+        if not all(map(c.is_attention, st.layers)):
+            # The chat checkpoint copies every conv state to process 0.
+            plan.temporary[0] += _arg_nbytes(args["conv_state"])
+        packs = {"experts": [], "weights": []}
+        for name, (start, count) in moe.stage_ranges(c, st.layers).items():
+            if count:
+                packs["experts" if name in MOE_EXPERTS else "weights"].append(tensor((i, name), name, start, count))
+            else:
+                packs["weights"].append(((i, name), _arg_nbytes(args[name]), None))
+        for key, parts in packs.items():
+            if parts:
+                plan.pack((i, key), parts, procs, stream_stage=i if streamed else None)
+        local = ["conv_state", "x", "mix", "ff", "part", "cand"]
+        if any(map(c.is_attention, st.layers)):
+            for key in ("kv_k", "kv_v"):
+                plan.add((i, key), _arg_nbytes(args[key]), procs)
+        else:
+            local += ["kv_k", "kv_v", "cos", "sin"]
+        if not st.first:
+            local += ["embed", "embed.scale"]
+        if not st.last:
+            local += ["head", "head.scale", "final_norm", "logits", "scores", "sampling"]
+        if not (st.first or st.last):
+            local.append("tokens")
+        plan.pack((i, "scratch"), [((i, k), _arg_nbytes(args[k]), None) for k in local], procs)
+    return plan
+
+
+def plan_lfm2_moe(c: Config, header: dict, max_pos: int, processes, max_tokens: int, *, target=None, streamed=False, domains=None):
+    """LFM2-MoE's decode stages and buffers, chosen before any Session.
+
+    The layer split takes the fewest processes that fit (two for
+    LFM2-8B-A1B), one stage each, cut where the largest process maps the
+    least. Streamed weights take the fewest stages from three, of equal
+    layer counts, whose largest pair of consecutive stages fits beside the
+    resident KV, endpoints and scratch.
+    """
+    placement = normalize_placement(
+        c, header, max_pos, max_tokens, processes, domains=domains, streamed=streamed, prefill_rows=None, offline=True, target=target
+    )
+    return _plan_lfm2_moe(c, header, max_pos, max_tokens, placement)
+
+
+def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, placement: Placement):
+    from tilelang.hexagon.runtime.session import Session
+
+    _validate_lfm2_moe(c, header)
+    processes, domains, streamed = placement.processes, placement.domains, placement.streamed
+
+    def plan(parts):
+        stages = _stages(parts, streamed)
+        buffers = _lfm2_moe_buffers(c, header, max_pos, max_tokens, stages, streamed, arch=placement.arch)
+        buffers.check()
+        return stages, buffers
+
+    failure = None
+    if streamed:
+        # With two stages a current/next pair maps every weight.
+        for count in range(min(3, c.layers), c.layers + 1):
+            bounds = [i * c.layers // count for i in range(count + 1)]
+            try:
+                return plan([range(a, b) for a, b in pairwise(bounds)])
+            except ValueError as error:
+                failure = str(error)
+    else:
+        limit = Session.MAX_PROCESSES * (len(set(domains)) if domains else 1)
+        cost = cache(partial(lfm2_moe_stage_bytes, c, header, max_pos))
+        for count in range(1, min(c.layers, limit) + 1) if processes == "auto" else [processes]:
+            empty = BufferPlan.for_target(count, placement.arch)
+            cuts = ([range(a, b) for a, b in pairwise((0, *cut, c.layers))] for cut in combinations(range(1, c.layers), count - 1))
+            # Report why the best cut of the most processes tried fails.
+            failure = None
+            for parts in sorted(cuts, key=lambda parts: max(map(cost, parts))):
+                worst = max(parts, key=cost)
+                if cost(worst) > empty.budget:
+                    # The cost is part of a process's mapping, and each later
+                    # cut costs at least as much on some process.
+                    failure = failure or (
+                        f"layers {worst.start} to {worst.stop - 1} need at least {cost(worst)} bytes on a process, "
+                        f"{empty.limit} budget {empty.budget} bytes"
+                    )
+                    break
+                try:
+                    return plan(parts)
+                except ValueError as error:
+                    failure = failure or str(error)
+    raise ValueError(f"no LFM2-MoE placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}")
+
+
+def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, max_pos: int, max_tokens: int, placement: Placement):
+    """Plan before lowering. Stages of the same layer kinds share a kernel.
+    Then allocate, load and bind each stage's arguments."""
+    from tilelang.backend.target import determine_target
+    from tilelang.hexagon.target import hexagon_arch
+    from tilelang.hexagon.runtime.session import Session, lower_kernels
+
+    stages, plan = _plan_lfm2_moe(c, header, max_pos, max_tokens, placement)
+    shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
+    target = determine_target("hexagon", return_object=True)
+    kernels, indices = [], {}
+    for st in stages:
+        # A stage kernel unrolls its layers: the same kinds in the same order,
+        # and the same ends, make the same kernel.
+        key = (st.first, st.last, tuple((c.is_attention(i), c.is_moe_layer(i)) for i in st.layers))
+        if key not in indices:
+            indices[key] = len(kernels)
+            kernels.append((moe.make_decode(c, shapes, max_pos, max_tokens, st.layers), []))
+        st.kernel = indices[key]
+    kernels.append((make_control(max_tokens), []))
+    options = {"streamed_budget": plan.streamed_budget} if placement.streamed else {}
+    session = Session.of_lowered(
+        lower_kernels(kernels, target), dsp_arch=hexagon_arch(target), processes=plan.processes, domains=placement.domains, **options
+    )
+    try:
+        if min(session.worker_capacities) < NW:
+            raise ValueError(f"LFM2-MoE's decode needs {NW} workers on every process")
+        bufs = plan.allocate(session, path, device_path)
+        _bind_lfm2_moe(session, stages, bufs)
+    except BaseException:
+        session.close()
+        raise
+    return session, stages, bufs
+
+
+def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict):
+    """Each stage's arguments by name: its own buffer where it has one, else
+    the shared one. Each must be its kernel parameter's size exactly."""
+    for st in stages:
+
+        def arg(key, i=st.index):
+            return bufs[i, key] if (i, key) in bufs else bufs[key]
+
+        st.decode = [arg(k) for k in moe.BUFFER_ARGS]
+        st.kv = [arg("kv_k"), arg("kv_v")]
+        st.conv_state = arg("conv_state")
+        params = session.kernels[st.kernel].plans[: len(moe.BUFFER_ARGS)]
+        for name, buf, param in zip(moe.BUFFER_ARGS, st.decode, params, strict=True):
+            if buf.nbytes != param.nbytes:
+                raise ValueError(f"stage {st.index}'s {name} buffer has {buf.nbytes} bytes, its kernel takes {param.nbytes}")

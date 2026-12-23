@@ -145,7 +145,7 @@ def test_ppl_checks_the_text_before_the_decoder(monkeypatch, tmp_path, capsys, t
 def test_bench_reports_the_prefill_it_runs(w8a8, fp16, rows, workers, expected):
     import bench
 
-    decoder = SimpleNamespace(w8a8=w8a8, fp16=fp16, prefill_rows=rows, prefill_workers=workers)
+    decoder = SimpleNamespace(w8a8=w8a8, fp16=fp16, moe=False, prefill_rows=rows, prefill_workers=workers)
     assert bench.prefill_name(decoder).startswith(expected)
 
 
@@ -196,7 +196,7 @@ def test_bench_stream_decode_preserves_untimed_depth(monkeypatch, capsys):
 
     import bench
 
-    decoder = Mock(qwen3=False, fp16=True, prefill_rows=256, w8a8=False, stages=[], profile_decode=False)
+    decoder = Mock(qwen3=False, moe=False, fp16=True, prefill_rows=256, w8a8=False, stages=[], profile_decode=False)
     decoder.c.bos, decoder.c.vocab = 1, 2048
     decoder._stream_decode.return_value = iter([[3], [4]])
     decoder.last_run_seconds.return_value = 0.25

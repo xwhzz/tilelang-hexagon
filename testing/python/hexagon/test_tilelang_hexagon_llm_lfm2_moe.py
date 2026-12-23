@@ -187,8 +187,9 @@ def test_lfm2_moe_config(tmp_path):
     header = json.loads(json.dumps(c.to_dict()))
     assert header["model_type"] == "lfm2_moe" and header["moe"]["ff"] == 1792
     assert Config.from_dict(header) == c
-    with pytest.raises(ValueError, match="no device kernels"):
-        c.require_device_model(fp16=False)
+    c.require_device_model(fp16=False)
+    with pytest.raises(ValueError, match="require a Q4 bundle"):
+        c.require_device_model(fp16=True)
     with pytest.raises(ValueError, match="round to nearest"):
         build_tensors(c, {}, {})
     with pytest.raises(ValueError, match="expert width divisible by 128"):

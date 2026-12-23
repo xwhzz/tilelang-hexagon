@@ -1,10 +1,11 @@
-"""LFM2, LFM3 and Qwen3 in the style of llama-bench: prompt processing (ppN, a
-random prompt of N tokens through the prefill) and token generation (tgN, N
-tokens after a one-token prompt, greedy or sampled at `--temperature`), each
-the median of `--runs` runs. A run is timed on the phone around the kernel's
-FastRPC calls (`Decoder.last_run_seconds`). With `--depth D`, each test runs
-after D positions of context, a random prompt prefilled outside its timing
-(llama-bench's -d): tgN @ dD decodes at positions D on.
+"""LFM2, LFM3, Qwen3 and LFM2-MoE in the style of llama-bench: prompt
+processing (ppN, a random prompt of N tokens through the prefill) and token
+generation (tgN, N tokens after a one-token prompt, greedy or sampled at
+`--temperature`), each the median of `--runs` runs. A run is timed on the
+phone around the kernel's FastRPC calls (`Decoder.last_run_seconds`). With
+`--depth D`, each test runs after D positions of context, a random prompt
+prefilled outside its timing (llama-bench's -d): tgN @ dD decodes at
+positions D on.
 Use `--stream-decode` for a dynamic tg run with one event per token.
 
     python bench.py <bundle> <bundle on the device> --pp 512,1024 --tg 128
@@ -20,7 +21,9 @@ Use four workers for 1024 rows or `--no-w8a8` for forced decode.
 A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
-auto`), its layers split among them (stages.plan_stages).
+auto`), its layers split among them (stages.plan_stages). LFM2-MoE has no
+prefill kernel yet: its ppN runs the prompt through forced decode, a token a
+step, on the layer split (`--processes`, `--domains`) or `--streamed`.
 """
 
 import argparse
@@ -39,6 +42,8 @@ from engine.model.config import Config
 
 def prefill_name(decoder) -> str:
     """Which prefill the decoder runs, for the report."""
+    if decoder.moe:
+        return "none, LFM2-MoE has no prefill kernel yet (forced decode, a token a step)"
     if not decoder.prefill_rows:
         return "none (the decode, a token a step)"
     if decoder.w8a8:
@@ -136,8 +141,12 @@ def main():
         p.error(f"--depth plus each --pp or --tg length must fit --max-pos {capacity}")
     if tg and max(tg) + 1 > capacity:
         p.error(f"--tg needs one extra token slot, use at most {capacity - 1} with --max-pos {capacity}")
-    # Only Qwen3 can suppress the final prediction at capacity.
-    if args.prefill_rows is None and capacity in pp and Config.from_dict(bundle.read_header(args.bundle)["config"]).model_type != "qwen3":
+    # Only the Qwen3 and LFM2-MoE stages can suppress the final prediction at capacity.
+    if (
+        args.prefill_rows is None
+        and capacity in pp
+        and Config.from_dict(bundle.read_header(args.bundle)["config"]).model_type not in ("qwen3", "lfm2_moe")
+    ):
         p.error(f"LFM --pp with --prefill-rows none needs one extra token slot, use at most {capacity - 1} with --max-pos {capacity}")
     t0 = time.time()
     try:
@@ -161,7 +170,7 @@ def main():
 def _run(decoder, args, seconds):
     pp, tg = args.pp, args.tg
     stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
-    if decoder.qwen3 and stages:
+    if (decoder.qwen3 or decoder.moe) and stages:
         if args.tensor_parallel:
             stages = f"[0, {decoder.c.layers}) tensor parallel"
         stages += f" on domains {decoder.session.domains}"
@@ -178,7 +187,7 @@ def _run(decoder, args, seconds):
     start = decoder.c.bos if decoder.c.bos is not None else 0
 
     def prefill(tokens, pos0=0):
-        if decoder.prefill_rows or decoder.qwen3:
+        if decoder.prefill_rows or decoder.qwen3 or decoder.moe:
             decoder.prefill(tokens, pos0)
         else:
             decoder.run(tokens, pos0, len(tokens), len(tokens))

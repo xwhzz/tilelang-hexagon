@@ -1,6 +1,6 @@
 # Model placement on Hexagon
 
-[LLM examples](../README.md) · [Qwen3 commands](qwen3.md#phone-commands-android-v79) · [LFM3 long contexts](lfm3.md#long-contexts)
+[LLM examples](../README.md) · [Qwen3 commands](qwen3.md#phone-commands-android-v79) · [LFM2-MoE placements](lfm2_moe.md#placements) · [LFM3 long contexts](lfm3.md#long-contexts)
 
 A process is a FastRPC session on one cDSP. A stage describes the work a
 process or group of processes performs in one pipeline step. These can
@@ -18,10 +18,13 @@ in sequence, or two processes can run one stage together.
 | Qwen3 layer split, both cDSPs | `--domains 3,4` | Two resident stages in strict order |
 | Qwen3 overlapped prefill, both cDSPs | `--domains 3,4 --overlap` | Overlap successive W8A8 prefill batches |
 | Qwen3 tensor parallel, both cDSPs | `--domains 3,4 --tensor-parallel` | Split every layer across two ranks |
+| LFM2-MoE layer split, one cDSP | `--processes auto` or a fixed count | One resident process per layer range |
+| LFM2-MoE streamed weights, one cDSP | `--streamed` | One process, several stages, resident KV |
+| LFM2-MoE layer split, both cDSPs | `--domains 3,4` | Two resident stages in strict order |
 
 The phone uses domain 3. The SA8650 Linux board has cDSP0 (domain 3)
-and cDSP1 (domain 4). For Qwen3, `--domains` lists one ID per process
-in order. Repeating an ID puts multiple processes on that cDSP.
+and cDSP1 (domain 4). For Qwen3 and LFM2-MoE, `--domains` lists one ID
+per process in order. Repeating an ID puts multiple processes on that cDSP.
 A fixed `--processes` count must match the length of the list.
 
 `generate.py` and `bench.py` accept the same placement options.
@@ -30,7 +33,9 @@ pass the corresponding keywords to
 [`Decoder`](../engine/runtime/decoder.py), for example `processes=2`,
 `streamed=True`, `streamed_kv=True`, `domains=[3, 4]`, `overlap=True`
 or `tensor_parallel=True`. The domain and weight streaming options, overlap
-and tensor parallelism require an untied Qwen3 Q4 bundle.
+and tensor parallelism require an untied Qwen3 Q4 bundle. An LFM2-MoE
+bundle takes the domains and weight streaming, with resident KV
+([LFM2-MoE placements](lfm2_moe.md#placements)).
 
 ## Layer split and streamed weights on one cDSP
 
@@ -119,8 +124,8 @@ and the [LFM3 stage splits](lfm3.md#long-contexts).
 
 - A **kernel invocation** runs one stage member on one process.
 - A **pipeline step** covers all stages for one prefill batch or one decode
-  token on Qwen3 and LFM fp16. With 512-row batches, pp1024 takes two
-  steps. LFM2 Q4 runs the entire decode loop inside one kernel invocation.
+  token on Qwen3, LFM2-MoE and LFM fp16. With 512-row batches, pp1024 takes
+  two steps. LFM2 Q4 runs the entire decode loop inside one kernel invocation.
 - An **agent call** sends one [`Session.pipeline` schedule](../../../../docs/hexagon_backend.md#pipeline-steps-and-turns).
   Ordinary calls send up to 128 steps at once. The agent issues one
   pipeline FastRPC per participating process for the entire schedule.
@@ -140,7 +145,7 @@ step with one invocation for `--stream-decode`.
 ## Token streaming
 
 `generate.py` prefills all but the last prompt token, then feeds that
-token to decode. On every Qwen3 placement and on LFM fp16, a final control stage
+token to decode. On every Qwen3 and LFM2-MoE placement and on LFM fp16, a final control stage
 reads each prediction by DMA, emits a token event and stops on EOS, the
 template's end-of-turn ID or the requested count. Forced prompt tokens
 produce no events. The stage runs on the head's process, or on process

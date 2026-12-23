@@ -77,7 +77,9 @@ class Config:
 
     def require_device_model(self, *, fp16: bool):
         if self.is_moe:
-            raise ValueError("LFM2-MoE has no device kernels yet. Only the host reference runs it")
+            if fp16:
+                raise ValueError("LFM2-MoE device kernels require a Q4 bundle. Use quantize.py --rtn instead of fp16 conversion")
+            return
         if self.model_type == "qwen3":
             if self.tied:
                 raise ValueError("tied Qwen3 is host-only. Device kernels require an untied Qwen3 Q4 bundle")

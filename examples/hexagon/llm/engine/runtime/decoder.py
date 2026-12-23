@@ -19,8 +19,10 @@ class Decoder:
     """A model on the device, in one session: its decode and prefill kernels,
     with the bundle, the KV cache and the conv state kept across calls.
     A tied 4-bit bundle runs LFM2. An untied Qwen3 Q4 bundle runs one
-    prompt batch or one decode token per pipeline step. The fp16 kernels run
-    LFM2 and LFM3.
+    prompt batch or one decode token per pipeline step. An LFM2-MoE Q4
+    bundle runs one decode token per pipeline step, and its prompts through
+    the decode (it has no prefill kernel yet). The fp16 kernels run LFM2 and
+    LFM3.
 
     The bundle is read from `device_path` on the phone when given (push it there
     once), and the host needs only its header at `bundle_path`; else it is
@@ -31,16 +33,16 @@ class Decoder:
     fit each call in the `max_tokens` scratch slots and the full request in
     the `max_pos` context positions.
 
-    FP16 and Qwen3 run on `processes` DSP processes ("auto": the fewest
-    that fit at max_pos). Each step goes through the stages in strict
-    order. Qwen3 can assign one FastRPC domain per process via `domains`,
-    or map only the current and next stages' weights on one process via
-    `streamed=True`. KV follows the weights if it cannot stay resident or
-    `streamed_kv=True` forces both to stream. Embedding and head stay
-    resident. With `overlap=True`, two resident stages on domains 3 and 4
-    pipeline successive W8A8 batches and decode in strict turns. With
-    `tensor_parallel=True` the two cDSPs run every layer
-    together on domains 3 and 4.
+    FP16, Qwen3 and LFM2-MoE run on `processes` DSP processes ("auto": the
+    fewest that fit at max_pos). Each step goes through the stages in strict
+    order. Qwen3 and LFM2-MoE can assign one FastRPC domain per process via
+    `domains`, or map only the current and next stages' weights on one
+    process via `streamed=True`. Qwen3's KV follows the weights if it cannot
+    stay resident or `streamed_kv=True` forces both to stream; LFM2-MoE's
+    stays resident. Embedding and head stay resident. With `overlap=True`,
+    two resident Qwen3 stages on domains 3 and 4 pipeline successive W8A8
+    batches and decode in strict turns. With `tensor_parallel=True` the two
+    cDSPs run every Qwen3 layer together on domains 3 and 4.
 
     For LFM2 Q4, `stream_q4=True` selects the token-emitting decode kernel
     for this session. The default plain kernel uses direct calls. Other
@@ -57,6 +59,7 @@ class Decoder:
 
     w8a8 = False
     qwen3 = False
+    moe = False
     _q4_stream_buffers = None
     _streaming = False
 
@@ -104,6 +107,7 @@ class Decoder:
         )
         self.fp16 = not header["quant"]
         self.qwen3 = c.model_type == "qwen3"
+        self.moe = c.is_moe
         args = c, header, bundle_path, device_path, max_pos, max_tokens
         if self.qwen3:
             self.session, self.stages, bufs = stages.open_qwen3(*args, placement)
@@ -118,6 +122,8 @@ class Decoder:
                 self.phase_times = [bufs[st.index, key] for st in self.stages]
             if placement.profile_decode:
                 self.decode_times = [bufs[st.index, "times"] for st in self.stages]
+        elif self.moe:
+            self.session, self.stages, bufs = stages.open_lfm2_moe(*args, placement)
         elif self.fp16:
             self.session, self.stages, self.row_major_embedding, bufs = stages.open_fp16(*args, placement.rows, placement.processes)
             self.embedding = bufs["embed" if self.row_major_embedding else "head"]
@@ -132,7 +138,7 @@ class Decoder:
                 self.profile_shape = bufs["profile_shape"]
 
         self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
-        if self.qwen3 or self.fp16:
+        if self.staged:
             self.stops = bufs["stops"]
         self.tensor_parallel, self.profile_decode = placement.tensor_parallel, placement.profile_decode
         self.w8a8, self.prefill_workers, self.profile_prefill = placement.w8a8, placement.workers, placement.profile_prefill
@@ -141,6 +147,12 @@ class Decoder:
         self.reset()
 
     CALL_STEPS = stages.CALL_STEPS
+
+    @property
+    def staged(self) -> bool:
+        """Whether the decode runs one token a pipeline step through stages,
+        with a control stage for token events."""
+        return self.fp16 or self.qwen3 or self.moe
 
     def _check_idle(self):
         if self._streaming:
@@ -170,6 +182,12 @@ class Decoder:
         out = []
         for st in self.stages:
             if any(self.c.is_attention(i) for i in st.layers):
+                if self.moe:
+                    # LFM2's fp32 caches [layer, KV head, position, head dim].
+                    shape = (-1, self.c.kv_heads, self.max_pos, self.c.head_dim)
+                    k, v = (torch.frombuffer(bytearray(buf.read()), dtype=torch.float32).view(shape) for buf in st.kv)
+                    out += [(k[a, :, :n], v[a, :, :n], torch.arange(n)) for a in range(len(k))]
+                    continue
                 k, v = (buf.read() for buf in st.kv)
                 out += kv.kv_positions(self.c, self.max_pos, k, v, n, st.layers)
         return out
@@ -181,16 +199,20 @@ class Decoder:
         if self.qwen3:
             return torch.empty((0, self.c.conv_taps - 1, self.c.dim))
         parts = []
-        for st in self.stages:
+        for st in self._conv_stages():
             count = stages.stack_range(self.c, "conv", st.layers)[1]
             state = torch.frombuffer(bytearray(st.conv_state.read()), dtype=torch.float32)
             parts.append(state.view(-1, self.c.conv_taps - 1, self.c.dim)[:count])
         return torch.cat(parts)
 
+    def _conv_stages(self):
+        # An LFM2-MoE stage without conv layers has a placeholder.
+        return [st for st in self.stages if not self.moe or stages.stack_range(self.c, "conv", st.layers)[1]]
+
     def _conv_buffers(self):
         if self.qwen3:
             return []
-        return [st.conv_state for st in self.stages] if self.fp16 else [self.conv_state]
+        return [st.conv_state for st in self._conv_stages()] if self.fp16 or self.moe else [self.conv_state]
 
     def _copy_chat_conv(self, *, restore: bool) -> None:
         from tilelang.hexagon.runtime.session import Copy
@@ -256,7 +278,7 @@ class Decoder:
 
     def _decode(self, tokens: list, pos0: int, n: int, n_forced: int, temperature: float = 0.0, seed: int = 0) -> None:
         self._prepare_decode(tokens, pos0, n, n_forced, temperature, seed)
-        if self.fp16 or self.qwen3:
+        if self.staged:
             self._staged_decode_steps(pos0, n, n_forced)
             return
         if self._q4_stream_buffers is not None:
@@ -287,7 +309,7 @@ class Decoder:
         entries and the conv state they leave, in chunks of prefill_rows."""
         self._check_idle()
         n, R = len(tokens), self.prefill_rows
-        if self.qwen3:
+        if self.qwen3 or self.moe:
             # A forced prompt needs no extra output slot. The last prediction
             # is discarded, or suppressed by the kernel at capacity.
             if pos0 < 0 or pos0 + n > self.max_pos or not 1 <= n <= self.max_tokens:
@@ -458,8 +480,8 @@ class Decoder:
         stop_tokens: Iterable[int] | None = None,
     ):
         """Yield up to `n_new` tokens, including the first matching stop ID.
-        Qwen3, LFM fp16 and LFM2 Q4 with `stream_q4=True` yield singleton
-        lists. An explicit `chunk` selects host chunks (also the default
+        Qwen3, LFM2-MoE, LFM fp16 and LFM2 Q4 with `stream_q4=True` yield
+        singleton lists. An explicit `chunk` selects host chunks (also the default
         for plain LFM2 Q4, 16). Exhaust or close the generator before
         reusing the Decoder. Prefill leaves the last
         prompt token for the first decode step. `timings`, if given,
@@ -483,7 +505,7 @@ class Decoder:
         stops = () if stop_tokens is None else tuple(stop_tokens)
         if len(stops) > MAX_STOPS or any(type(t) is not int or not 0 <= t < self.c.vocab for t in stops):
             raise ValueError(f"expected at most {MAX_STOPS} valid stop token IDs")
-        if chunk is None and not (self.fp16 or self.qwen3) and self._q4_stream_buffers is None:
+        if chunk is None and not self.staged and self._q4_stream_buffers is None:
             chunk = 16
 
         if reuse:

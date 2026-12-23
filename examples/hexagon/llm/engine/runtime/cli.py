@@ -43,7 +43,7 @@ def add_prefill_arguments(parser) -> None:
         "--prefill-rows",
         default="auto",
         type=lambda value: _auto_or_count(value, allow_none=True),
-        help="prefill chunk size, auto or none for forced decode (Qwen3 supports 128/256/512/1024)",
+        help="prefill chunk size, auto or none for forced decode (Qwen3 supports 128/256/512/1024; LFM2-MoE always uses forced decode)",
     )
 
 
@@ -55,8 +55,10 @@ def add_placement_arguments(parser, *, scoring=False) -> None:
     """Options shared by generation, benchmarking and perplexity scoring."""
     parser.add_argument("--max-pos", type=int, help="set both context and token capacity (default 4096)")
     parser.add_argument("--processes", type=_auto_or_count, default="auto", help="DSP processes (auto chooses the fewest that fit)")
-    parser.add_argument("--domains", type=_domains, help="Qwen3 FastRPC domains in process order, e.g. 3,4")
-    parser.add_argument("--streamed", action="store_true", help="Qwen3: stream weights and, if needed, KV on one process")
+    parser.add_argument("--domains", type=_domains, help="Qwen3 and LFM2-MoE FastRPC domains in process order, e.g. 3,4")
+    parser.add_argument(
+        "--streamed", action="store_true", help="Qwen3 and LFM2-MoE: stream weights on one process (Qwen3 also KV, if needed)"
+    )
     parser.add_argument("--streamed-kv", action="store_true", help="Qwen3: stream both weights and KV even at short contexts")
     parser.add_argument(
         "--overlap",

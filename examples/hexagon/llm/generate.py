@@ -1,4 +1,4 @@
-"""Chat with LFM2, LFM3 or Qwen3 on the device. The tokenizer and the chat template
+"""Chat with LFM2, LFM3, Qwen3 or LFM2-MoE on the device. The tokenizer and the chat template
 run on the host (``engine/model/text.py``); the prefill, the decode and the sampling run on
 the device. Each token streams to the host as it is sampled. Use
 `--chunk 16` for host chunks and the plain LFM2 Q4 decode kernel.
@@ -11,7 +11,8 @@ holds one conversation from stdin, a turn a line. Add `--reuse-prefix` to
 resume a compatible device context between turns. `--temperature` samples, with
 `--seed` (greedy at 0, the default). A group-64 LFM2 Q4 bundle prefills with the
 token-batch W8A8 kernel unless `--no-w8a8`. Qwen3 also defaults to W8A8 and
-uses forced decode with ``--no-w8a8``.
+uses forced decode with ``--no-w8a8``. LFM2-MoE has no prefill kernel yet and
+runs every prompt through forced decode.
 LFM3's and Qwen3's chat templates have the reply think
 first, in a <think> section; `--no-think` asks for the answer alone. The
 checkpoint directory needs only the tokenizer's files.
