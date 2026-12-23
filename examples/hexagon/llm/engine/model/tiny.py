@@ -1,17 +1,20 @@
-"""Small random LFM2, LFM3 and Qwen3 models with every structure of the real ones, for tests.
+"""Small random LFM2, LFM3, Qwen3 and LFM2-MoE models with every structure of the real ones, for tests.
 
 ``tiny_lfm3()`` returns an LFM3's config and weights, for the fp16 bundle
 (``convert.py``): conv, full attention, conv, sliding attention, with
 LFM3-1.7B's model dimension and heads (16 query heads of 128 share 4 KV
 heads, one a worker), 7-tap convs, sandwich norms, head gates, and a window
 of 48 positions.
+
+``tiny_lfm2_moe()`` returns an LFM2-MoE's: two dense conv layers, then an
+attention and a conv layer with 8 experts, 4 of them per token.
 """
 
 from __future__ import annotations
 
 import torch
 
-from .config import CONV, FULL, SLIDING, Config
+from .config import CONV, FULL, SLIDING, Config, MoE
 
 
 def random_weights(c: Config, seed: int = 0) -> dict:
@@ -44,8 +47,19 @@ def random_weights(c: Config, seed: int = 0) -> dict:
         else:
             w[p + "conv.in_proj.weight"], w[p + "conv.out_proj.weight"] = linear(3 * D, D), linear(D, D)
             w[p + "conv.conv.weight"] = torch.randn(D, 1, c.conv_taps) * 0.5
-        w[p + "feed_forward.w1.weight"], w[p + "feed_forward.w3.weight"] = linear(F, D), linear(F, D)
-        w[p + "feed_forward.w2.weight"] = linear(D, F)
+        if c.is_moe_layer(i):
+            m = c.moe
+            w[p + "feed_forward.gate.weight"] = linear(m.experts, D)
+            if m.expert_bias:
+                # Large enough to change some tokens' choices.
+                w[p + "feed_forward.expert_bias"] = 0.05 * torch.randn(m.experts)
+            for e in range(m.experts):
+                q = p + f"feed_forward.experts.{e}."
+                w[q + "w1.weight"], w[q + "w3.weight"] = linear(m.ff, D), linear(m.ff, D)
+                w[q + "w2.weight"] = linear(D, m.ff)
+        else:
+            w[p + "feed_forward.w1.weight"], w[p + "feed_forward.w3.weight"] = linear(F, D), linear(F, D)
+            w[p + "feed_forward.w2.weight"] = linear(D, F)
     return w
 
 
@@ -64,5 +78,20 @@ def tiny_lfm3(seed: int = 0) -> tuple:
         window=48,
         sandwich_norm=True,
         head_gate=True,
+    )
+    return c, random_weights(c, seed)
+
+
+def tiny_lfm2_moe(seed: int = 0, **moe) -> tuple:
+    """(config, weights) of a small random LFM2-MoE. `moe` overrides MoE fields."""
+    c = Config(
+        vocab=512,
+        dim=256,
+        ff=512,
+        heads=4,
+        kv_heads=2,
+        head_dim=64,
+        layer_types=(CONV, CONV, FULL, CONV),
+        moe=MoE(**{"experts": 8, "top_k": 4, "ff": 128, "dense_layers": 2, **moe}),
     )
     return c, random_weights(c, seed)

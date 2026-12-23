@@ -17,6 +17,8 @@ from .rtn import rtn
 def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
     """Pack GPTQ results `q`, or round the checkpoint to nearest as it is read.
     Only the current projection's fp16 scales wait for the codes to be written."""
+    if c.is_moe:
+        raise ValueError("LFM2-MoE has no Q4 bundle format yet. The host reference runs the checkpoint")
     D, F, V = c.dim, c.ff, c.vocab
     conv = [i for i in range(c.layers) if not c.is_attention(i)]
     attn = list(c.attention_layers)

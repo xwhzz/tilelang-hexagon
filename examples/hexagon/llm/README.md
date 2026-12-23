@@ -11,6 +11,7 @@ prefill, decode and sampling.
 | [LFM2-1.2B](docs/lfm2.md) | GPTQ bundle, W8A8 and Q4 prefill, chat, perplexity and phone measurements |
 | [LFM3-1.7B](docs/lfm3.md) | fp16 bundle, cooperative checkpoints and long contexts up to 256K |
 | [Qwen3-8B](docs/qwen3.md) | GPTQ and RTN, phone and board commands, throughput, context limits and profiling |
+| [LFM2-8B-A1B](docs/lfm2_moe.md) | LFM2-MoE in the host reference: routing, lazy expert loading and perplexity. No device kernels yet |
 | [Placements](docs/placements.md) | Resident processes, streaming, both SA8650 cDSPs, overlap, tensor parallelism and mapping budgets |
 | [Optimization record](docs/optimization.md) | LFM2 and LFM3 measurements, kernel changes and experiments |
 

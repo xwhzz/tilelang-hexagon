@@ -1,4 +1,4 @@
-"""LFM2, LFM3 and Qwen3 in plain PyTorch, with the state a device decode keeps: the reference.
+"""LFM2, LFM3, Qwen3 and LFM2-MoE in plain PyTorch, with the state a device decode keeps: the reference.
 
 LFM2 and LFM3 stack gated short-conv blocks and GQA attention blocks, each followed by a
 SwiGLU FFN, with pre-norm residuals; LFM3 also norms each branch's output
@@ -18,6 +18,12 @@ SwiGLU FFN, with pre-norm residuals; LFM3 also norms each branch's output
 
 Qwen3 uses only full attention, with whole-head RoPE and a head that can
 have its own weights.
+
+LFM2-MoE is LFM2 with sparse FFNs after its first dense layers. A router
+picks each token's top-k experts by sigmoid score plus a per-expert bias,
+and adds their SwiGLU outputs, weighted by the unbiased scores normalized
+to sum to one. The experts run on the tokens that selected them, one expert
+at a time, so that a prefill runs each expert once.
 
 ``Model`` runs a prompt (``prefill``) and then one token at a time
 (``decode``) over explicit state, so that the device kernels can be checked
@@ -93,6 +99,21 @@ class LazyWeights(Mapping):
     def __getitem__(self, name):
         v = self.stored(name)
         return v if self.dtype is None else v.to(self.dtype)
+
+
+class _LayerWeights(dict):
+    """One layer of LazyWeights. Experts are read when used and not kept:
+    an LFM2-MoE layer's 32 take 1.4 GB in fp32, and a decode step uses 4."""
+
+    def __init__(self, weights: LazyWeights, layer: int):
+        prefix = f"model.layers.{layer}."
+        self.lazy, self.experts = weights, prefix + "feed_forward.experts."
+        super().__init__((name, weights[name]) for name in weights if name.startswith(prefix) and not name.startswith(self.experts))
+
+    def __missing__(self, name):
+        if name.startswith(self.experts) and name in self.lazy:
+            return self.lazy[name]
+        raise KeyError(name)
 
 
 def load_hf_weights(path: str, dtype: torch.dtype | None = torch.float32) -> dict:
@@ -234,8 +255,41 @@ class Model:
         return scores.masked_fill(mask, float("-inf")).softmax(-1) @ v
 
     def _ffn(self, layer: int, x: torch.Tensor) -> torch.Tensor:
-        p = f"model.layers.{layer}.feed_forward."
+        if self.c.is_moe_layer(layer):
+            return self._moe(layer, x)
+        return self._swiglu(f"model.layers.{layer}.feed_forward.", x)
+
+    def _swiglu(self, p: str, x: torch.Tensor) -> torch.Tensor:
         return self.linear(p + "w2.weight", torch.nn.functional.silu(self.linear(p + "w1.weight", x)) * self.linear(p + "w3.weight", x))
+
+    def _route(self, layer: int, x: torch.Tensor) -> tuple:
+        """Each row's experts [T, top_k], best first, and their weights."""
+        m = self.c.moe
+        p = f"model.layers.{layer}.feed_forward."
+        scores = torch.sigmoid(x @ self.w[p + "gate.weight"].t())
+        choice = scores + self.w[p + "expert_bias"] if m.expert_bias else scores
+        # Ties go to the lower expert, as in the device's top-k. torch.topk,
+        # which transformers uses, leaves the order of ties unspecified.
+        experts = choice.sort(dim=-1, descending=True, stable=True).indices[:, : m.top_k]
+        weights = scores.gather(-1, experts)
+        if m.norm_topk:
+            weights = weights / (weights.sum(-1, keepdim=True) + 1e-6)
+        return experts, weights * m.scaling
+
+    def _moe(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        """The sparse FFN of x [T, dim]. Each selected expert runs once, on
+        its rows, and adds their weighted outputs in expert order."""
+        experts, weights = self._route(layer, x)
+        selected = experts.flatten()
+        # (row, choice) pairs grouped by expert, rows ascending within each
+        slots = selected.argsort(stable=True).split(selected.bincount(minlength=self.c.moe.experts).tolist())
+        out = torch.zeros_like(x)
+        for e, slot in enumerate(slots):
+            if len(slot):
+                rows = slot // self.c.moe.top_k
+                y = self._swiglu(f"model.layers.{layer}.feed_forward.experts.{e}.", x[rows])
+                out.index_add_(0, rows, y * weights.flatten()[slot, None])
+        return out
 
     def _add_ffn(self, layer, h, residual):
         f = self._ffn(layer, h)
@@ -246,8 +300,7 @@ class Model:
     def _for_layer(self, layer: int) -> Model:
         """Keep just this layer resident while all its windows run."""
         if isinstance(self.w, LazyWeights):
-            prefix = f"model.layers.{layer}."
-            return Model(self.c, {name: self.w[name] for name in self.w if name.startswith(prefix)})
+            return Model(self.c, _LayerWeights(self.w, layer))
         return self
 
     def _layer(self, layer: int, x: torch.Tensor, state: State, slot: int) -> torch.Tensor:
