@@ -103,10 +103,11 @@ decode kernel:
 - the weighted expert outputs are summed best first and then added to the
   residual.
 
-The RTN bundle is 4.63 GB. Packing took 4 minutes 19 seconds at 0.65 GB
-peak RSS, and scoring a window with the decode arithmetic takes about 75 s
-on the host. 41,280 scales of `moe.w13` (0.05 %) are 0, for weight groups
-that are all zero, so its quant entry records `normal_scales: false`.
+The RTN bundle is 4.63 GB. Packing took 2.5–4.5 minutes at 0.65 GB peak
+RSS, and scoring a window with the decode arithmetic takes about 75 s on
+the host. Weight groups that are all zero get the smallest normal fp16
+scale, 2^-14: 41,280 in `moe.w13` and 117,984 in `conv.in_proj`, from dead
+conv channels. Every quant entry therefore records `normal_scales: true`.
 
 WikiText-2 perplexity over 40 windows of 1024 tokens:
 
