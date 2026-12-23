@@ -606,6 +606,9 @@ TL_DEVICE HVX_Vector tl_hvx_exp_fast_vhf(HVX_Vector x) {
 // endpoint is round(32768*(f - f*(1-f)*(1-2*f)/192)), correcting the mean
 // interpolation error on the neighboring intervals. A missing endpoint at
 // x=8 contributes zero. The maximum absolute error is tested over binary16.
+// Below -9.703125, where the exact value is under the smallest normal
+// binary16 (2^-14), the result is +0; elsewhere it is at least 2^-14. SiLU
+// scales this tail by the gate, so a floor there would leak g * 2^-14.
 TL_DEVICE HVX_Vector tl_hvx_sigmoid_fast_vhf(HVX_Vector x) {
   alignas(128) static constexpr int16_t table[64] = {
       16384, 0, 14341, 0, 12361, 0, 10499, 0, 8797, 0, 7281, 0, 5962, 0,
@@ -636,10 +639,14 @@ TL_DEVICE HVX_Vector tl_hvx_sigmoid_fast_vhf(HVX_Vector x) {
       Q6_V_lo_W(pair),
       Q6_Vh_vmpy_VhVh_s1_rnd_sat(
           fraction, Q6_Vh_vsub_VhVh(Q6_V_hi_W(pair), Q6_V_lo_W(pair))));
-  // The smallest normal binary16 tail is two Q15 units.
+  // From about -7.98 the interpolation falls below two Q15 units, the
+  // smallest normal binary16. Hold it there down to the tail.
   neg = Q6_Vh_vmax_VhVh(neg, Q6_Vh_vsplat_R(2));
   HVX_Vector pos = Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(32767), neg);
   HVX_Vector code = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), x), neg, pos);
+  // As unsigned bits, the inputs below -9.703125 (0xc8da) are those above
+  // it, -inf and negative NaNs included.
+  code = Q6_V_vand_QnV(Q6_Q_vcmp_gt_VuhVuh(x, Q6_Vh_vsplat_R(0xc8da)), code);
   return Q6_Vuh_vsub_VuhVuh_sat(Q6_Vhf_equals_Vh(code),
                                 Q6_Vh_vsplat_R(15 << 10));
 }

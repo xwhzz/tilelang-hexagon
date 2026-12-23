@@ -88,7 +88,8 @@ results (relative, absolute for sigmoid), against the fp32 kernels on the same l
 | sigmoid | 67.2 | 28.7 | 9.2e-4 |
 
 exp reduces x - k ln 2 in two parts, so that rounding x / ln 2 to fp16 costs nothing, and
-exp and exp2 give 0 below their range (a softmax masks with -inf). A map that rounds its
+exp and exp2 give 0 below their range (a softmax masks with -inf), and sigmoid gives +0
+below -9.703125, where its value is under the smallest normal fp16. A map that rounds its
 result to fp16 anyway, a SwiGLU into an fp16 activation or a softmax into an fp16 P,
 computes in fp16 to take them (`T.Cast("float16", ...)`).
 

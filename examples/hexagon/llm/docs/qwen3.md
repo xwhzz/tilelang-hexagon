@@ -282,9 +282,9 @@ scores one window. The second profiles prefill on a synthetic prompt.
     python bench.py "$H" "$D" --processes 2 --pp 1024 --tg 0 --prefill-rows 1024 --profile-prefill
 
 The host reference `engine.weights.evaluate.StreamedW8A8Model` converts one layer at a time and
-uses the SDK simulator for binary16 math tables. The Qwen3 kernel and
-reference both zero the subnormal tail of sigmoid so that a very negative
-gate cannot amplify the fast sigmoid's minimum output.
+uses the SDK simulator for binary16 math tables. The fast half sigmoid
+returns +0 where the exact value is below the smallest normal binary16, so
+a very negative gate adds nothing to SwiGLU, whatever its up value.
 
     python quantize.py --model "$MODEL" --eval "$B" \
         --text wikitext2_test.txt --windows 1 --w8a8 --arch v79

@@ -11,7 +11,7 @@ from ..model.config import Config
 from ..model.reference import Model, rms_norm
 from . import bundle
 from .q4_layout import Q4Layout, dequantize, row_scales, unpack_levels
-from .w8a8 import SIGMOID_MIN_INPUT, backend_half_tables, projection_kinds, quantize_rows, requantize_block, validate_q4
+from .w8a8 import backend_half_tables, projection_kinds, quantize_rows, requantize_block, validate_q4
 
 
 class PrefillProjection:
@@ -348,8 +348,6 @@ class BundleModel(_DecodeModel):
         up = w3.linear(x, half_panels=panels).half()
         # Token-batch down sums the FP32 slices before adding the residual.
         sigmoid = gate.sigmoid() if self.half_math is None else self._half_lookup(0, gate)
-        if self.c.model_type == "qwen3" and self.half_math is not None:
-            sigmoid = sigmoid.masked_fill(gate < SIGMOID_MIN_INPUT, 0)
         return self.w[p + "w2.weight"].linear((gate * sigmoid * up).float(), residual=residual)
 
     def linear(self, name: str, x: torch.Tensor) -> torch.Tensor:

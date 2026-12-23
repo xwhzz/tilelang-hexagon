@@ -5,9 +5,6 @@ import numpy as np
 from ..model.config import Config
 from .q4_layout import GROUP, LFM_PROJECTIONS, PROJECTIONS
 
-# First binary16 input with sigmoid(x) >= 2**-14, just above -log(16383).
-SIGMOID_MIN_INPUT = -9.703125
-
 KINDS = frozenset(LFM_PROJECTIONS)
 
 

@@ -74,8 +74,9 @@ SIGMOID_Q15 += [586, 459, 358, 280, 218, 170, 133, 103, 81, 63, 49, 38, 30, 23, 
 
 def _sigmoid_q15_model(values):
     """The v79 fp16 sigmoid bit for bit, in integers: |x| * 4096 truncated,
-    the table interpolated in Q15 with a rounding doubling multiply, the tail
-    floored at two units, mirrored for x >= 0 and divided by 2^15."""
+    the table interpolated in Q15 with a rounding doubling multiply, floored
+    at two units, mirrored for x >= 0, zero below -9.703125 (bits 0xC8DA)
+    and divided by 2^15."""
     bits = values.view(np.uint16).astype(np.int64)
     clipped = np.minimum(bits & 0x7FFF, 0x47FF)
     q = np.trunc(((clipped + (12 << 10)).astype(np.uint16)).view(np.float16).astype(np.float64)).astype(np.int64)
@@ -83,7 +84,7 @@ def _sigmoid_q15_model(values):
     lo, hi = table[q >> 10], table[(q >> 10) + 1]
     product = (((q & 1023) << 5) * (hi - lo) * 2 + 0x8000) >> 16
     neg = np.maximum(lo + np.clip(product, -32768, 32767), 2)
-    code = np.where(bits >= 0x8000, neg, 32767 - neg)
+    code = np.where(bits > 0xC8DA, 0, np.where(bits >= 0x8000, neg, 32767 - neg))
     scaled = code.astype(np.float16).view(np.uint16).astype(np.int64) - (15 << 10)
     return np.maximum(scaled, 0).astype(np.uint16).view(np.float16)
 
@@ -194,6 +195,13 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
                 nan = ~real & (np.signbit(values) == negative)
                 tail = actual[np.isinf(values) & (np.signbit(values) == negative)][0]
                 assert (actual[nan] == tail).all()
+            # Exactly the inputs whose sigmoid is below the smallest normal
+            # binary16 return +0, so that SiLU cannot scale a floor there.
+            with np.errstate(over="ignore"):
+                underflow = 1 / (1 + np.exp(-values[real].astype(np.float64))) < 2.0**-14
+            np.testing.assert_array_equal(underflow, values[real] < -9.703125)
+            assert (actual[real][underflow].view(np.uint16) == 0).all()
+            assert (actual[real][~underflow] >= 2.0**-14).all()
             ordered = actual[real][np.argsort(values[real])]
             assert (ordered[1:] >= ordered[:-1]).all()
             assert (actual[values == 0] == 0.5).all()

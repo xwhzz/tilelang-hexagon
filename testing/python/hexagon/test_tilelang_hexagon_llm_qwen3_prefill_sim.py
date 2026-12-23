@@ -198,7 +198,6 @@ def test_gate_and_six_slice_down(arch, tmp_path):
     gate, up = (parts[0] + parts[1]).half(), (parts[2] + parts[3]).half()
     sigmoid = backend_half_tables(arch)[0][gate.view(torch.int16).int() & 65535]
     assert hid[0, 67] == 0
-    sigmoid[gate.float().sigmoid() < 2**-14] = 0
     assert (hid[:, :64] == 9).all()
     torch.testing.assert_close(hid[:, 64:], gate * sigmoid * up, rtol=0, atol=0)
     assert torch.equal(got[:64], ring[:64])
