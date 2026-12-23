@@ -132,8 +132,12 @@ int main(int argc, char **argv) {{
 
 @pytest.mark.parametrize(
     ("options", "parts"),
-    [({"processes": 2}, [range(3), range(3, 5)]), ({"streamed": True}, [range(1), range(1, 3), range(3, 5)])],
-    ids=["two", "streamed"],
+    [
+        ({"processes": 1}, [range(5)]),
+        ({"processes": 2}, [range(3), range(3, 5)]),
+        ({"streamed": True}, [range(1), range(1, 3), range(3, 5)]),
+    ],
+    ids=["one", "two", "streamed"],
 )
 def test_decoder_in_the_simulator(moe_bundle, monkeypatch, tmp_path, options, parts):
     """Forced prompt and greedy steps in one pipeline call, then scoring:

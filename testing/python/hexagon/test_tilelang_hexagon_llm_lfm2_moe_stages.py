@@ -31,6 +31,7 @@ from engine.weights import bundle  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
 from llm_test_utils import DEVICE, MULTI_PROCESS  # noqa: E402
 from test_tilelang_hexagon_llm_lfm2_moe_decode import LOGITS_TOL, STATE_TOL, _real_config, reference  # noqa: E402
+from test_tilelang_hexagon_llm_qwen3_stages import HostSession as Qwen3HostSession  # noqa: E402
 
 GiB = 1 << 30
 V73, V79 = ({"kind": "hexagon", "mcpu": f"hexagon{arch}"} for arch in ("v73", "v79"))
@@ -256,46 +257,11 @@ def test_config_allows_q4_only():
 # ---------------------------------------------------------------- binding
 
 
-class HostSession(runtime.Session):
+class HostSession(Qwen3HostSession):
     """The real parameter plans and buffer views, in host memory. A step adds
     pos0 + t and each stage's layer count to the token on its way through:
     tokens[t + 1] = (tokens[t] + pos0 + t + layers) % vocab, or
     scores[t] = -(...) while forced."""
-
-    @classmethod
-    def of_lowered(cls, lowered, *, dsp_arch, **options):
-        return cls(lowered, **options)
-
-    def __init__(self, kernels, *, processes, domains, streamed_budget=0):
-        self.processes, self._domains = processes, tuple(domains or [3] * processes)
-        self._multiple_domains = len(set(self._domains)) > 1
-        self.streamed_budget = streamed_budget
-        self._closed = False
-        self._allocations, self.storage, self.calls = {}, [], []
-        self.kernels = [runtime.SessionKernel(self, i, name, params, out) for i, (name, _, params, out) in enumerate(kernels)]
-
-    @property
-    def worker_capacities(self):
-        return (4,) * self.processes
-
-    def buffer(self, nbytes, processes=None, *, streamed=False, writable=False):
-        bid = len(self.storage)
-        procs = tuple(range(self.processes) if processes is None else processes)
-        a = runtime._BufferAllocation(bid, nbytes, 1, processes=procs, streamed=streamed, writable=writable)
-        self._allocations[bid] = a
-        self.storage.append(bytearray(nbytes))
-        return runtime.DeviceBuffer(self, bid, nbytes, processes=procs, _allocation=a)
-
-    def _read(self, bid, offset, n):
-        return bytes(self.storage[bid][offset : offset + n])
-
-    def _write(self, bid, offset, raw):
-        self.storage[bid][offset : offset + len(raw)] = raw
-
-    def _load(self, bid, offset, nbytes, path, start):
-        with open(path, "rb") as f:
-            f.seek(start)
-            return f.readinto(memoryview(self.storage[bid])[offset : offset + nbytes])
 
     def run_sequence(self, operations):
         # The chat checkpoint copies every stage's conv state.
@@ -340,13 +306,6 @@ class HostSession(runtime.Session):
                 on_event(runtime.PipelineEvent(process, s, len(calls), 0, token))
                 if token in stop_ids or s + 2 == n_forced + n_new:
                     return runtime.PipelineResult(s + 1, True)
-
-    def last_run_seconds(self):
-        return 0.25
-
-    def close(self):
-        self._closed = True
-        self.storage.clear()
 
 
 @pytest.fixture
