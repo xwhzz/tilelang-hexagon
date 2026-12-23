@@ -94,7 +94,11 @@ Each 4-bit tensor has fp16 scales per 64 columns, blocked by 128 rows, in
 
 `quantize.py --eval` (`StreamedBundleModel` in
 [`engine/weights/evaluate.py`](../engine/weights/evaluate.py)) follows the
-decode kernel. Routing is in fp32 from the normed vector. Each selected
-expert rounds its input and hidden vectors to int16 and multiplies w2 one
-K-slice at a time. The weighted expert outputs are added to the residual
-one by one, best first.
+decode kernel:
+
+- the router logits are fp32, from the normed vector;
+- the sigmoid is computed in fp64 and rounded to fp32;
+- each selected expert rounds its input and hidden vectors to int16 and
+  multiplies w2 one K-slice at a time;
+- the weighted expert outputs are summed best first and then added to the
+  residual.

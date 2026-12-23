@@ -390,10 +390,11 @@ def test_moe_bundle_from_lazy_checkpoint(moe_bundle, tmp_path):
 
 
 def decode_moe(w, c, layer, x, residual, slices):
-    """The decode kernel's MoE layer, one token (a row) at a time: an fp32
-    router and sigmoid, the bias for the choice, top-k by score with the
-    lower index on ties, int16 input and hidden vectors, w2 one K-slice at a
-    time, and the residual plus each weighted expert output, best first."""
+    """The decode kernel's MoE layer, one token (a row) at a time: fp32 router
+    logits; the sigmoid in fp64, rounded to fp32; the bias for the choice;
+    top-k by score with the lower index on ties; weights s / (sum s + 1e-6);
+    int16 input and hidden vectors; w2 one K-slice at a time; and the
+    residual plus the weighted expert outputs summed best first."""
 
     def int16(v):
         codes, scale = quantize_int16(v)
@@ -403,16 +404,20 @@ def decode_moe(w, c, layer, x, residual, slices):
     out = residual.clone()
     for t in range(len(x)):
         row = x[t : t + 1]
-        s = torch.sigmoid(row @ w[f + "gate.weight"].t())[0]
+        s = (1 / (1 + torch.exp(-(row @ w[f + "gate.weight"].t()).double()))).float()[0]
         choice = (s + w[f + "expert_bias"]).tolist()
         chosen = sorted(range(m.experts), key=lambda e: (-choice[e], e))[: m.top_k]
-        weights = s[chosen] / (s[chosen].sum() + 1e-6) * m.scaling
-        a = int16(row)
-        for e, weight in zip(chosen, weights):
+        total = s[chosen[0]]
+        for e in chosen[1:]:
+            total = total + s[e]
+        a, acc = int16(row), None
+        for e in chosen:
             q = f"{f}experts.{e}."
             h = int16(silu(a @ w[q + "w1.weight"].t()) * (a @ w[q + "w3.weight"].t()))
             y = sum(part @ w2.t() for part, w2 in zip(h.chunk(slices, 1), w[q + "w2.weight"].chunk(slices, 1)))
-            out[t] = out[t] + (y * weight)[0]
+            p = y * (s[e] / (total + 1e-6) * m.scaling)
+            acc = p if acc is None else acc + p
+        out[t] = out[t] + acc[0]
     return out
 
 

@@ -124,6 +124,23 @@ def quantize_int16(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return codes, amax / 32767
 
 
+def decode_route(logits: torch.Tensor, bias: torch.Tensor, top_k: int, norm_topk: bool = True, scaling: float = 1.0) -> tuple:
+    """The decode kernels' routing of fp32 router logits [T, experts]: the
+    sigmoid in fp64, rounded once to fp32; the fp32 bias added for the
+    choice only; top_k by score with the lower expert on ties; and weights
+    s / (sum s + 1e-6), the sum in top-k order. Returns the experts and
+    their weights [T, top_k], best first."""
+    s = (1 / (1 + torch.exp(-logits.double()))).float()
+    experts = (s + bias).sort(dim=-1, descending=True, stable=True).indices[:, :top_k]
+    weights = s.gather(-1, experts)
+    if norm_topk:
+        total = weights[:, :1]
+        for k in range(1, top_k):
+            total = total + weights[:, k : k + 1]
+        weights = weights / (total + 1e-6)
+    return experts, weights * scaling
+
+
 class _DecodeModel(Model):
     w2_slices = 1  # K-slices of an expert's w2, which the decode kernel multiplies in turn
 
@@ -137,11 +154,15 @@ class _DecodeModel(Model):
         w = self.w[name]
         return w.linear(a, decode=True) if isinstance(w, PrefillProjection) else a @ w.t()
 
+    def _route(self, layer, x):
+        """fp32 router logits of the normed vector, routed as the kernels do."""
+        m, p = self.c.moe, f"model.layers.{layer}.feed_forward."
+        return decode_route(x @ self.w[p + "gate.weight"].t(), self.w[p + "expert_bias"], m.top_k, m.norm_topk, m.scaling)
+
     def _moe_parts(self, layer, x):
         """The decode kernel's MoE layer: the weighted output of each selected
-        expert [top_k, T, dim], best first. The router is fp32 on the normed
-        vector. An expert rounds its input and its hidden vector to int16 and
-        multiplies w2 one K-slice at a time."""
+        expert [top_k, T, dim], best first. An expert rounds its input and its
+        hidden vector to int16 and multiplies w2 one K-slice at a time."""
         experts, weights = self._route(layer, x)
         parts = x.new_empty(experts.shape[1], *x.shape)
         for e in experts.unique().tolist():
@@ -153,19 +174,12 @@ class _DecodeModel(Model):
         return parts
 
     def _moe(self, layer, x):
+        # The kernel sums the expert outputs in top-k order, then adds them to the residual once.
         parts = self._moe_parts(layer, x)
         out = parts[0]
         for part in parts[1:]:
             out = out + part
         return out
-
-    def _add_ffn(self, layer, h, residual):
-        if not self.c.is_moe_layer(layer):
-            return super()._add_ffn(layer, h, residual)
-        # The kernel adds each weighted expert output to the residual in turn, best first.
-        for part in self._moe_parts(layer, h):
-            residual = residual + part
-        return residual
 
 
 class _Experts(dict):
