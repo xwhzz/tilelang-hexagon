@@ -58,7 +58,10 @@ scores the WikiText-2 windows of `quantize.py --eval` with this model, one
 layer at a time. Over 16 windows of 1024 tokens (BOS and 1023 tokens of the
 text), the reference scores **15.5202** on the bf16 checkpoint. On the same
 windows, with the same tokenizer, it scores 15.2902 on LFM2-1.2B's bf16
-checkpoint.
+checkpoint. These windows score every position. `llama-perplexity -c 1024`
+scores only the second half of each window, where the context is at least
+512 tokens. Scored that way, over its 16 chunks, LFM2-8B-A1B leads:
+12.7029 against 13.0000.
 
 On an 8-core laptop CPU with three threads and a 2 GB memory limit, the 16
 windows took 18 minutes at 1.1 GB peak RSS. A decode step took about 12 s,
