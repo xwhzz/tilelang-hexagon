@@ -44,7 +44,22 @@ from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 from ...model.config import Config
 from ..common.attention import KEYS
 from ..common.moe import LANES, route
-from ..common.profile_prefill import wait
+from ..common.profile_prefill import (
+    BARRIER,
+    EPILOGUE,
+    GEMM,
+    MOE_COUNTERS,
+    MOE_PHASES,
+    QUANTIZE,
+    ROUTER_LOGITS,
+    ROUTES,
+    WEIGHT_WAIT,
+    finish,
+    moe_profile_words,
+    profile_batches,
+    start,
+    wait,
+)
 from ..common.w8a8 import ATT, B, OUTLINE, R, activation_code, quant_multipliers, weight_tile, workspace_view
 from . import decode_moe_q4 as stage
 from .prefill_w8a8 import DOWN_ROWS, GATE_ROWS, convolve, down, fetch_panel, flash, flash_workspace, gate_up, prepare, project
@@ -59,6 +74,9 @@ GATHER = 8  # expert rows a gather wave: one DMA each
 NORM_BYTES = 108  # a norm pass's workspace, a column: 8-row ring, rows, codes and weight (LFM2's quantize)
 SLAB = 512  # rows of a w2 pass, whose fp32 sums each worker holds
 COMBINE = 2  # rows a combine wave: each with its top-k expert rows
+# A worker's profile timestamps after the three that profile_prefill.start
+# keeps (_clock): the last barrier's exit, and the current expert's start.
+MARK, EXPERT = 3, 4
 
 
 @dataclass(frozen=True)
@@ -148,6 +166,13 @@ def prefill_shapes(c: Config, shapes: dict, layers: range, tb: int, max_pos: int
     return out
 
 
+def profile_shape(c: Config, layers: range, tb: int, max_tokens: int, workers: int, adaptive: bool) -> tuple:
+    """The int64 phase profile of stage `layers`, the argument after
+    BUFFER_ARGS of a profiled kernel: [batch, layer, worker, word], each
+    worker's words a layer as profile_prefill.moe_profile_words lays them out."""
+    return profile_batches(max_tokens, tb, adaptive), len(layers), workers, moe_profile_words(c.moe.experts)
+
+
 def routing_state(tb: int, E: int, D: int, top_k: int) -> SimpleNamespace:
     """The routing state of a batch of tb rows, in a kernel body: the layer's
     router (rv) and the rows' scales (sa), routes (sel, wts) and routing
@@ -170,6 +195,16 @@ def routing_state(tb: int, E: int, D: int, top_k: int) -> SimpleNamespace:
         sel_r=T.alloc_local((top_k,), "int32"),
         wts_r=T.alloc_local((top_k,), "float32"),
     )
+
+
+def _clock(profile: bool) -> dict:
+    """A worker's profile fields, in a kernel body: its timestamps, the three
+    of profile_prefill.start and then MARK and EXPERT, and its counters
+    (MOE_COUNTERS), which the shared macros and LFM2's prefill macros add
+    to. Without the profile, none."""
+    if not profile:
+        return {}
+    return {"names": MOE_COUNTERS, "start": T.alloc_local((5,), "int64"), "cycles": T.alloc_local((len(MOE_COUNTERS),), "int64")}
 
 
 def _sum(values):
@@ -283,6 +318,8 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
             wait(bf, 1)
         else:
             wait(bf)
+        # The norm and the codes count as quantize, as in LFM2's pass.
+        start(bf, 0)
         for i, k in T.Parallel(nrows, K):
             rows[i, k] = ring[slot, i, k] * ring[slot, i, k]
         T.reduce_sum(rows, stats, dim=1)
@@ -290,7 +327,11 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
             rec[i] = T.rsqrt(stats[i % nrows] * T.float32(1 / K) + T.float32(bf.eps))
         for i, k in T.Parallel(nrows, K):
             rows[i, k] = ring[slot, i, k] * rec[i] * weight[k]
+        finish(bf, 0, QUANTIZE)
+        start(bf, 0)
         router_rows(rt.rv, rows, lanes, logit, nrows, E, K)
+        finish(bf, 0, ROUTER_LOGITS)
+        start(bf, 0)
         for r in T.serial(nrows):
             route(
                 lambda j, r=r: logit[r * E + j],
@@ -308,6 +349,8 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
             for k in T.unroll(top_k):
                 rt.sel[row + r, k] = rt.sel_r[k]
                 rt.wts[row + r, k] = rt.wts_r[k]
+        finish(bf, 0, ROUTES)
+        start(bf, 0)
         T.reduce_absmax(rows, stats, dim=1)
         for i in T.Parallel(32):
             peak = stats[i % nrows]
@@ -319,6 +362,7 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
             v = rows[i, k] * rec[i]
             qrows[i, k] = activation_code(v, "float32", "int32")
         T.dma_copy(qrows, bf.codes[row : row + nrows, :])
+        finish(bf, 0, QUANTIZE)
     wait(bf)
 
 
@@ -422,9 +466,9 @@ def expert_down(bf, W, S, index, first, count, col, step, has_next, next_col, sl
         if part == 0 and step > 0:
             # The previous column's store stays in flight: ycol is written
             # only in the last slice, after the next wait.
-            wait(bf, 1)
+            wait(bf, 1, WEIGHT_WAIT)
         else:
-            wait(bf)
+            wait(bf, 0, WEIGHT_WAIT)
         if part + 1 < parts:
             fetch_panel(bf, W, S, index, part + 1, col, tile, 1 - slot)
         elif has_next:
@@ -434,7 +478,10 @@ def expert_down(bf, W, S, index, first, count, col, step, has_next, next_col, sl
         for chunk in T.serial(T.ceildiv(count, R)):
             row = chunk * R
             src_row = part * slab + row
+            start(bf, 0)
             gemm_chunk(bf.aq, src_row, tile.w, bf.narrow, bf.bias, bf.shift, K)
+            finish(bf, 0, GEMM)
+            start(bf, 0)
             for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
                 for j in T.Parallel(B):
                     v = T.Cast("float32", bf.narrow[i, j]) * bf.sa[src_row + i] * bf.sw[j]
@@ -443,8 +490,11 @@ def expert_down(bf, W, S, index, first, count, col, step, has_next, next_col, sl
                         ycol[row + i, j] = total
                     else:
                         acc[row + i, j] = total
+            finish(bf, 0, EPILOGUE)
     # The caller drains the last store before its barrier.
+    start(bf, 0)
     store_rows(ycol, bf.expert_out, at + first, col, count, slab)
+    finish(bf, 0, EPILOGUE)
 
 
 @T.macro
@@ -479,21 +529,37 @@ def combine_rows(bf, rt, valid, D: int, nw: int):
                     T.dma_copy(
                         out[_clamp(rt.pos[T.min(after + i, valid - 1), k], int(out.shape[0]) - 1), :], yin[(wave + 1) % 2, i * top_k + k, :]
                     )
+        start(bf, 0)
         for i, j in T.Parallel(G, D):
             xin[slot, i, j] = xin[slot, i, j] + _sum([yin[slot, i * top_k + k, j] for k in range(top_k)])
+        finish(bf, 0, EPILOGUE)
         T.dma_copy(xin[slot, :, :], x[row : row + G, :])
     wait(bf)
 
 
 def make_prefill(
-    c: Config, shapes: dict, tb: int, max_pos: int, max_tokens: int, layers: range | None = None, *, workers: int, adaptive: bool = False
+    c: Config,
+    shapes: dict,
+    tb: int,
+    max_pos: int,
+    max_tokens: int,
+    layers: range | None = None,
+    *,
+    workers: int,
+    adaptive: bool = False,
+    profile: bool = False,
 ):
     """The prefill kernel of stage `layers` (all of them by default) of config
     c, for the bundle's tensor `shapes`: batch `batch` of the n rows from
     tokens[0], at positions pos0 + ..., a call, on a cooperative grid of
     `workers` programs, with prefill_shapes' arguments. The batches are tb
     rows; an adaptive kernel (tb 1024) runs batches of 512 rows for n below
-    1024. Prompt rows past n are never stored."""
+    1024. Prompt rows past n are never stored.
+
+    With `profile`, an int64 argument of profile_shape follows them: each
+    worker's cycles a layer, by phase (profile_prefill.MOE_PHASES, each from
+    one barrier to the next, the wait at the barrier included) and counter
+    (MOE_COUNTERS), and each expert's rows and cycles."""
     layers = range(c.layers) if layers is None else layers
     a = prefill_shapes(c, shapes, layers, tb, max_pos, max_tokens)
     plan = schedule(c, shapes, layers, tb)
@@ -544,10 +610,29 @@ def make_prefill(
         # The stage's attention layers before `layer`.
         return _sum([T.Select(layer > i, 1, 0) for i in attention])
 
+    phase = {name: i for i, name in enumerate(MOE_PHASES)}
+    P, C = len(MOE_PHASES), len(MOE_COUNTERS)
+    rows_word, cycles_word = P * (1 + C), P * (1 + C) + E
+
     @T.macro
-    def boundary(bf):
-        wait(bf)
+    def meet(bf, times, batch, layer, index: int):
+        """A grid barrier, which ends phase `index`: with the profile, the
+        cycles since the last barrier go to it, with its counters."""
+        start(bf, 1)
         T.sync_grid()
+        finish(bf, 1, BARRIER)
+        if profile:
+            now = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
+            times[batch, layer, bf.worker, index] += now - bf.start[MARK]
+            bf.start[MARK] = now
+            for k in T.unroll(C):
+                times[batch, layer, bf.worker, P + index * C + k] += bf.cycles[k]
+                bf.cycles[k] = T.int64(0)
+
+    @T.macro
+    def boundary(bf, times, batch, layer, index: int):
+        wait(bf)
+        meet(bf, times, batch, layer, index)
 
     @T.prim_func
     def prefill_moe(
@@ -585,6 +670,7 @@ def make_prefill(
         codes: T.Tensor(*a["codes"]),
         expert_out: T.Tensor(*a["expert_out"]),
         tokens: T.Tensor(*a["tokens"]),
+        times: T.Tensor(profile_shape(c, layers, tb, max_tokens, workers, adaptive) if profile else (1, 1, 1, 1), "int64"),
         pos0: T.int32,
         n: T.int32,
         batch: T.int32,
@@ -627,7 +713,8 @@ def make_prefill(
             T.annotate_layout(layouts)
             bf = SimpleNamespace(
                 worker=w,
-                profile=False,
+                profile=profile,
+                **_clock(profile),
                 work=work,
                 out_ring=out_ring,
                 x_col=workspace_view(work, (column_rows, B), "float32"),
@@ -681,8 +768,14 @@ def make_prefill(
             for layer in T.serial(L):
                 ai = _clamp(before(layer), La - 1) if La else 0
                 ci = _clamp(layer - before(layer) if La else layer, max(Lc - 1, 0))
+                if profile:
+                    for k in T.serial(moe_profile_words(E)):
+                        times[batch, layer, w, k] = T.int64(0)
+                    for k in T.unroll(C):
+                        bf.cycles[k] = T.int64(0)
+                    bf.start[MARK] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                 quantize(bf, x, 0, op_norm, layer, valid, D, True, workers)
-                boundary(bf)
+                boundary(bf, times, batch, layer, phase["operator norm"])
                 if both:
                     if attends(layer):
                         attention_inputs(bf, qkv_w, qkv_s, ai, base, valid, H, KVH, max_pos, workers)
@@ -692,13 +785,13 @@ def make_prefill(
                     attention_inputs(bf, qkv_w, qkv_s, ai, base, valid, H, KVH, max_pos, workers)
                 else:
                     conv_inputs(bf, in_w, in_s, conv_w, conv_state, ci, valid, D, workers)
-                boundary(bf)
+                boundary(bf, times, batch, layer, phase["conv or QKV"])
                 # A Python-valued operand of `and` decides at trace time.
                 if La and attends(layer):
                     flash(bf, fa, ai, base, valid, group, KVH, workers, max_pos)
-                boundary(bf)
+                boundary(bf, times, batch, layer, phase["attention"])
                 quantize(bf, hid, 0, op_norm, layer, valid, D, False, workers)
-                boundary(bf)
+                boundary(bf, times, batch, layer, phase["operator quant"])
                 if Lm and layer >= Ld and w == 0:
                     # The FFN norm's routing reads it after out_proj's barrier.
                     T.dma_copy(router[_clamp(layer - Ld, Lm - 1), :, :], rt.rv)
@@ -721,21 +814,21 @@ def make_prefill(
                             (wave, valid),
                             True,
                         )
-                boundary(bf)
+                boundary(bf, times, batch, layer, phase["out + residual"])
                 if Ld and layer < Ld:
                     di = _clamp(layer, Ld - 1)
                     quantize(bf, x, 0, ffn_norm, layer, valid, D, True, workers)
-                    boundary(bf)
+                    boundary(bf, times, batch, layer, phase["FFN norm"])
                     for wave in T.serial(T.ceildiv(F // B, workers)):
                         col = (wave * workers + w) * B
                         if col < F:
                             gate_up(bf, w13_w, w13_s, di, col, wave, valid, D, F, workers, None)
-                    boundary(bf)
+                    boundary(bf, times, batch, layer, phase["gate/up"])
                     for stripe in T.serial(T.ceildiv(valid, plan.slab)):
                         row0 = T.min(stripe * plan.slab, tb - plan.slab)
                         count = T.min(valid - row0, plan.slab)
                         quantize_down(bf, row0, count, plan.slab, parts, fq, workers)
-                        boundary(bf)
+                        boundary(bf, times, batch, layer, phase["hidden quantize"])
                         for wave in T.serial(T.ceildiv(D // B, workers)):
                             col = (wave * workers + w) * B
                             if col < D:
@@ -743,14 +836,14 @@ def make_prefill(
                                     bf, w2_w, w2_s, di, row0, count, col, wave, col + workers * B < D, col + workers * B,
                                     plan.slab, parts, fq, True,
                                 )  # fmt: skip
-                        boundary(bf)
+                        boundary(bf, times, batch, layer, phase["down"])
                 if Lm and layer >= Ld:
                     mi = _clamp(layer - Ld, Lm - 1)
                     norm_route(bf, rt, ffn_norm, layer, bias, mi, valid, D, workers)
-                    boundary(bf)
+                    boundary(bf, times, batch, layer, phase["norm and route"])
                     if w == 0:
                         route_table(rt, valid, E, top_k)
-                    T.sync_grid()
+                    meet(bf, times, batch, layer, phase["routing table"])
                     # Every worker meets at every barrier, whatever an
                     # expert's count: the grid's control flow must not
                     # depend on data. An expert without rows does nothing.
@@ -759,15 +852,17 @@ def make_prefill(
                         count = T.min(rt.offsets[e + 1] - rt.offsets[e], tb)
                         at = rt.offsets[e]
                         index = _clamp(mi * E + e, Lm * E - 1)
+                        if profile:
+                            bf.start[EXPERT] = bf.start[MARK]
                         if count > 0:
                             gather(bf, rt, at, count, D, workers)
-                        boundary(bf)
+                        boundary(bf, times, batch, layer, phase["gather"])
                         if count > 0:
                             for wave in T.serial(T.ceildiv(Fe // B, workers)):
                                 col = (wave * workers + w) * B
                                 if col < Fe:
                                     gate_up(bf, e13_w, e13_s, index, col, wave, count, D, Fe, workers, None)
-                        boundary(bf)
+                        boundary(bf, times, batch, layer, phase["gate/up"])
                         for stripe in T.serial(T.ceildiv(valid, plan.slab_e)):
                             row0 = T.min(stripe * plan.slab_e, tb - plan.slab_e)
                             rows = T.min(count - row0, plan.slab_e)
@@ -776,7 +871,7 @@ def make_prefill(
                                     be, row0, rows, plan.slab_e, parts_e, fq_e, workers,
                                     lambda i, at=at, row0=row0: rt.tw[_clamp(at + row0 + i, tb * top_k - 1)],
                                 )  # fmt: skip
-                            boundary(bf)
+                            boundary(bf, times, batch, layer, phase["hidden quantize"])
                             if rows > 0:
                                 for wave in T.serial(T.ceildiv(D // B, workers)):
                                     col = (wave * workers + w) * B
@@ -785,10 +880,20 @@ def make_prefill(
                                             be, e2_w, e2_s, index, row0, rows, col, wave, col + workers * B < D, col + workers * B,
                                             plan.slab_e, parts_e, fq_e, at,
                                         )  # fmt: skip
-                            boundary(bf)
+                            boundary(bf, times, batch, layer, phase["down"])
+                        if profile:
+                            times[batch, layer, w, rows_word + e] = T.Cast("int64", count)
+                            times[batch, layer, w, cycles_word + e] = bf.start[MARK] - bf.start[EXPERT]
                     combine_rows(bf, rt, valid, D, workers)
-                    boundary(bf)
+                    boundary(bf, times, batch, layer, phase["combine"])
 
+    if not profile:
+        # Without the profile's argument: the signature, and so the source
+        # and the cache key, of the kernel before it had one.
+        params = list(prefill_moe.params)
+        times = params.pop(len(BUFFER_ARGS))
+        buffers = {k: v for k, v in prefill_moe.buffer_map.items() if not k.same_as(times)}
+        prefill_moe = type(prefill_moe)(params, prefill_moe.body, prefill_moe.ret_type, buffers, prefill_moe.attrs)
     # The Session compiles a placement's kernels in one translation unit:
     # their outlined helpers take the kernel's name.
     return prefill_moe.with_attr("global_symbol", f"prefill_lfm2_moe_{layers.start}_{layers.stop}")

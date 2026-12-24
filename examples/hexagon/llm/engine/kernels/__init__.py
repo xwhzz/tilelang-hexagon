@@ -24,9 +24,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     LFM2-MoE with any count (lfm/prefill_moe_w8a8.py)."""
     c.require_device_model(fp16=False)
     if c.is_moe:
-        if profile:
-            raise ValueError("LFM2-MoE's prefill has no phase profile yet")
-        return lfm_moe_prefill.make_prefill(c, shapes, tb, max_pos, max_tokens, layers, workers=workers, adaptive=adaptive)
+        return lfm_moe_prefill.make_prefill(c, shapes, tb, max_pos, max_tokens, layers, workers=workers, adaptive=adaptive, profile=profile)
     if c.model_type == "qwen3":
         if adaptive:
             raise ValueError("Qwen3 uses a fixed batch size per pipeline step")

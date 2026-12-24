@@ -34,7 +34,7 @@ import time
 import torch
 
 from engine.kernels.common import profile_decode as prof
-from engine.kernels.common.profile_prefill import COUNTERS, PHASES
+from engine.kernels.common.profile_prefill import COUNTERS, MOE_COUNTERS, MOE_PHASES, PHASES
 from engine.weights import bundle
 from engine.runtime.decoder import Decoder
 from engine.runtime.cli import add_placement_arguments, add_prefill_arguments, placement_options, prefill_options
@@ -83,6 +83,29 @@ def print_qwen3_prefill_profile(stages, rows, n, seconds, workers, counters):
                 amount = str(value) if label.endswith(" chunks") else f"{value / workers.shape[2] / 1e6:.3f}"
                 fields.append(f"{label}={amount}")
         print(f"{name} {avg:.3f} {avg / total:.2%} {times.min():.3f} {times.max():.3f} | " + " ".join(fields))
+
+
+def print_moe_prefill_profile(decoder, n, seconds, phases, counters):
+    """LFM2-MoE's phases are durations from one barrier to the next, summed
+    over a layer's experts. Print each worker's phases that ran, with their
+    counters, then each expert's rows and each worker's cycles for it."""
+    print(f"LFM2-MoE pp{n} last run {seconds * 1000:.3f} ms including embedding, handoffs and RPC")
+    print("Pcycles per worker. A phase runs from one barrier to the next, the wait at the barrier included.")
+    print("Timers overlap: LFM2's norm passes and the hidden quantize count their I/O waits in quantize, and epilogue includes gate work.")
+    print("batch layer phase worker phase_cycles " + " | ".join(MOE_COUNTERS))
+    for b, batch in enumerate(phases.tolist()):
+        for l, layer in enumerate(batch):
+            for i, name in enumerate(MOE_PHASES):
+                if any(worker[i] for worker in layer):
+                    for w, worker in enumerate(layer):
+                        print(b, l, name, w, worker[i], *counters[b, l, w, i].tolist())
+    rows, cycles = decoder.prefill_expert_profile(n)
+    print("batch layer expert rows cycles_by_worker")
+    for b in range(rows.shape[0]):
+        for l in range(rows.shape[1]):
+            if decoder.c.is_moe_layer(l):
+                for e in range(rows.shape[3]):
+                    print(b, l, e, rows[b, l, 0, e].item(), *cycles[b, l, :, e].tolist())
 
 
 def print_decode_profile(decoder, n):
@@ -212,7 +235,9 @@ def _run(decoder, args, seconds):
     for n in pp:
         s, last = measure(lambda n=n: prefill(prompt[depth : depth + n], depth))
         print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
-        if decoder.profile_prefill:
+        if decoder.profile_prefill and decoder.moe:
+            print_moe_prefill_profile(decoder, n, last, *decoder.prefill_profile(n, details=True))
+        elif decoder.profile_prefill:
             workers, counters = decoder.prefill_profile(n, details=True)
             if decoder.qwen3:
                 print_qwen3_prefill_profile(decoder.stages, decoder.prefill_rows, n, last, workers, counters)

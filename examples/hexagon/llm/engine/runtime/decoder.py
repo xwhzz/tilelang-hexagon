@@ -7,7 +7,7 @@ import torch
 
 from ..kernels.common import profile_decode as prof, kv
 from ..kernels.common.control import MAX_STOPS
-from ..kernels.common.profile_prefill import COUNTERS, PHASES, PROFILE_WORDS
+from ..kernels.common.profile_prefill import COUNTERS, MOE_COUNTERS, MOE_PHASES, PHASES, PROFILE_WORDS, moe_profile_words
 from ..kernels.qwen3.decode_q4 import gang_workers
 from ..model.config import Config
 from ..weights import bundle
@@ -133,6 +133,8 @@ class Decoder:
                 self.prefill_first = len({st.kernel for st in self.stages})
                 # The residual of the last batch, for diagnostics.
                 self.batch_x = bufs["batch_x"]
+                if placement.profile_prefill:
+                    self.phase_times = [bufs[st.index, "times"] for st in self.stages]
         elif self.fp16:
             self.session, self.stages, self.row_major_embedding, bufs = stages.open_fp16(*args, placement.rows, placement.processes)
             self.embedding = bufs["embed" if self.row_major_embedding else "head"]
@@ -377,7 +379,33 @@ class Decoder:
         return torch.stack([torch.frombuffer(bytearray(buf.read(size)), dtype=torch.int64).view(shape) for buf in self.decode_times])
 
     def prefill_profile(self, n, *, details=False):
-        """Phase intervals and optionally their subcounters, by batch, layer and worker."""
+        """Phase intervals and optionally their subcounters, by batch, layer and worker.
+        LFM2-MoE's phases are profile_prefill.MOE_PHASES, its counters MOE_COUNTERS."""
+
+        words = self._prefill_words(n)
+        if self.moe:
+            P, C = len(MOE_PHASES), len(MOE_COUNTERS)
+            if details:
+                return words[..., :P], words[..., P : P * (1 + C)].reshape(*words.shape[:-1], P, C)
+            return words[..., :P]
+        phases = words[..., : len(PHASES) + 1].diff(dim=-1)
+        if details:
+            totals = words[..., len(PHASES) + 1 :].reshape(*words.shape[:-1], len(PHASES), len(COUNTERS))
+            return phases, totals
+        return phases
+
+    def prefill_expert_profile(self, n):
+        """LFM2-MoE: each expert's rows and its cycles from its gather to its
+        last barrier, by batch, layer (0 for dense layers), worker and expert."""
+        if not self.moe:
+            raise ValueError("only LFM2-MoE's prefill profiles its experts")
+        words = self._prefill_words(n)
+        E = self.c.moe.experts
+        first = len(MOE_PHASES) * (1 + len(MOE_COUNTERS))
+        return words[..., first : first + E], words[..., first + E : first + 2 * E]
+
+    def _prefill_words(self, n):
+        """The last prefill of n rows' profile words, by batch, layer and worker."""
 
         self._check_idle()
         if not self.profile_prefill:
@@ -390,6 +418,9 @@ class Decoder:
             ticks = torch.frombuffer(bytearray(buf.read(8 * math.prod(shape))), dtype=torch.int64)
             return ticks.view(shape)
 
+        if self.moe:
+            tail = (self.prefill_workers, moe_profile_words(self.c.moe.experts))
+            return torch.cat([read(buf, (len(st.layers), *tail)) for buf, st in zip(self.phase_times, self.stages, strict=True)], dim=1)
         if self.qwen3:
             words = torch.cat(
                 [
@@ -400,11 +431,7 @@ class Decoder:
             )
         else:
             words = read(self.phase_times, self.profile_shape[1:])
-        phases = words[..., : len(PHASES) + 1].diff(dim=-1)
-        if details:
-            totals = words[..., len(PHASES) + 1 :].reshape(*words.shape[:-1], len(PHASES), len(COUNTERS))
-            return phases, totals
-        return phases
+        return words
 
     def score(self, tokens: list) -> list:
         """From an empty context, log p(tokens[i + 1] | tokens[: i + 1]) for

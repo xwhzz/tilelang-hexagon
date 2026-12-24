@@ -1010,7 +1010,16 @@ def _validate_lfm2_moe(c: Config, header: dict):
 
 
 def _lfm2_moe_buffers(
-    c: Config, header: dict, max_pos: int, max_tokens: int, stages: list[Stage], streamed: bool, *, arch: str, rows: int | None = None
+    c: Config,
+    header: dict,
+    max_pos: int,
+    max_tokens: int,
+    stages: list[Stage],
+    streamed: bool,
+    *,
+    arch: str,
+    rows: int | None = None,
+    profile: tuple | None = None,
 ) -> BufferPlan:
     """Each stage's slices in two packs below 2 GiB, the experts' w1 and w3
     (MOE_EXPERTS) and the rest, which streamed weights map only in the
@@ -1021,7 +1030,9 @@ def _lfm2_moe_buffers(
 
     With `rows`, the W8A8 prefill's batches: their residual, batch_x, on
     every process, and each process's scratch, which its stages share, as
-    they run in turn (prefill_moe_w8a8.prefill_shapes)."""
+    they run in turn (prefill_moe_w8a8.prefill_shapes). With `profile`, the
+    prefill's (workers, adaptive), each stage's phase profile beside its
+    process's scratch (prefill_moe_w8a8.profile_shape)."""
     plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed)
     first, last = stages[0].process, stages[-1].process
     plan.add_generation(last)
@@ -1081,6 +1092,11 @@ def _lfm2_moe_buffers(
         for process in sorted({st.process for st in stages}):
             args = [moe_prefill.prefill_shapes(c, shapes, st.layers, rows, max_pos, max_tokens) for st in stages if st.process == process]
             scratch = [((process, k), max(_arg_nbytes(a[k]) for a in args), None) for k in MOE_SCRATCH]
+            if profile:
+                for st in stages:
+                    if st.process == process:
+                        shape = moe_prefill.profile_shape(c, st.layers, rows, max_tokens, *profile)
+                        scratch.append(((st.index, "times"), prod(shape) * 8, None))
             plan.pack((process, "prefill"), scratch, [process])
     return plan
 
@@ -1123,7 +1139,9 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
 
     def plan(parts):
         stages = _stages(parts, streamed)
-        buffers = _lfm2_moe_buffers(c, header, max_pos, max_tokens, stages, streamed, arch=placement.arch, rows=rows)
+        buffers = _lfm2_moe_buffers(
+            c, header, max_pos, max_tokens, stages, streamed, arch=placement.arch, rows=rows, profile=_moe_profile(placement)
+        )
         buffers.check()
         return stages, buffers
 
@@ -1161,6 +1179,11 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
     raise ValueError(f"no LFM2-MoE placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}")
 
 
+def _moe_profile(placement: Placement) -> tuple | None:
+    """The (workers, adaptive) of a profiled LFM2-MoE prefill, else None."""
+    return (placement.workers, placement.adaptive) if placement.rows and placement.profile_prefill else None
+
+
 # Lowering errors that a smaller prefill batch avoids.
 _VTCM_ERRORS = ("simultaneous VTCM arenas", "bytes of VTCM, more than the target's", "A worker's VTCM arena takes")
 
@@ -1183,10 +1206,11 @@ def _lfm2_moe_prefills(c: Config, shapes: dict, stages: list[Stage], max_pos: in
     distinct = {}
     for st in stages:
         distinct.setdefault(st.prefill_kernel, st.layers)
+    grid = {"workers": placement.workers, "profile": placement.profile_prefill}
     for rows in (1024, 512) if placement.adaptive else (placement.rows,):
         adaptive = placement.adaptive and rows == 1024
         kernels = [
-            (moe_prefill.make_prefill(c, shapes, rows, max_pos, max_tokens, distinct[i], workers=placement.workers, adaptive=adaptive), [])
+            (moe_prefill.make_prefill(c, shapes, rows, max_pos, max_tokens, distinct[i], adaptive=adaptive, **grid), [])
             for i in range(len(keys))
         ]
         try:
@@ -1222,7 +1246,8 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
         prefills, taken = _lfm2_moe_prefills(c, shapes, stages, max_pos, max_tokens, placement, target)
         if taken != placement:
             # The same stages, with the smaller batch's scratch.
-            plan = _lfm2_moe_buffers(c, header, max_pos, max_tokens, stages, placement.streamed, arch=placement.arch, rows=taken.rows)
+            smaller = {"arch": placement.arch, "rows": taken.rows, "profile": _moe_profile(taken)}
+            plan = _lfm2_moe_buffers(c, header, max_pos, max_tokens, stages, placement.streamed, **smaller)
             plan.check()
             placement = taken
         lowered += prefills
@@ -1244,8 +1269,9 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
 def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill=None):
     """Each stage's arguments by name: its own buffer where it has one, else
     the shared one, and with `prefill` (c, shapes, rows, max_pos,
-    max_tokens), its prefill's, the scratch a view of its process's. Each
-    must be its kernel parameter's size exactly."""
+    max_tokens), its prefill's, the scratch a view of its process's, and the
+    stage's phase profile if the plan has one. Each must be its kernel
+    parameter's size exactly."""
     decodes = len({st.kernel for st in stages})
 
     def check(st, kernel, names, args):
@@ -1267,5 +1293,8 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
             c, shapes, rows, max_pos, max_tokens = prefill
             a = moe_prefill.prefill_shapes(c, shapes, st.layers, rows, max_pos, max_tokens)
             scratch = {k: bufs[st.process, k].at(0, _arg_nbytes(a[k])) for k in MOE_SCRATCH}
-            st.prefill = [scratch[k] if k in scratch else arg(k) for k in moe_prefill.BUFFER_ARGS]
-            check(st, decodes + st.prefill_kernel, moe_prefill.BUFFER_ARGS, st.prefill)
+            names = moe_prefill.BUFFER_ARGS
+            if (st.index, "times") in bufs:
+                scratch["times"], names = bufs[st.index, "times"], (*names, "times")
+            st.prefill = [scratch[k] if k in scratch else arg(k) for k in names]
+            check(st, decodes + st.prefill_kernel, names, st.prefill)

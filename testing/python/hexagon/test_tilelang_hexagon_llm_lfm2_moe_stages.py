@@ -230,7 +230,7 @@ def no_build(monkeypatch):
         ({"w8a8": False, "prefill_rows": 512}, "--no-w8a8 uses forced decode on LFM2-MoE and conflicts with --prefill-rows 512"),
         ({"w8a8": True, "prefill_rows": None}, "--prefill-rows none conflicts with --w8a8"),
         ({"prefill_workers": 7}, "v79 supports 1 to 6 workers, got --workers 7"),
-        ({"profile_prefill": True}, "LFM2-MoE's prefill has no phase profile yet"),
+        ({"profile_prefill": True, "prefill_rows": None}, "--profile-prefill requires W8A8 prefill"),
         ({"profile_decode": True}, "--profile-decode requires --tensor-parallel"),
         ({"max_pos": 4000, "max_tokens": 4000}, "128-aligned"),
         ({"max_pos": 4000, "max_tokens": 4000, "prefill_rows": None}, "64-aligned"),
@@ -279,9 +279,9 @@ class HostSession(Qwen3HostSession):
         for p, local in groups.items():
             runtime._stage_schedule(p, local, steps, self.streamed_budget)
         assert control is None
-        if len(calls[0][2]) == len(moe_prefill.BUFFER_ARGS) + 3:
+        if len(calls[0][2]) - 3 in (len(moe_prefill.BUFFER_ARGS), len(moe_prefill.BUFFER_ARGS) + 1):
             # A prefill: a batch a step through every stage, which share the
-            # batch's residual.
+            # batch's residual; profiled, each stage's profile follows.
             named = [dict(zip(moe_prefill.BUFFER_ARGS, args)) for _, _, args in calls]
             assert all(a["batch_x"] is named[0]["batch_x"] for a in named)
             pos0, n, step = calls[0][2][-3:]
@@ -487,6 +487,99 @@ def test_adaptive_prefill_batches(moe_bundle, host_session):
         d.close()
 
 
+@pytest.mark.parametrize(
+    ("options", "rows", "batches", "prompts"),
+    [
+        ({"processes": 2}, 128, 3, ((300, 3), (3, 1))),
+        ({"streamed": True}, 128, 3, ((300, 3), (129, 2))),
+        # 512-row batches below 1024 rows, else 1024.
+        ({"processes": 1}, "auto", 2, ((1000, 2), (1500, 2), (3, 1))),
+    ],
+    ids=["two", "streamed", "adaptive"],
+)
+def test_prefill_profile(moe_bundle, host_session, options, rows, batches, prompts):
+    """--profile-prefill: each stage's profile, after its prefill arguments and
+    beside its process's scratch, for every batch of the token capacity; and
+    the Decoder's reads of the last prefill's batches, by phase, counter and
+    expert."""
+    from engine.kernels.common.profile_prefill import MOE_COUNTERS, MOE_PHASES, moe_profile_words
+
+    c, path = moe_bundle
+    capacity = 2048 if rows == "auto" else 300
+    d = Decoder(path, max_pos=2048 if rows == "auto" else 512, max_tokens=capacity, prefill_rows=rows, profile_prefill=True, **options)
+    try:
+        P, C, E, W = len(MOE_PHASES), len(MOE_COUNTERS), c.moe.experts, moe_profile_words(c.moe.experts)
+        assert d.profile_prefill and d.adaptive_prefill == (rows == "auto")
+        for st in d.stages:
+            times = st.prefill[-1]
+            plans = d.session.kernels[d.prefill_first + st.prefill_kernel].plans
+            assert len(st.prefill) == len(moe_prefill.BUFFER_ARGS) + 1 and times is d.phase_times[st.index]
+            assert times.nbytes == plans[len(moe_prefill.BUFFER_ARGS)].nbytes == batches * len(st.layers) * 4 * W * 8
+            assert times.processes == (st.process,)
+            # Each word names its batch, layer, worker and place.
+            b, l, w, i = torch.meshgrid(*map(torch.arange, (batches, len(st.layers), 4, W)), indexing="ij")
+            times.write((((b * 100 + st.layers.start + l) * 10 + w) * 1000 + i).flatten())
+
+        def word(b, l, w, i):
+            return ((b * 100 + l) * 10 + w) * 1000 + i
+
+        for n, count in prompts:
+            d.session.calls.clear()
+            d.prefill(list(range(n)))
+            assert d.session.calls == [("prefill", 0, n, 0, count)]
+            phases, counters = d.prefill_profile(n, details=True)
+            assert phases.shape == (count, c.layers, 4, P) and counters.shape == (*phases.shape, C)
+            assert torch.equal(d.prefill_profile(n), phases)
+            expert_rows, expert_cycles = d.prefill_expert_profile(n)
+            assert expert_rows.shape == expert_cycles.shape == (count, c.layers, 4, E)
+            for b, l, w in ((0, 0, 0), (count - 1, c.layers - 1, 3), (0, 3, 2)):
+                assert phases[b, l, w].tolist() == [word(b, l, w, p) for p in range(P)]
+                assert counters[b, l, w, 2].tolist() == [word(b, l, w, P + 2 * C + k) for k in range(C)]
+                assert expert_rows[b, l, w].tolist() == [word(b, l, w, P * (1 + C) + e) for e in range(E)]
+                assert expert_cycles[b, l, w].tolist() == [word(b, l, w, P * (1 + C) + E + e) for e in range(E)]
+    finally:
+        d.close()
+
+
+def test_bench_prints_the_moe_profile(monkeypatch, capsys):
+    """bench.py --profile-prefill on LFM2-MoE: each worker's phases that ran
+    in a layer, with their counters, then each MoE layer's experts."""
+    import bench
+    from engine.kernels.common.profile_prefill import MOE_COUNTERS, MOE_PHASES
+
+    gather, barrier = MOE_PHASES.index("gather"), MOE_COUNTERS.index("barrier")
+    phases = torch.zeros((1, 3, 2, len(MOE_PHASES)), dtype=torch.int64)
+    phases[0, :, :, 0] = 100
+    phases[0, 2, :, gather] = torch.tensor([7, 9])
+    counters = torch.zeros((*phases.shape, len(MOE_COUNTERS)), dtype=torch.int64)
+    counters[0, 2, 1, gather, barrier] = 5
+    rows = torch.zeros((1, 3, 2, 4), dtype=torch.int64)
+    rows[0, 2, :, 3] = 17
+    cycles = torch.zeros_like(rows)
+    cycles[0, 2, :, 3] = torch.tensor([40, 41])
+    d = Mock(qwen3=False, moe=True, w8a8=True, prefill_workers=2, prefill_rows=512, adaptive_prefill=False)
+    d.profile_prefill, d.profile_decode = True, False
+    d.c.bos, d.c.vocab, d.c.is_moe_layer = 1, 65536, lambda layer: layer >= 2
+    d.stages, d.session.domains = [Mock(layers=range(3))], (3,)
+    d.last_run_seconds.return_value = 0.03
+    d.prefill_profile.return_value = (phases, counters)
+    d.prefill_expert_profile.return_value = (rows, cycles)
+    monkeypatch.setattr(bench, "Decoder", Mock(return_value=d))
+    monkeypatch.setattr(sys, "argv", ["bench", "host", "device", "--pp", "500", "--tg", "0", "--runs", "1", "--profile-prefill"])
+    bench.main()
+    d.prefill_profile.assert_called_once_with(500, details=True)
+    d.prefill_expert_profile.assert_called_once_with(500)
+    lines = capsys.readouterr().out.splitlines()
+    assert "LFM2-MoE pp500 last run 30.000 ms including embedding, handoffs and RPC" in lines
+    zeros = [0] * len(MOE_COUNTERS)
+    assert "0 2 gather 0 7 " + " ".join(map(str, zeros)) in lines
+    assert "0 2 gather 1 9 " + " ".join(map(str, zeros[:barrier] + [5] + zeros[barrier + 1 :])) in lines
+    # Only the phases that ran: no gather in the dense layers.
+    assert sum(line.startswith("0 1 ") for line in lines) == 2 and sum(" gather " in line for line in lines) == 2
+    experts = lines[lines.index("batch layer expert rows cycles_by_worker") + 1 :]
+    assert experts == ["0 2 0 0 0 0", "0 2 1 0 0 0", "0 2 2 0 0 0", "0 2 3 17 40 41"]
+
+
 def test_equal_stages_share_a_kernel(host_session, monkeypatch, tmp_path):
     """Stages of the same layer kinds in the same order, with the same ends,
     share a kernel: here two middle stages of one conv MoE layer each."""
@@ -622,7 +715,7 @@ def test_cli(big, monkeypatch, tmp_path, capsys):
         ("bench", "--streamed-kv", "LFM2-MoE keeps its KV resident"),
         ("bench", "--prefill-rows 100", "must be a positive multiple of 128 rows"),
         ("bench", "--w8a8 --prefill-rows none", "conflicts with --w8a8"),
-        ("bench", "--profile-prefill", "LFM2-MoE's prefill has no phase profile yet"),
+        ("bench", "--profile-prefill --prefill-rows none", "--profile-prefill requires W8A8 prefill"),
         ("generate", "--tensor-parallel", "LFM2-MoE does not support --tensor-parallel"),
         ("ppl", "--streamed-kv", "LFM2-MoE keeps its KV resident"),
     ],

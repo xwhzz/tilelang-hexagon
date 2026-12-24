@@ -348,6 +348,22 @@ multiple of 128. A batch converts every expert's weights to int8, so its
 time depends little on its rows. Prompts of one or two tokens run through
 forced decode, which reads only the selected experts.
 
+`--profile-prefill` builds the prefill kernels with a phase profile
+([`profile_prefill.py`](../engine/kernels/common/profile_prefill.py)), and
+`bench.py` prints the last run's pcycles by batch, layer, phase and worker:
+
+    python bench.py "$H" "$D" --pp 512,1024 --tg 0 --profile-prefill
+
+A phase runs from one barrier to the next, its wait at the barrier
+included. A MoE layer's phases are the routing pass, the routing table,
+then the gather, gate/up (SwiGLU is its epilogue), hidden quantize and
+down of every expert, summed over the 32 experts, and the combine. The
+counters split them: the wait at the barrier, I/O and weight waits, weight
+conversion, HMX GEMM, epilogues, quantization, and the routing pass's
+router logits and routes. Then each expert's rows, and each worker's cycles
+from its gather to its last barrier. Without the option the kernels are
+unchanged; measure throughput without it.
+
 At the phone's cut at layer 13, with 4096 positions:
 
 | stage | target, workers | rows | VTCM in all | DMA queue | lowering | compile |

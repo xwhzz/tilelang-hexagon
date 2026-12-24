@@ -109,7 +109,7 @@ def _stage_processes(c, processes, domains, *, streamed, streamed_kv, overlap, t
     return processes, domains
 
 
-def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, w8a8, profile_prefill):
+def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, w8a8):
     """Reject what LFM2-MoE's stages cannot run yet. Return its prefill rows:
     W8A8 by default; --no-w8a8 or --prefill-rows none run prompts through
     forced decode."""
@@ -119,8 +119,6 @@ def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, w8a8, p
         raise ValueError("LFM2-MoE does not overlap prefill batches yet. Use --domains 3,4 without --overlap")
     if streamed_kv:
         raise ValueError("LFM2-MoE keeps its KV resident. Use --streamed to stream its weights")
-    if profile_prefill:
-        raise ValueError("LFM2-MoE's prefill has no phase profile yet. Remove --profile-prefill")
     if w8a8 is False:
         if prefill_rows not in ("auto", None):
             raise ValueError(f"--no-w8a8 uses forced decode on LFM2-MoE and conflicts with --prefill-rows {prefill_rows}")
@@ -184,7 +182,6 @@ def normalize_placement(
             tensor_parallel=tensor_parallel,
             prefill_rows=prefill_rows,
             w8a8=w8a8,
-            profile_prefill=profile_prefill,
         )
     elif not qwen3:
         if streamed or domains is not None or tensor_parallel or overlap:

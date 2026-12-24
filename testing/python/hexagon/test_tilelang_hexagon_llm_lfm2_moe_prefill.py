@@ -129,6 +129,24 @@ def test_tiny_stages_lower(moe_bundle, arch, workers):
             assert "tl_hvx_sigmoid(" in src and "tl_hvx_sigmoid_fast(" in src and "(double)" in src
         else:
             assert "tl_hvx_sigmoid(" not in src
+        assert "HAP_perf_get_pcycles" not in src
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_profiled_stage_lowers(moe_bundle, arch):
+    """--profile-prefill: the profile follows the buffer arguments, and the
+    kernel meets at the same barriers; without it, the kernel's arguments
+    are the buffers and the three scalars alone."""
+    c, path = moe_bundle
+    shapes = {k: tuple(t["shape"]) for k, t in bundle.read_header(path)["tensors"].items()}
+    plain = pk.make_prefill(c, shapes, ROWS, MAX_POS, MAX_POS, workers=4)
+    func = pk.make_prefill(c, shapes, ROWS, MAX_POS, MAX_POS, workers=4, profile=True)
+    assert len(plain.params) == len(pk.BUFFER_ARGS) + 3 and len(func.params) == len(plain.params) + 1
+    times = func.buffer_map[func.params[len(pk.BUFFER_ARGS)]]
+    assert tuple(times.shape) == pk.profile_shape(c, range(c.layers), ROWS, MAX_POS, 4, False) and times.dtype == "int64"
+    ((name, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagon" + arch})
+    assert name == "prefill_lfm2_moe_0_5_kernel"
+    assert src.count("tl_cooperative_checkpoint(") == 1 + 5 + 4 + 7 and "HAP_perf_get_pcycles" in src
 
 
 # ---------------------------------------------------------------- host emulation
@@ -410,6 +428,59 @@ def test_prefill_matches_forced_decode_device(moe_bundle, options):
     check_prefill(c, path, _run(c, path, prompt, **options), prompt, f"prefill {options}")
 
 
+def _profile_run(c, path, prompt) -> list:
+    """The prompt through the prefill, two stages on two processes, without
+    and with --profile-prefill: the states, and the profile's phases, counters
+    and experts."""
+    from engine.runtime.decoder import Decoder
+
+    out = []
+    for profile in (False, True):
+        d = Decoder(path, max_pos=MAX_POS, max_tokens=MAX_POS, prefill_rows=ROWS, processes=2, profile_prefill=profile)
+        try:
+            d.reset()
+            d.prefill(prompt, 0)
+            run = {"state": (d.kv_positions(len(prompt)), d.conv_states())}
+            if profile:
+                run["phases"], run["counters"] = d.prefill_profile(len(prompt), details=True)
+                run["rows"], run["cycles"] = d.prefill_expert_profile(len(prompt))
+            out.append(run)
+        finally:
+            d.close()
+    return out
+
+
+@DEVICE
+def test_profiled_prefill_device(moe_bundle):
+    """--profile-prefill leaves the state as it is without it, byte for byte;
+    every layer's phases ran on every worker; a MoE layer's experts took each
+    valid row top_k times, and their cycles are the sum of their phases."""
+    from engine.kernels.common.profile_prefill import MOE_COUNTERS, MOE_PHASES
+
+    c, path = moe_bundle
+    prompt = _prompt(c)[:-1]
+    plain, profiled = _profile_run(c, path, prompt)
+    for (k1, v1, _), (k2, v2, _) in zip(plain["state"][0], profiled["state"][0]):
+        assert torch.equal(k1, k2) and torch.equal(v1, v2)
+    assert torch.equal(plain["state"][1], profiled["state"][1])
+    phases, counters, rows, cycles = (profiled[k] for k in ("phases", "counters", "rows", "cycles"))
+    experts = [MOE_PHASES.index(name) for name in ("gather", "gate/up", "hidden quantize", "down")]
+    for b, valid in enumerate((ROWS, ROWS, len(prompt) - 2 * ROWS)):
+        for layer in range(c.layers):
+            moe = c.is_moe_layer(layer)
+            ran = ["operator norm", "conv or QKV", "operator quant", "out + residual", "gate/up", "hidden quantize", "down"]
+            ran += ["norm and route", "routing table", "gather", "combine"] if moe else ["FFN norm"]
+            ran += ["attention"] if c.is_attention(layer) else []
+            assert all((phases[b, layer, :, MOE_PHASES.index(name)] > 0).all() for name in ran), (b, layer)
+            # A phase's wait at its barriers is part of it.
+            assert (counters[b, layer, :, :, MOE_COUNTERS.index("barrier")] <= phases[b, layer]).all()
+            if moe:
+                assert (rows[b, layer] == rows[b, layer, 0]).all() and rows[b, layer, 0].sum() == valid * c.moe.top_k
+                assert torch.equal(cycles[b, layer].sum(-1), phases[b, layer][:, experts].sum(-1))
+    per_batch = phases.sum((1, 3)).float().mean(-1).tolist()
+    print(f"\nprofiled prefill, {len(prompt)} rows: the same state; layer cycles a worker by batch {per_batch}")
+
+
 def _one_process(monkeypatch, parts):
     """Plan the stages `parts` on one process, their weights streamed: the
     kernels of a layer split's stages, or of a stage a layer, on one process."""
@@ -497,5 +568,8 @@ def test_device_runs_on_a_host_session(moe_bundle, host_session, monkeypatch):
         run = _run(c, path, prompt, **options)
         assert len(run["prefill_ids"]) == len(run["decode_ids"]) == CONTINUE + 1
         assert len(run["prefill"][0]) == len(c.attention_layers) and run["prefill"][1].shape == (3, 2, c.dim)
+    plain, profiled = _profile_run(c, path, prompt[:-1])
+    assert "phases" not in plain and profiled["phases"].shape[:2] == profiled["rows"].shape[:2] == (3, c.layers)
+    # Last: it plans a stage a layer for the rest of the test.
     outputs, kv, conv = _layers_run(c, path, prompt[:LAYER_ROWS], monkeypatch)
     assert len(outputs) == c.layers and outputs[0].shape == (LAYER_ROWS, c.dim) and len(kv) == 2 and conv.shape == (3, 2, c.dim)

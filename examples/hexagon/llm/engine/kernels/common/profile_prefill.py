@@ -28,6 +28,34 @@ FAST_CHUNKS, FALLBACK_CHUNKS, GATE_MAP, HIDDEN_PEAK, HIDDEN_SUBMIT, GATE_WAIT = 
 
 PROFILE_WORDS = len(PHASES) + 1 + len(PHASES) * len(COUNTERS)
 
+# LFM2-MoE's prefill (lfm/prefill_moe_w8a8.py) meets at a barrier after each
+# phase of every expert, so its phases are durations summed over a layer, not
+# timestamps. A dense layer's FFN takes "FFN norm" to "down", a MoE layer's
+# "norm and route" to "combine". Its counters extend the shared ones.
+MOE_PHASES = (
+    "operator norm",
+    "conv or QKV",
+    "attention",
+    "operator quant",
+    "out + residual",
+    "FFN norm",
+    "norm and route",
+    "routing table",
+    "gather",
+    "gate/up",
+    "hidden quantize",
+    "down",
+    "combine",
+)
+MOE_COUNTERS = (*COUNTERS, "router logits", "routes", "barrier")
+ROUTER_LOGITS, ROUTES, BARRIER = range(len(COUNTERS), len(MOE_COUNTERS))
+
+
+def moe_profile_words(experts):
+    """A worker's words a layer: each phase's cycles, then its counters, then
+    each expert's rows and the cycles from its gather to its last barrier."""
+    return len(MOE_PHASES) * (1 + len(MOE_COUNTERS)) + 2 * experts
+
 
 @T.macro
 def start(bf, slot: int):
