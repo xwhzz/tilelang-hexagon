@@ -18,7 +18,7 @@ from ...model.config import FULL
 from ...weights.panels import TILE
 from ...weights.q4_layout import PROJECTIONS, SLICE
 from ..common.attention import KEYS, LOG2E, flash_softmax, flash_stamp, normalize_flash_head
-from ..common.gang import gang_barrier
+from ..common.gang import gang_barrier, ready
 from ..common.kv import POS_BLOCK, kv_layouts, kv_plan
 from ..common.profile_prefill import (
     COUNTERS,
@@ -269,15 +269,6 @@ def gate_chunk(bf, row, col):
         out[i, j] = (g * T.sigmoid(g)) * u
     finish(bf, 2, GATE_MAP)
     store_hidden(bf, out, row, bf.f_col + col, R)
-
-
-def ready(bf, active=True):
-    # On cancellation skip the dependent DMAs and compute. All workers
-    # must still reach the same cooperative checkpoints, including idle ones.
-    if not bf.tp:
-        return active
-    ok = T.call_extern("int32", "tl_gang_ok") != 0
-    return ok if active is True else T.And(active, ok)
 
 
 @T.macro

@@ -32,6 +32,27 @@ layer's FFN groups the batch's rows by expert:
 
 Data-dependent DMA follows the rules of common/moe.py: every routed index
 is clamped, and every copy loop of a data-dependent count waits inside it.
+
+In a two-cDSP gang (``tensor_parallel``) both members run every layer, each on
+its half of the output columns of every projection and expert, its KV heads
+and its channels' conv state: the weights and state of the tensor-parallel
+decode. A column's arithmetic does not change, so the results equal the layer
+split's bit for bit. The members exchange whole rows by DMA, at five gang
+barriers a MoE layer:
+
+- the operator's output, in hid;
+- the residual after out_proj, in x;
+- the FFN input's codes, in codes, with each row's scale and routes, in
+  routes. Each member normalizes and routes every other 32 rows;
+- the hidden rows of all the experts, in hidden: an expert's scale needs a
+  complete row. So one loop runs every expert's w1 and w3, and after the
+  barrier another runs every w2;
+- the residual after the experts, in x.
+
+A dense layer has four: its hidden rows go through hid, which out_proj has
+read by then, and it quantizes the whole FFN input on both members. A buffer
+is written again only after another exchange, whose barrier the peer enters
+once it has read the buffer.
 """
 
 from dataclasses import dataclass
@@ -44,6 +65,7 @@ from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
 from ...model.config import Config
 from ..common.attention import KEYS
+from ..common.gang import gang_barrier, ready
 from ..common.moe import route, router_logits
 from ..common.profile_prefill import (
     BARRIER,
@@ -64,17 +86,24 @@ from ..common.profile_prefill import (
 from ..common.w8a8 import ATT, B, OUTLINE, R, activation_code, quant_multipliers, weight_tile, workspace_view
 from . import decode_moe_q4 as stage
 from .prefill_w8a8 import DOWN_ROWS, GATE_ROWS, convolve, down, fetch_panel, flash, flash_workspace, gate_up, prepare, project
-from .prefill_w8a8 import gemm_chunk, qkv, quantize, quantize_down, residual
+from .prefill_w8a8 import gemm_chunk, qkv, quantize, quantize_down, residual, shared_col
 
 # The kernel's buffer arguments, in order: the decode's weights, KV cache and
 # conv state (decode_moe_q4.stage_shapes), then the prefill's own. The scalars
 # pos0, n and batch, the pipeline step, follow.
 SCRATCH = ("batch_x", "hid", "queries", "codes", "expert_out")
 BUFFER_ARGS = (*stage.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "conv_state", *SCRATCH, "tokens")
+# A gang's: its members share batch_x, hid, codes, hidden and routes, and meet
+# at the control page. The member's rank follows, before pos0. A profiled
+# kernel's profile comes before the control page.
+SHARED = ("batch_x", "hid", "codes", "hidden", "routes")
+GANG_ARGS = (*BUFFER_ARGS[:-1], "hidden", "routes", "tokens", "control")
+MEMBERS = stage.MEMBERS
 GATHER = 8  # expert rows a gather wave: one DMA each
 NORM_BYTES = 108  # a norm pass's workspace, a column: 8-row ring, rows, codes and weight (LFM2's quantize)
 ROUTE_ROWS = 8  # rows a routing step takes: LFM2's norm pass's group
 SLAB = 512  # rows of a w2 pass, whose fp32 sums each worker holds
+ROUTE_SPAN = ROUTE_ROWS * stage.NW  # consecutive rows that a gang member's workers route
 COMBINE = 2  # rows a combine wave: each with its top-k expert rows
 # A worker's profile timestamps after the three that profile_prefill.start
 # keeps (_clock): the last barrier's exit, and the current expert's start.
@@ -100,6 +129,12 @@ class Plan:
         """Rows of expert_out: top_k a row, then room for a w2 pass's last
         store, which covers whole spans of rows."""
         return self.tb * self.top_k + self.slab_e
+
+    @property
+    def hidden_rows(self) -> int:
+        """Rows of a gang's hidden: top_k a row, then room for the last
+        expert's last store, which covers a whole 64-row block."""
+        return self.tb * self.top_k + R
 
 
 def schedule(c: Config, shapes: dict, layers: range, tb: int) -> Plan:
@@ -135,7 +170,16 @@ def _placeholder(dtype: str) -> tuple:
     return (1, 1024 // _BITS[dtype]), dtype
 
 
-def prefill_shapes(c: Config, shapes: dict, layers: range, tb: int, max_pos: int, max_tokens: int) -> dict:
+def _route_words(E: int, top_k: int) -> list:
+    """The int32 words of ROUTE_SPAN rows in routes, whole 128-byte lines
+    each: their scales, experts, weights, and counts by expert
+    (count_routes)."""
+    return [ROUTE_SPAN, ROUTE_SPAN * top_k, ROUTE_SPAN * top_k, ROUTE_SPAN // ROUTE_ROWS * E]
+
+
+def prefill_shapes(
+    c: Config, shapes: dict, layers: range, tb: int, max_pos: int, max_tokens: int, *, tensor_parallel: bool = False
+) -> dict:
     """The shape and dtype of each buffer argument of the prefill of stage
     `layers` (BUFFER_ARGS): the decode's (decode_moe_q4.stage_shapes) for the
     weights, KV cache and conv state, then the batch's scratch, a 128-byte
@@ -145,12 +189,23 @@ def prefill_shapes(c: Config, shapes: dict, layers: range, tb: int, max_pos: int
     - hid [tb, hidden] fp16: the operator's and the FFNs' hidden rows;
     - queries [heads, tb, 64] fp16: the attention's;
     - codes [tb, dim] uint8: a MoE layer's quantized FFN input;
-    - expert_out [slots, dim] fp32: the experts' outputs, by expert."""
-    a = stage.stage_shapes(c, shapes, layers, max_pos, max_tokens)
+    - expert_out [slots, dim] fp32: the experts' outputs, by expert.
+
+    With `tensor_parallel`, those of a gang member (GANG_ARGS): its halves of
+    the weights and state, of the queries' heads and expert_out's columns, and
+
+    - hidden [hidden_rows, expert hidden] fp16: the experts' hidden rows, by
+      expert;
+    - routes [tb / 64, 2 * words] int32: the members' rows' scales and routes
+      (exchange_routes)."""
+    a = stage.stage_shapes(c, shapes, layers, max_pos, max_tokens, tensor_parallel=tensor_parallel)
     if max_pos % KEYS:
         raise ValueError(f"the LFM2-MoE prefill needs a context of whole {KEYS}-position blocks, got {max_pos}")
     plan = schedule(c, shapes, layers, tb)
-    D, H = c.dim, c.heads
+    members = MEMBERS if tensor_parallel else 1
+    D, H = c.dim, c.heads // members
+    if tensor_parallel and c.moe.experts % ROUTE_ROWS:
+        raise ValueError(f"the tensor-parallel LFM2-MoE prefill needs a multiple of {ROUTE_ROWS} experts, got {c.moe.experts}")
     dense = any(not c.is_moe_layer(i) for i in layers)
     moe = any(map(c.is_moe_layer, layers))
     out = {name: a[name] for name in (*stage.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "conv_state")}
@@ -158,8 +213,14 @@ def prefill_shapes(c: Config, shapes: dict, layers: range, tb: int, max_pos: int
     out["hid"] = ((tb, max(D, c.ff if dense else 0, c.moe.ff)), "float16")
     out["queries"] = ((H, tb, B), "float16") if any(map(c.is_attention, layers)) else _placeholder("float16")
     out["codes"] = ((tb, D), "uint8") if moe else _placeholder("uint8")
-    out["expert_out"] = ((plan.slots, D), "float32") if moe else _placeholder("float32")
+    out["expert_out"] = ((plan.slots, D // members), "float32") if moe else _placeholder("float32")
+    if tensor_parallel:
+        out["hidden"] = ((plan.hidden_rows, c.moe.ff), "float16") if moe else _placeholder("float16")
+        words = sum(_route_words(c.moe.experts, plan.top_k))
+        out["routes"] = ((tb // (MEMBERS * ROUTE_SPAN), MEMBERS * words), "int32") if moe else _placeholder("int32")
     out["tokens"] = a["tokens"]
+    if tensor_parallel:
+        out["control"] = a["control"]
     for name, arg in out.items():
         if prod(arg[0]) * _BITS[arg[1]] // 8 >= 1 << 31:
             raise ValueError(f"the prefill's {name} takes more than a buffer's 2 GiB")
@@ -229,12 +290,13 @@ def route_bytes(D: int, E: int) -> int:
 @T.macro
 def attention_inputs(bf, W, S, ai, base, valid, H: int, KVH: int, max_pos: int, nw: int):
     """An attention layer's queries, keys and values, a head a worker in
-    turn: LFM2's prefill's QKV phase."""
+    turn: LFM2's prefill's QKV phase. H and KVH count this cDSP's heads."""
+    K = int(W.shape[3])
     for wave in T.serial(T.ceildiv(H + 2 * KVH, nw)):
         head = wave * nw + bf.worker
         if head < H + 2 * KVH:
             project(
-                bf, W, S, ai, 0, head * B, wave, head + nw < H + 2 * KVH, (head + nw) * B, H * B, valid,
+                bf, W, S, ai, 0, head * B, wave, head + nw < H + 2 * KVH, (head + nw) * B, K, valid,
                 qkv, (ai, head, base, valid, H, KVH, max_pos),
             )  # fmt: skip
 
@@ -242,21 +304,23 @@ def attention_inputs(bf, W, S, ai, base, valid, H: int, KVH: int, max_pos: int, 
 @T.macro
 def conv_inputs(bf, W, S, taps_w, state, ci, valid, D: int, nw: int):
     """A conv layer's in_proj and short conv, 64 columns a worker in turn,
-    from and to its conv state: LFM2's prefill's conv phase."""
+    from and to its conv state: LFM2's prefill's conv phase. D counts this
+    cDSP's channels."""
     tb = int(bf.x.shape[0])
+    K = int(W.shape[3])
     for wave in T.serial(T.ceildiv(D // B, nw)):
         col = (wave * nw + bf.worker) * B
         if col < D:
             bx = workspace_view(bf.work, (tb + 2, B), "float32")
             taps = T.alloc_shared((3, B), "float32")
             T.copy(state[ci, :, col : col + B], bx[0:2, :])
-            T.copy(taps_w[ci, :, col : col + B], taps)
+            T.copy(taps_w[ci, :, shared_col(bf, col) : shared_col(bf, col) + B], taps)
             for which in T.serial(3):
                 project(
                     bf, W, S, ci, 0, col + (which * 2 % 3) * D, wave * 3 + which,
                     (which < 2) | (col + nw * B < D),
-                    T.Select(which < 2, col + ((which + 1) * 2 % 3) * D, col + nw * B), D, valid,
-                    convolve, (which, bx, taps, col),
+                    T.Select(which < 2, col + ((which + 1) * 2 % 3) * D, col + nw * B), K, valid,
+                    convolve, (which, bx, taps, shared_col(bf, col)),
                 )  # fmt: skip
             T.copy(bx[valid : valid + 2, :], state[ci, :, col : col + B])
 
@@ -361,6 +425,34 @@ def count_routes(rt, g, valid):
                 counts[e] = counts[e] + 1
     for e in T.vectorized(E):
         rt.groups[g, e] = counts[e]
+
+
+def _route_fields(rt) -> list:
+    """The routing state that a gang exchanges, as int32 [tb / 64, 2 * words]
+    views, a member's words after the other's; and the first word of each
+    among a member's in routes."""
+    E, top_k = int(rt.groups.shape[1]), int(rt.sel.shape[1])
+    pairs = int(rt.sel.shape[0]) // (MEMBERS * ROUTE_SPAN)
+    fields, at = [], 0
+    for buf, words in zip((rt.sa, rt.sel, rt.wts, rt.groups), _route_words(E, top_k), strict=True):
+        fields.append((T.view(buf, (pairs, MEMBERS * words), dtype="int32"), at, words))
+        at += words
+    return fields
+
+
+@T.macro
+def exchange_routes(rt, routes, member, w, nw: int, publish: bool):
+    """Copy the rows that `member` routed from VTCM to routes, or back: a
+    field of _route_fields a worker. The members route alternate ROUTE_SPAN
+    rows, so each DMA row is whole cache lines of either."""
+    total = int(routes.shape[1]) // MEMBERS
+    for i, (field, at, words) in list(enumerate(_route_fields(rt))):
+        if w == i % nw:
+            own, there = member * words, member * total + at
+            if publish:
+                T.dma_copy(field[:, own : own + words], routes[:, there : there + words])
+            else:
+                T.dma_copy(routes[:, there : there + words], field[:, own : own + words])
 
 
 @T.macro
@@ -511,11 +603,16 @@ def expert_down(bf, W, S, index, first, count, col, step, has_next, next_col, sl
     finish(bf, 0, EPILOGUE)
 
 
+def _columns(first, D: int) -> slice:
+    return slice(None) if first is None else slice(first, first + D)
+
+
 @T.macro
-def combine_rows(bf, rt, valid, D: int, nw: int):
+def combine_rows(bf, rt, valid, D: int, nw: int, first=None):
     """Each valid row t of the residual plus its experts' rows, in top-k
     order: x[t] + (((y[pos[t, 0]] + y[pos[t, 1]]) + y[pos[t, 2]]) + ...),
-    COMBINE rows a wave, the next wave's rows by DMA while a wave adds."""
+    COMBINE rows a wave, the next wave's rows by DMA while a wave adds. A
+    gang member adds its D columns of the residual, those from `first`."""
     G = COMBINE
     top_k = int(rt.pos.shape[1])
     x, out = bf.x, bf.expert_out
@@ -526,7 +623,7 @@ def combine_rows(bf, rt, valid, D: int, nw: int):
     waves = T.ceildiv(groups - bf.worker, nw)
     if bf.worker < groups:
         row = T.min(bf.worker * G, tb - G)
-        T.dma_copy(x[row : row + G, :], xin[0, :, :])
+        T.dma_copy(x[row : row + G, _columns(first, D)], xin[0, :, :])
         for i in T.unroll(G):
             for k in T.unroll(top_k):
                 T.dma_copy(out[_clamp(rt.pos[T.min(row + i, valid - 1), k], int(out.shape[0]) - 1), :], yin[0, i * top_k + k, :])
@@ -537,7 +634,7 @@ def combine_rows(bf, rt, valid, D: int, nw: int):
         wait(bf)
         if wave + 1 < waves:
             after = T.min(row + nw * G, tb - G)
-            T.dma_copy(x[after : after + G, :], xin[(wave + 1) % 2, :, :])
+            T.dma_copy(x[after : after + G, _columns(first, D)], xin[(wave + 1) % 2, :, :])
             for i in T.unroll(G):
                 for k in T.unroll(top_k):
                     T.dma_copy(
@@ -547,7 +644,7 @@ def combine_rows(bf, rt, valid, D: int, nw: int):
         for i, j in T.Parallel(G, D):
             xin[slot, i, j] = xin[slot, i, j] + _sum([yin[slot, i * top_k + k, j] for k in range(top_k)])
         finish(bf, 0, EPILOGUE)
-        T.dma_copy(xin[slot, :, :], x[row : row + G, :])
+        T.dma_copy(xin[slot, :, :], x[row : row + G, _columns(first, D)])
     wait(bf)
 
 
@@ -562,6 +659,7 @@ def make_prefill(
     workers: int,
     adaptive: bool = False,
     profile: bool = False,
+    tensor_parallel: bool = False,
 ):
     """The prefill kernel of stage `layers` (all of them by default) of config
     c, for the bundle's tensor `shapes`: batch `batch` of the n rows from
@@ -573,18 +671,27 @@ def make_prefill(
     With `profile`, an int64 argument of profile_shape follows them: each
     worker's cycles a layer, by phase (profile_prefill.MOE_PHASES, each from
     one barrier to the next, the wait at the barrier included) and counter
-    (MOE_COUNTERS), and each expert's rows and cycles."""
+    (MOE_COUNTERS), and each expert's rows and cycles.
+
+    With `tensor_parallel`, the kernel of both members of the stage's gang,
+    which takes GANG_ARGS and the member's rank before pos0."""
     layers = range(c.layers) if layers is None else layers
-    a = prefill_shapes(c, shapes, layers, tb, max_pos, max_tokens)
+    tp = tensor_parallel
+    a = prefill_shapes(c, shapes, layers, tb, max_pos, max_tokens, tensor_parallel=tp)
     plan = schedule(c, shapes, layers, tb)
     if adaptive and tb != 1024:
         raise ValueError("an adaptive prefill uses a 1024-row arena")
     if workers < 1:
         raise ValueError("the prefill needs at least one worker")
+    if tp and workers != stage.NW:
+        raise ValueError(f"the tensor-parallel LFM2-MoE prefill needs {stage.NW} workers per cDSP, got {workers}")
     first = layers.start == 0
+    members = MEMBERS if tp else 1
     D, F, H, KVH, V = c.dim, c.ff, c.heads, c.kv_heads, c.vocab
     m = c.moe
     E, top_k, Fe = m.experts, m.top_k, m.ff
+    # This cDSP's columns of each output, and its heads.
+    LD, LF, LFe, LH, LKVH = (n // members for n in (D, F, Fe, H, KVH))
     l0, L = layers.start, len(layers)
     attention = [i - l0 for i in layers if c.is_attention(i)]
     La, Lc = len(attention), L - len(attention)
@@ -627,11 +734,15 @@ def make_prefill(
     rows_word, cycles_word = P * (1 + C), P * (1 + C) + E
 
     @T.macro
-    def meet(bf, times, batch, layer, index: int):
-        """A grid barrier, which ends phase `index`: with the profile, the
-        cycles since the last barrier go to it, with its counters."""
+    def meet(bf, times, batch, layer, index: int, page=None):
+        """A grid barrier, the gang's with its control page, which ends phase
+        `index`: with the profile, the cycles since the last barrier go to it,
+        with its counters."""
         start(bf, 1)
-        T.sync_grid()
+        if page is not None:
+            gang_barrier(page, bf.worker, None)
+        else:
+            T.sync_grid()
         finish(bf, 1, BARRIER)
         if profile:
             now = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
@@ -642,9 +753,62 @@ def make_prefill(
                 bf.cycles[k] = T.int64(0)
 
     @T.macro
-    def boundary(bf, times, batch, layer, index: int):
+    def boundary(bf, times, batch, layer, index: int, page=None):
         wait(bf)
-        meet(bf, times, batch, layer, index)
+        meet(bf, times, batch, layer, index, page)
+
+    @T.macro
+    def settle(bf):
+        """In a gang, end a phase's transfers under its ready(). The queue's
+        plan does not relate that condition to a later wait, and would carry
+        the copies through the layer loop."""
+        if bf.tp:
+            wait(bf)
+
+    # `at` is the expert's first row in expert_out. In a gang (bf.tp) also in
+    # bf.hid, which then holds every expert's hidden rows.
+    @T.macro
+    def gate_expert(bf, rt, W, S, index, at, valid, times, batch, layer):
+        """An expert's `valid` rows from codes, then its hidden rows."""
+        if ready(bf, valid > 0):
+            gather(bf, rt, at, valid, D, workers)
+            settle(bf)
+        boundary(bf, times, batch, layer, phase["gather"])
+        if ready(bf, valid > 0):
+            for wave in T.serial(T.ceildiv(LFe // B, workers)):
+                col = (wave * workers + bf.worker) * B
+                if col < LFe:
+                    # 64-row blocks: an expert has 32 rows at
+                    # the median, and padding them to 128
+                    # computed 2.27 rows for each at 512.
+                    gate_up(bf, W, S, index, col, wave, valid, D, LFe, workers, None, R, at if tp else None, bf.f_col)
+            settle(bf)
+        boundary(bf, times, batch, layer, phase["gate/up"])
+
+    @T.macro
+    def down_expert(bf, rt, W, S, index, at, valid, batch_valid, times, batch, layer):
+        """An expert's `valid` weighted output rows from its hidden rows, in a
+        batch of `batch_valid` rows."""
+        for stripe in T.serial(T.ceildiv(batch_valid, plan.slab_e)):
+            row0 = T.min(stripe * plan.slab_e, tb - plan.slab_e)
+            rows = T.min(valid - row0, plan.slab_e)
+            if ready(bf, rows > 0):
+                quantize_down(
+                    bf, row0, rows, plan.slab_e, parts_e, fq_e, workers,
+                    lambda i, at=at, row0=row0: rt.tw[_clamp(at + row0 + i, tb * top_k - 1)], R, at if tp else None,
+                )  # fmt: skip
+                settle(bf)
+            boundary(bf, times, batch, layer, phase["hidden quantize"])
+            if ready(bf, rows > 0):
+                for wave in T.serial(T.ceildiv(LD // B, workers)):
+                    col = (wave * workers + bf.worker) * B
+                    if col < LD:
+                        expert_down(
+                            bf, W, S, index, row0, rows, col, wave, col + workers * B < LD, col + workers * B,
+                            plan.slab_e, parts_e, fq_e, at,
+                        )  # fmt: skip
+                settle(bf)
+            boundary(bf, times, batch, layer, phase["down"])
 
     @T.prim_func
     def prefill_moe(
@@ -681,15 +845,25 @@ def make_prefill(
         queries: T.Tensor(*a["queries"]),
         codes: T.Tensor(*a["codes"]),
         expert_out: T.Tensor(*a["expert_out"]),
+        hidden: T.Tensor(*(a["hidden"] if tp else _placeholder("float16"))),
+        routes: T.Tensor(*(a["routes"] if tp else _placeholder("int32"))),
         tokens: T.Tensor(*a["tokens"]),
         times: T.Tensor(profile_shape(c, layers, tb, max_tokens, workers, adaptive) if profile else (1, 1, 1, 1), "int64"),
+        control: T.Tensor((1024,), "int32"),
+        rank: T.int32,
         pos0: T.int32,
         n: T.int32,
         batch: T.int32,
     ):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(workers, num_workers=workers, cooperative=True) as w:
-            T.annotate_dma_only(x, hid, queries, codes, expert_out)
+            if tp:
+                T.annotate_dma_only(x, hid, queries, codes, expert_out, hidden, routes)
+                # Within bounds that DMA lowering can prove.
+                member = T.max(0, T.min(rank, 1))
+            else:
+                T.annotate_dma_only(x, hid, queries, codes, expert_out)
+            page = control if tp else None
             aq = T.alloc_global((-(-grid_bytes // (R * width)) * R, width), "uint8", scope="global.vtcm")
             sa = T.alloc_global((plan.aq_rows,), "float32", scope="global.vtcm")
             work = T.make_tensor_from_addr(
@@ -725,6 +899,10 @@ def make_prefill(
             T.annotate_layout(layouts)
             bf = SimpleNamespace(
                 worker=w,
+                tp=tp,
+                # The first of this cDSP's columns of a shared row.
+                d_col=member * LD if tp else 0,
+                f_col=member * LF if tp else 0,
                 profile=profile,
                 **_clock(profile),
                 work=work,
@@ -761,7 +939,10 @@ def make_prefill(
                 # The experts' hidden rows, in their own K-slices of w2.
                 ring_e = T.Tensor((2, DOWN_ROWS, Fe), "float16", data=column.data, scope="shared.dyn")
                 codes_e = T.alloc_shared((DOWN_ROWS, fq_e), "uint8") if fq_e != fq_d else bf.down_codes
-                be = SimpleNamespace(**{**vars(bf), "down_ring": ring_e, "down_codes": codes_e})
+                own = {"down_ring": ring_e, "down_codes": codes_e}
+                if tp:
+                    own.update(hid=hidden, f_col=member * LFe)
+                be = SimpleNamespace(**{**vars(bf), **own})
             batch_rows = T.Select(n < 1024, 512, 1024) if adaptive else tb
             base = pos0 + batch * batch_rows
             valid = T.min(n - batch * batch_rows, batch_rows)
@@ -769,14 +950,19 @@ def make_prefill(
                 for wave in T.serial(T.ceildiv(T.ceildiv(valid, ATT) * ATT - w, workers)):
                     row = T.min(wave * workers + w, tb - 1)
                     token = T.min(T.max(tokens[T.min(batch * batch_rows + row, n - 1)], 0), V - 1)
-                    ew = workspace_view(work, (D,), "int8")
-                    erow = workspace_view(work, (D,), "float32", D)
-                    T.copy(embed[token, :], ew)
-                    for k in T.Parallel(D):
-                        erow[k] = T.Cast("float32", ew[k]) * embed_s[token]
-                    T.dma_copy(erow, x[row, :])
+                    if token // (V // members) == member if tp else True:
+                        local = token % (V // members) if tp else T.meta_var(token)
+                        ew = workspace_view(work, (D,), "int8")
+                        erow = workspace_view(work, (D,), "float32", D)
+                        T.copy(embed[local, :], ew)
+                        for k in T.Parallel(D):
+                            erow[k] = T.Cast("float32", ew[k]) * embed_s[local]
+                        T.dma_copy(erow, x[row, :])
                     T.dma_wait()
-                T.sync_grid()
+                if tp:
+                    gang_barrier(page, w, None)
+                else:
+                    T.sync_grid()
             for layer in T.serial(L):
                 ai = _clamp(before(layer), La - 1) if La else 0
                 ci = _clamp(layer - before(layer) if La else layer, max(Lc - 1, 0))
@@ -786,74 +972,119 @@ def make_prefill(
                     for k in T.unroll(C):
                         bf.cycles[k] = T.int64(0)
                     bf.start[MARK] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
-                quantize(bf, x, 0, op_norm, layer, valid, D, True, workers)
+                if ready(bf):
+                    quantize(bf, x, 0, op_norm, layer, valid, D, True, workers)
+                    settle(bf)
                 boundary(bf, times, batch, layer, phase["operator norm"])
-                if both:
-                    if attends(layer):
-                        attention_inputs(bf, qkv_w, qkv_s, ai, base, valid, H, KVH, max_pos, workers)
+                if ready(bf):
+                    if both:
+                        if attends(layer):
+                            attention_inputs(bf, qkv_w, qkv_s, ai, base, valid, LH, LKVH, max_pos, workers)
+                        else:
+                            conv_inputs(bf, in_w, in_s, conv_w, conv_state, ci, valid, LD, workers)
+                    elif La:
+                        attention_inputs(bf, qkv_w, qkv_s, ai, base, valid, LH, LKVH, max_pos, workers)
                     else:
-                        conv_inputs(bf, in_w, in_s, conv_w, conv_state, ci, valid, D, workers)
-                elif La:
-                    attention_inputs(bf, qkv_w, qkv_s, ai, base, valid, H, KVH, max_pos, workers)
-                else:
-                    conv_inputs(bf, in_w, in_s, conv_w, conv_state, ci, valid, D, workers)
+                        conv_inputs(bf, in_w, in_s, conv_w, conv_state, ci, valid, LD, workers)
+                    settle(bf)
                 boundary(bf, times, batch, layer, phase["conv or QKV"])
                 # A Python-valued operand of `and` decides at trace time.
-                if La and attends(layer):
-                    flash(bf, fa, ai, base, valid, group, KVH, workers, max_pos)
-                boundary(bf, times, batch, layer, phase["attention"])
-                quantize(bf, hid, 0, op_norm, layer, valid, D, False, workers)
+                if La and ready(bf, attends(layer)):
+                    flash(bf, fa, ai, base, valid, group, LKVH, workers, max_pos)
+                    settle(bf)
+                boundary(bf, times, batch, layer, phase["attention"], page)
+                if ready(bf):
+                    quantize(bf, hid, 0, op_norm, layer, valid, D, False, workers)
+                    settle(bf)
                 boundary(bf, times, batch, layer, phase["operator quant"])
                 if Lm and layer >= Ld and w == 0:
                     # The FFN norm's routing reads it after out_proj's barrier.
                     T.dma_copy(router[_clamp(layer - Ld, Lm - 1), :, :], rt.rv)
-                for wave in T.serial(T.ceildiv(D // B, workers)):
-                    col = (wave * workers + w) * B
-                    if col < D:
-                        project(
-                            bf,
-                            out_w,
-                            out_s,
-                            layer,
-                            0,
-                            col,
-                            wave,
-                            col + workers * B < D,
-                            col + workers * B,
-                            D,
-                            valid,
-                            residual,
-                            (wave, valid),
-                            True,
-                        )
-                boundary(bf, times, batch, layer, phase["out + residual"])
+                if ready(bf):
+                    for wave in T.serial(T.ceildiv(LD // B, workers)):
+                        col = (wave * workers + w) * B
+                        if col < LD:
+                            project(
+                                bf,
+                                out_w,
+                                out_s,
+                                layer,
+                                0,
+                                col,
+                                wave,
+                                col + workers * B < LD,
+                                col + workers * B,
+                                D,
+                                valid,
+                                residual,
+                                (wave, valid),
+                                True,
+                            )
+                    settle(bf)
+                boundary(bf, times, batch, layer, phase["out + residual"], page)
                 if Ld and layer < Ld:
                     di = _clamp(layer, Ld - 1)
-                    quantize(bf, x, 0, ffn_norm, layer, valid, D, True, workers)
+                    if ready(bf):
+                        quantize(bf, x, 0, ffn_norm, layer, valid, D, True, workers)
+                        settle(bf)
                     boundary(bf, times, batch, layer, phase["FFN norm"])
-                    for wave in T.serial(T.ceildiv(F // B, workers)):
-                        col = (wave * workers + w) * B
-                        if col < F:
-                            gate_up(bf, w13_w, w13_s, di, col, wave, valid, D, F, workers, None)
-                    boundary(bf, times, batch, layer, phase["gate/up"])
+                    if ready(bf):
+                        for wave in T.serial(T.ceildiv(LF // B, workers)):
+                            col = (wave * workers + w) * B
+                            if col < LF:
+                                gate_up(bf, w13_w, w13_s, di, col, wave, valid, D, LF, workers, None, out_col=bf.f_col)
+                        settle(bf)
+                    boundary(bf, times, batch, layer, phase["gate/up"], page)
                     for stripe in T.serial(T.ceildiv(valid, plan.slab)):
                         row0 = T.min(stripe * plan.slab, tb - plan.slab)
                         count = T.min(valid - row0, plan.slab)
-                        quantize_down(bf, row0, count, plan.slab, parts, fq, workers)
+                        if ready(bf):
+                            quantize_down(bf, row0, count, plan.slab, parts, fq, workers)
+                            settle(bf)
                         boundary(bf, times, batch, layer, phase["hidden quantize"])
-                        for wave in T.serial(T.ceildiv(D // B, workers)):
-                            col = (wave * workers + w) * B
-                            if col < D:
-                                down(
-                                    bf, w2_w, w2_s, di, row0, count, col, wave, col + workers * B < D, col + workers * B,
-                                    plan.slab, parts, fq, True,
-                                )  # fmt: skip
+                        if ready(bf):
+                            for wave in T.serial(T.ceildiv(LD // B, workers)):
+                                col = (wave * workers + w) * B
+                                if col < LD:
+                                    down(
+                                        bf, w2_w, w2_s, di, row0, count, col, wave, col + workers * B < LD, col + workers * B,
+                                        plan.slab, parts, fq, True,
+                                    )  # fmt: skip
+                            settle(bf)
                         boundary(bf, times, batch, layer, phase["down"])
+                    if tp:
+                        # The next layer reads the peer's columns.
+                        meet(bf, times, batch, layer, phase["down"], page)
                 if Lm and layer >= Ld:
                     mi = _clamp(layer - Ld, Lm - 1)
-                    norm_route(bf, rt, ffn_norm, layer, bias, mi, valid, D, workers)
-                    boundary(bf, times, batch, layer, phase["norm and route"])
-                    route_table(rt, valid, w, workers)
+                    if tp:
+                        if ready(bf):
+                            # Eight workers share the rows.
+                            norm_route(
+                                SimpleNamespace(**{**vars(bf), "worker": member * workers + w}),
+                                rt, ffn_norm, layer, bias, mi, valid, D, members * workers,
+                            )  # fmt: skip
+                            settle(bf)
+                        # A field holds rows of every worker.
+                        start(bf, 1)
+                        T.sync_grid()
+                        finish(bf, 1, BARRIER)
+                        if ready(bf):
+                            exchange_routes(rt, routes, member, w, workers, True)
+                            settle(bf)
+                        boundary(bf, times, batch, layer, phase["norm and route"], page)
+                        if ready(bf):
+                            exchange_routes(rt, routes, 1 - member, w, workers, False)
+                            settle(bf)
+                        wait(bf)
+                        start(bf, 1)
+                        T.sync_grid()
+                        finish(bf, 1, BARRIER)
+                    else:
+                        norm_route(bf, rt, ffn_norm, layer, bias, mi, valid, D, workers)
+                        boundary(bf, times, batch, layer, phase["norm and route"])
+                    if ready(bf):
+                        route_table(rt, valid, w, workers)
                     meet(bf, times, batch, layer, phase["routing table"])
                     # Every worker meets at every barrier, whatever an
                     # expert's count: the grid's control flow must not
@@ -865,52 +1096,45 @@ def make_prefill(
                         index = _clamp(mi * E + e, Lm * E - 1)
                         if profile:
                             bf.start[EXPERT] = bf.start[MARK]
-                        if count > 0:
-                            gather(bf, rt, at, count, D, workers)
-                        boundary(bf, times, batch, layer, phase["gather"])
-                        if count > 0:
-                            for wave in T.serial(T.ceildiv(Fe // B, workers)):
-                                col = (wave * workers + w) * B
-                                if col < Fe:
-                                    # 64-row blocks: an expert has 32 rows at
-                                    # the median, and padding them to 128
-                                    # computed 2.27 rows for each at 512.
-                                    gate_up(bf, e13_w, e13_s, index, col, wave, count, D, Fe, workers, None, R)
-                        boundary(bf, times, batch, layer, phase["gate/up"])
-                        for stripe in T.serial(T.ceildiv(valid, plan.slab_e)):
-                            row0 = T.min(stripe * plan.slab_e, tb - plan.slab_e)
-                            rows = T.min(count - row0, plan.slab_e)
-                            if rows > 0:
-                                quantize_down(
-                                    be, row0, rows, plan.slab_e, parts_e, fq_e, workers,
-                                    lambda i, at=at, row0=row0: rt.tw[_clamp(at + row0 + i, tb * top_k - 1)], R,
-                                )  # fmt: skip
-                            boundary(bf, times, batch, layer, phase["hidden quantize"])
-                            if rows > 0:
-                                for wave in T.serial(T.ceildiv(D // B, workers)):
-                                    col = (wave * workers + w) * B
-                                    if col < D:
-                                        expert_down(
-                                            be, e2_w, e2_s, index, row0, rows, col, wave, col + workers * B < D, col + workers * B,
-                                            plan.slab_e, parts_e, fq_e, at,
-                                        )  # fmt: skip
-                            boundary(bf, times, batch, layer, phase["down"])
+                        gate_expert(be if tp else bf, rt, e13_w, e13_s, index, at, count, times, batch, layer)
+                        if not tp:
+                            down_expert(be, rt, e2_w, e2_s, index, at, count, valid, times, batch, layer)
                         if profile:
                             times[batch, layer, w, rows_word + e] = T.Cast("int64", count)
                             times[batch, layer, w, cycles_word + e] = bf.start[MARK] - bf.start[EXPERT]
-                    combine_rows(bf, rt, valid, D, workers)
-                    boundary(bf, times, batch, layer, phase["combine"])
+                    if tp:
+                        # An expert's stores cover whole 64-row blocks and so
+                        # write into the next experts' rows. Those experts
+                        # store later, after a grid barrier, and the peer
+                        # writes other columns: here every row is complete.
+                        meet(bf, times, batch, layer, phase["gate/up"], page)
+                        for e in T.serial(E):
+                            count = T.min(rt.offsets[e + 1] - rt.offsets[e], tb)
+                            at = rt.offsets[e]
+                            index = _clamp(mi * E + e, Lm * E - 1)
+                            if profile:
+                                bf.start[EXPERT] = bf.start[MARK]
+                            down_expert(be, rt, e2_w, e2_s, index, at, count, valid, times, batch, layer)
+                            if profile:
+                                times[batch, layer, w, cycles_word + e] += bf.start[MARK] - bf.start[EXPERT]
+                    if ready(bf):
+                        combine_rows(bf, rt, valid, LD, workers, bf.d_col if tp else None)
+                        settle(bf)
+                    boundary(bf, times, batch, layer, phase["combine"], page)
 
-    if not profile:
-        # Without the profile's argument: the signature, and so the source
-        # and the cache key, of the kernel before it had one.
-        params = list(prefill_moe.params)
-        times = params.pop(len(BUFFER_ARGS))
-        buffers = {k: v for k, v in prefill_moe.buffer_map.items() if not k.same_as(times)}
+    # Only the arguments that this kernel has: the others would change its
+    # source and cache key.
+    names = [*GANG_ARGS[:-1], "times", "control", "rank", "pos0", "n", "batch"]
+    unused = (() if profile else ("times",)) + (() if tp else ("hidden", "routes", "control", "rank"))
+    if unused:
+        params, dropped = [], []
+        for name, param in zip(names, prefill_moe.params, strict=True):
+            (dropped if name in unused else params).append(param)
+        buffers = {k: v for k, v in prefill_moe.buffer_map.items() if not any(k.same_as(p) for p in dropped)}
         prefill_moe = type(prefill_moe)(params, prefill_moe.body, prefill_moe.ret_type, buffers, prefill_moe.attrs)
     # Qwen3's grouped Q4 panel conversion (#570, BatchMapLoads): each
     # conversion computes eight vectors before it stores them. The same bytes.
     prefill_moe = prefill_moe.with_attr("hexagon.batch_panel_loads", 1)
     # The Session compiles a placement's kernels in one translation unit:
     # their outlined helpers take the kernel's name.
-    return prefill_moe.with_attr("global_symbol", f"prefill_lfm2_moe_{layers.start}_{layers.stop}")
+    return prefill_moe.with_attr("global_symbol", f"prefill_lfm2_moe{'_tp' if tp else ''}_{layers.start}_{layers.stop}")

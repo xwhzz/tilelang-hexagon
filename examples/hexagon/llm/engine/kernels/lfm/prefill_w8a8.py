@@ -53,6 +53,18 @@ DOWN_ROWS = 4
 GATE_ROWS = ATT
 
 
+def shared_col(bf, col):
+    """Column `col` of this cDSP's output, among the columns of a row of bf.x
+    or bf.hid: in a gang (bf.tp) the member's start at bf.d_col."""
+    return bf.d_col + col if bf.tp else col
+
+
+def hidden_row(bf, row, rows: int, at=None):
+    """Row `row` of bf.hid, or of the rows from `at` on. `at` is data, so
+    DMA lowering needs the clamp to bound a copy of `rows` rows."""
+    return row if at is None else T.max(0, T.min(at + row, int(bf.hid.shape[0]) - rows))
+
+
 def second_residual_slot(bf, valid):
     # The adaptive arena can hold two 512-row spans or one 1024-row span.
     return True if bf.x_pitch == int(bf.x.shape[0]) else valid <= bf.x_pitch
@@ -62,9 +74,9 @@ def second_residual_slot(bf, valid):
 def copy_residual(bf, tile, first, col, offset, rows: int, store: bool):
     base = T.min(offset, int(tile.shape[0]) - rows)
     if store:
-        T.dma_copy(tile[base : base + rows, :], bf.x[first : first + rows, col : col + B])
+        T.dma_copy(tile[base : base + rows, :], bf.x[first : first + rows, shared_col(bf, col) : shared_col(bf, col) + B])
     else:
-        T.dma_copy(bf.x[first : first + rows, col : col + B], tile[base : base + rows, :])
+        T.dma_copy(bf.x[first : first + rows, shared_col(bf, col) : shared_col(bf, col) + B], tile[base : base + rows, :])
 
 
 @T.macro
@@ -247,7 +259,7 @@ def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, 
 
 
 @T.macro
-def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col, valid, span: int = GATE_ROWS):
+def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col, valid, span: int = GATE_ROWS, at=None):
     start(bf, 0)
     # Two slots of `span` rows. Both are free after the panel waits. Drain the
     # old slot only when it will be overwritten, keeping the newer write in flight.
@@ -266,7 +278,7 @@ def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col
         block = chunk // (span // R)
         first = block * span
         begin = block % 2 * span
-        store_hidden(bf, bf.out_ring[begin : begin + span, :], first, col, span)
+        store_hidden(bf, bf.out_ring[begin : begin + span, :], hidden_row(bf, first, span, at), col, span)
     finish(bf, 0, EPILOGUE)
 
 
@@ -278,12 +290,13 @@ def fetch_first_panel(bf, layer, W, S, col, tile):
 
 
 @T.macro
-def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=None, span: int = GATE_ROWS):
+def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=None, span: int = GATE_ROWS, at=None, out_col=0):
     """`then` is the next phase's first panel (W, S, column, tile), fetched
     into the free raw slot once this worker's last panels are converted.
     The rows run in blocks of `span`, a multiple of 64: the hidden rows of
     each block go out together, and a block's rows past `valid` are computed
-    too."""
+    too. They go to bf.hid's rows from `at` (hidden_row) and its columns from
+    out_col + col: a gang member's F columns are some of the shared rows'."""
     tile = bf.weights[D]
     su = T.alloc_shared((B,), "float32")
     bias = T.alloc_shared((B,), "int32")
@@ -315,15 +328,15 @@ def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=Non
         gemm_chunk(bf.aq, row, tile.w, bf.narrow, bf.bias, bf.shift, D)
         gemm_chunk(bf.aq, row, bf.up_weight, up, bias, shift, D)
         finish(bf, 0, GEMM)
-        write_gate_chunk(bf, bf.narrow, up, bf.sa, row, bf.sw, su, hg, hu, panel_ok, chunk, col, valid, span)
+        write_gate_chunk(bf, bf.narrow, up, bf.sa, row, bf.sw, su, hg, hu, panel_ok, chunk, out_col + col, valid, span, at)
 
 
 @T.macro
-def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int, weight=None, span: int = ATT):
+def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int, weight=None, span: int = ATT, at=None):
     """The hidden rows [base, base + valid) for down, each K-slice with its
     own scale, in blocks of `span` rows, the rows past valid of the last too.
     weight(r), if given, multiplies the scale of row base + r: a MoE expert's
-    routing weight."""
+    routing weight. The rows are bf.hid's from `at` on (hidden_row)."""
     start(bf, 0)
     rows = DOWN_ROWS
     width = parts * K
@@ -336,14 +349,14 @@ def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int, weigh
     groups = T.ceildiv(valid, span) * (span // rows)
     waves = T.ceildiv(groups - bf.worker, nw)
     if bf.worker < groups:
-        first = base + bf.worker * rows
+        first = hidden_row(bf, base + bf.worker * rows, rows, at)
         T.dma_copy(bf.hid[first : first + rows, :width], ring[0, :, :])
     for wave in T.serial(waves):
         local = (wave * nw + bf.worker) * rows
         row = base + local
         slot = wave % 2
         if wave + 1 < waves:
-            after = row + nw * rows
+            after = hidden_row(bf, row + nw * rows, rows, at)
             T.dma_copy(bf.hid[after : after + rows, :width], ring[(wave + 1) % 2, :, :])
             wait(bf, 1)
         else:
@@ -581,7 +594,7 @@ def flash(bf, fa, ai, base, valid, group: int, heads: int, nw: int, max_pos: int
                     wait(bf, 1)
                     flash_stamp(clock, "attention wait")
                 T.copy(fa.acc_o[h, :, :], staging[at : at + ATT, :])
-                store_hidden(bf, staging[at : at + ATT, :], row, (kvh * group + h) * B, ATT)
+                store_hidden(bf, staging[at : at + ATT, :], row, shared_col(bf, (kvh * group + h) * B), ATT)
         # The next job reuses both query/output staging slots.
         flash_stamp(clock)
         wait(bf)
@@ -714,6 +727,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
             T.annotate_layout(layouts)
             bf = SimpleNamespace(
                 worker=w,
+                tp=False,
                 profile=profile,
                 names=COUNTERS,
                 start=T.alloc_local((3,), "int64"),

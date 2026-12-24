@@ -21,6 +21,16 @@ def gang_barrier(control, w, clock, pending: int = 0):
     prof.start(clock)
 
 
+def ready(bf, active=True):
+    """`active`, and in a gang (bf.tp) no failed barrier. After a failure a
+    worker skips the DMA and compute that depend on the peer, but still
+    reaches the same cooperative checkpoints, as idle workers do."""
+    if not bf.tp:
+        return active
+    ok = T.call_extern("int32", "tl_gang_ok") != 0
+    return ok if active is True else T.And(active, ok)
+
+
 @T.macro
 def gather(shared, start, width: int, local, control, w, pending: int = 0):
     """Load columns [start, start + width) of a shared row, once every worker
