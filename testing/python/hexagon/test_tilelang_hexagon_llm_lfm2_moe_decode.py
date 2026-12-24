@@ -500,6 +500,55 @@ def test_tiny_stages_lower(moe_bundle, arch):
     assert "TL_HEXAGON_USES_COOPERATIVE" not in src and src.count("tl_grid_sync(") == 4 + 4 + 3
 
 
+def test_gang_shapes(moe_bundle):
+    """A gang member's half of what the workers own, and all of the rest."""
+    c = _real_config()
+    shapes = real_shapes(c)
+    halved = set()
+    for layers in (range(12), range(12, 24)):
+        whole = stage_kernel.stage_shapes(c, shapes, layers, 4096, 4096)
+        half = stage_kernel.stage_shapes(c, shapes, layers, 4096, 4096, tensor_parallel=True)
+        halved |= {k for k in whole if k in half and nbytes(half[k]) * 2 == nbytes(whole[k])}
+    projections = stage_kernel.projection_args((*stage_kernel.PROJECTIONS, "head"))
+    assert halved == {*projections, "embed", "embed.scale", "kv_k", "kv_v", "conv_state", "part"}
+    # One gang holds all layers, which are over a buffer's 2 GiB unhalved.
+    a = stage_kernel.stage_shapes(c, shapes, range(24), 4096, 4096, tensor_parallel=True)
+    assert list(a) == list(stage_kernel.GANG_ARGS)
+    assert a["moe.w13"] == ((704, 1, 1792, 2048), "int4") and a["attn.qkv"] == ((6, 1, 1536, 2048), "int4")
+    assert a["kv_k"] == ((6, 4, 4096, 64), "float32") and a["conv_state"] == ((18, 2, 1024), "float32")
+    assert a["cand"] == ((8, 4), "float32") and a["ff"] == ((1, 7168), "float32") and a["control"] == ((1024,), "int32")
+    # LFM2-24B-A2B's dense FFN has 92 blocks: 46 a member, 12 a worker.
+    c24 = replace(c, ff=11776, moe=replace(c.moe, experts=64, ff=1536))
+    b = stage_kernel.stage_shapes(c24, real_shapes(c24), range(12), 4096, 4096, tensor_parallel=True)
+    assert b["ffn.w13"][0][2] == 11776 and stage_kernel.dense_blocks(c24) == 12 and stage_kernel.dense_blocks(c) == 7
+    c, path = moe_bundle
+    shapes = {k: tuple(t["shape"]) for k, t in bundle.read_header(path)["tensors"].items()}
+    # The second stage has no dense layer, but its experts share the buffer.
+    b = stage_kernel.stage_shapes(c, shapes, range(3, 5), MAX_POS, MAX_TOKENS, tensor_parallel=True)
+    assert nbytes(b["ffn.w13"]) == nbytes(b["embed"]) == 128 and b["ff"] == ((1, 1024), "float32")
+    odd = replace(c, moe=replace(c.moe, ff=384))
+    with pytest.raises(ValueError, match="whole blocks of each half FFN"):
+        stage_kernel.stage_shapes(odd, shapes, range(5), MAX_POS, MAX_TOKENS, tensor_parallel=True)
+
+
+@pytest.mark.parametrize("ff", [1024, 1536], ids=["even", "uneven_dense_shares"])
+def test_gang_stages_lower(ff):
+    """Four gang barriers a layer, one more to embed and one for the head,
+    each between two local meetings."""
+    c = replace(tiny_lfm2_moe_decode()[0], ff=ff)
+    shapes = real_shapes(c)
+    for layers, ends in ((range(5), 2), (range(3), 1), (range(3, 5), 1)):
+        func = stage_kernel.make_decode(c, shapes, MAX_POS, MAX_TOKENS, layers, tensor_parallel=True)
+        ((_, src, params, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagonv73"})
+        assert len(params) == len(stage_kernel.GANG_ARGS) + 4
+        assert src.count("tl_gang_barrier(") == 4 * len(layers) + ends
+        for before, after in zip(src.split("tl_gang_barrier("), src.split("tl_gang_barrier(")[1:]):
+            assert before.rindex("tl_cooperative_checkpoint(") > before.rindex("_wait(")
+            assert after.index("tl_cooperative_checkpoint(") < after.index("tl_gang_ok()")
+        arena, shared = map(int, re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", src).groups())
+        assert NW * arena + shared <= 8 << 20
+
+
 # ---------------------------------------------------------------- device
 
 

@@ -227,6 +227,11 @@ class Stream:
         n = len(self.items)
         return sum(self.phases[self.items[(item + j) % n][0]].proj.groups for j in range(1, in_flight))
 
+    @property
+    def prologue_groups(self) -> int:
+        """The DMA groups that `prologue` submits."""
+        return sum(self.phases[i].proj.groups for i, _ in self.items[: self.depth])
+
     def prologue(self):
         """Submit the first `depth` blocks of the step (of round 0 of a cycle)."""
         for i, b in self.items[: self.depth]:
@@ -240,10 +245,19 @@ class Stream:
         """Prefetch one block of the next round."""
         self._submit(*self.items[offset], self.cycle + 1)
 
-    def run(self, i: int, consume, clock=None):
+    def newer(self, i: int) -> int:
+        """The DMA groups that run(i) submits after its `publish`."""
+        ahead = sum(q.blocks for q in self.phases[: i + 1]) - 1 + self.depth
+        return self.phases[self.items[ahead][0]].proj.groups if ahead < len(self.items) else 0
+
+    def run(self, i: int, consume, clock=None, publish=None):
         """Phase i: `consume(b, *rings, k)` each block b, in slot k of the
         rings (a projection's codes and scales, or its weights), once it
-        arrives, keeping `depth` blocks in flight."""
+        arrives, keeping `depth` blocks in flight.
+
+        `publish()` submits copies of the phase's results between the last
+        block's use and the prefetch that replaces it. A wait for the copies
+        can then leave that prefetch in flight (``newer``)."""
         ph = self.phases[i]
         d = self.depth
         first = sum(q.blocks for q in self.phases[:i])
@@ -258,6 +272,8 @@ class Stream:
             ahead = item + d
             in_flight = d if self.cycle is not None else min(d, len(self.items) - item)
             last(b, rings, (self._base(i) + b) % d, self._pending(item, in_flight), consume, clock)
+            if publish is not None and b == ph.blocks - 1:
+                publish()
             if ahead < len(self.items):
                 self._submit(*self.items[ahead])
             elif self.cycle is not None:

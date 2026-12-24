@@ -38,10 +38,16 @@ POS_BLOCK = 64  # KV positions per attention step
 MAX_STOPS = 8
 
 
+def _state_channel(c0, state0, b):
+    """Where the conv state keeps channel c0, the first of in_proj block b."""
+    return c0 if state0 is None else state0 + b // 3 * BLOCK
+
+
 @T.macro
-def conv_block(b, rw, rs, k, xq, sa, acc, D: int, bcx, conv_w, state, mix, ci, ch0):
+def conv_block(b, rw, rs, k, xq, sa, acc, D: int, bcx, conv_w, state, mix, ci, ch0, state0=None):
     """in_proj block b: B, C or x (b % 3) of channel block b // 3 from ch0; after
-    x, the conv of those channels, its state and the gated output."""
+    x, the conv of those channels, its state and the gated output. A state that
+    holds only some of the channels has channel ch0 at state0."""
     gemv_block(xq, sa, rw, rs, k, acc, 0, D, GROUP, True)
     for j in T.Parallel(BLOCK):
         bcx[b % 3, j] = acc[0, j]
@@ -49,9 +55,13 @@ def conv_block(b, rw, rs, k, xq, sa, acc, D: int, bcx, conv_w, state, mix, ci, c
         c0 = ch0 + b // 3 * BLOCK
         for j in T.Parallel(BLOCK):
             bx = bcx[0, j] * bcx[2, j]
-            y = conv_w[ci, 0, c0 + j] * state[ci, 0, c0 + j] + conv_w[ci, 1, c0 + j] * state[ci, 1, c0 + j] + conv_w[ci, 2, c0 + j] * bx
-            state[ci, 0, c0 + j] = state[ci, 1, c0 + j]
-            state[ci, 1, c0 + j] = bx
+            y = (
+                conv_w[ci, 0, c0 + j] * state[ci, 0, _state_channel(c0, state0, b) + j]
+                + conv_w[ci, 1, c0 + j] * state[ci, 1, _state_channel(c0, state0, b) + j]
+                + conv_w[ci, 2, c0 + j] * bx
+            )
+            state[ci, 0, _state_channel(c0, state0, b) + j] = state[ci, 1, _state_channel(c0, state0, b) + j]
+            state[ci, 1, _state_channel(c0, state0, b) + j] = bx
             mix[0, c0 + j] = bcx[1, j] * y
 
 

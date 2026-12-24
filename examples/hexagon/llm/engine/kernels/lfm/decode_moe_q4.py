@@ -31,6 +31,31 @@ residual, in its own copy (xf), and the next out_proj writes its rows of x
 from that copy. x in DDR is thus written only after the next operator's
 meeting, when every worker has read it. A dense FFN adds its rows to x and
 meets a fourth time, as in LFM2.
+
+In a two-cDSP gang (``tensor_parallel``) both members run every layer of the
+stage. Each holds half of every projection's and expert's output rows, half
+the KV heads and its own channels' conv state. The arithmetic of a row does
+not change, so the results equal the layer split's bit for bit. The members
+exchange complete vectors by DMA, at four gang barriers a layer:
+
+- the operator's output, in mix;
+- the residual after out_proj, in x. Both members then route the same bits;
+- the FFN's hidden units, in ff: a dense layer's, or the four experts' one
+  after another. A hidden vector's int16 scale needs its complete maximum;
+- the residual after the FFN, in x.
+
+A buffer is written again only after another exchange, whose barrier the
+peer enters once it has read the buffer. The last exchange of a stage leaves
+the residual in x for the next gang.
+
+A worker owns 1 / (2 NW) of the rows. That is one 64-wide KV head of the
+LFM2-MoE models, half a weight block: the four workers of a member each load
+one block of its K or V rows into VTCM that they share, meet, and take their
+own heads' rows from there.
+
+A barrier waits for the worker's own writes, and the DMA queue completes in
+order. So each phase queues its results before its last prefetch, which
+stays in flight while the members meet.
 """
 
 from math import prod
@@ -39,12 +64,13 @@ from tilelang.hexagon import language as T
 
 from ...model.config import CONV, FULL, Config
 from ...weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, SLICE, head_shape, projection_args, projection_shape, scale_shape
+from ..common.gang import gang_barrier, gather
 from ..common.moe import Experts, combine
 from ..common.norm import rms_norm
 from ..common.q4 import DEPTH, NW, residual_block
 from ..common.stream import Phase, Projection, Stream, gemv_block, quantize
 from ..qwen3.decode_q4 import finish_head, propose
-from .decode_q4 import POS_BLOCK, attention, conv_block, glu_block, operator_phases, worker_heads
+from .decode_q4 import POS_BLOCK, attend, attention, conv_block, glu_block, norm_rope, operator_phases, store_block, worker_heads
 
 PROJECTIONS = ("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2", "moe.w13", "moe.w2")
 STACKS = (*projection_args(PROJECTIONS), "moe.router", "moe.bias", "op_norm", "ffn_norm", "q_norm", "k_norm", "conv")
@@ -57,6 +83,12 @@ BUFFER_ARGS = (
     *("x", "mix", "ff", "part", "cand"),
     *("tokens", "logits", "scores", "sampling", "xs"),
 )
+# A gang hands the residual on in x, and its members meet at the control page.
+# The scalar rank follows.
+GANG_ARGS = (*BUFFER_ARGS[:-1], "control")
+MEMBERS = 2
+# Projections whose rows the members halve, all along axis 2.
+_HALVED = (*projection_args(PROJECTIONS), "head", "head.scale")
 
 # The layers whose entries each stack holds, in layer order. The experts
 # stack holds `experts` entries for each MoE layer.
@@ -104,9 +136,44 @@ def _placeholder(rank: int, dtype: str) -> tuple:
     return (1,) * (rank - 1) + (1024 // _BITS[dtype],), dtype
 
 
-def stage_shapes(c: Config, shapes: dict, layers: range, max_pos: int, max_tokens: int) -> dict:
+def dense_blocks(c: Config) -> int:
+    """A gang worker's blocks of the dense FFN's hidden units: a quarter of
+    its member's half, rounded up."""
+    return -(-c.ff // (MEMBERS * BLOCK) // NW)
+
+
+def _halve(c: Config, out: dict, stage: dict, layers: range):
+    """Turn a stage's arguments into those of one gang member, in place."""
+
+    def halve(name, axis):
+        shape, dtype = out[name]
+        out[name] = (*shape[:axis], shape[axis] // MEMBERS, *shape[axis + 1 :]), dtype
+
+    last = layers.stop == c.layers
+    for name in _HALVED:
+        if stage[name][1] if name in stage else last:
+            halve(name, 2)
+    if layers.start == 0:
+        halve("embed", 0)
+        halve("embed.scale", 0)
+    if stage["q_norm"][1]:
+        halve("kv_k", 1)
+        halve("kv_v", 1)
+    if stage["conv"][1]:
+        halve("conv_state", 2)
+    if stage["moe.router"][1]:
+        halve("part", 1)
+    # One buffer for every stage: a dense layer's hidden units or the experts'.
+    out["ff"] = ((1, max(c.ff, c.moe.top_k * c.moe.ff)), "float32")
+    out["cand"] = ((MEMBERS * NW, 4), "float32")
+    del out["xs"]
+    out["control"] = ((1024,), "int32")
+
+
+def stage_shapes(c: Config, shapes: dict, layers: range, max_pos: int, max_tokens: int, *, tensor_parallel: bool = False) -> dict:
     """Check the bundle's tensor `shapes` and the stage, and return the shape
     and dtype of each of the stage kernel's buffer arguments (BUFFER_ARGS).
+    With `tensor_parallel`, those of one member of its gang (GANG_ARGS).
 
     The weights are the stage's slices of the stacks (stage_ranges). The KV
     cache [attention layer, KV head, position, 64] and the conv state [conv
@@ -138,6 +205,16 @@ def stage_shapes(c: Config, shapes: dict, layers: range, max_pos: int, max_token
         or m.ff % BLOCK
     ):
         raise ValueError(f"the LFM2-MoE decode's {NW} workers need whole blocks, KV heads and one selected expert each")
+    if tensor_parallel and (
+        D % (MEMBERS * NW * BLOCK)
+        or V % (MEMBERS * NW * HEAD_BLOCK)
+        or KVH % (MEMBERS * NW)
+        or F % (MEMBERS * BLOCK)
+        or m.ff % (MEMBERS * BLOCK)
+    ):
+        raise ValueError(
+            f"tensor-parallel LFM2-MoE needs whole blocks and KV heads for {MEMBERS * NW} workers, and whole blocks of each half FFN"
+        )
     if not m.norm_topk or m.scaling != 1.0:
         raise ValueError("the LFM2-MoE decode normalizes the selected experts' weights and scales them by 1")
     if layers.step != 1 or not 0 <= layers.start < layers.stop <= c.layers:
@@ -215,6 +292,8 @@ def stage_shapes(c: Config, shapes: dict, layers: range, max_pos: int, max_token
     out["scores"] = ((max_tokens,), "float32") if last else _placeholder(1, "float32")
     out["sampling"] = ((2,), "float32")
     out["xs"] = ((1, D), "float32")
+    if tensor_parallel:
+        _halve(c, out, stage, layers)
     for name, (shape, dtype) in out.items():
         if prod(shape) * _BITS[dtype] // 8 >= 1 << 31:
             raise ValueError(f"the stage's {name} takes {prod(shape) * _BITS[dtype] // 8} bytes, more than a buffer's 2 GiB")
@@ -230,6 +309,94 @@ def out_block(b, rw, rs, k, xq, sa, acc, D: int, src, x, row0):
         x[0, row0 + b * BLOCK + j] = src[0, row0 + b * BLOCK + j] + acc[0, j]
 
 
+@T.macro
+def publish_row(row, shared, start, width: int):
+    T.dma_copy(row[:, start : start + width], shared[:, start : start + width])
+
+
+@T.macro
+def gang_attention(
+    st, phase: int, xq, sa, acc, qkv, kv_rows, ai: int, q_norm, k_norm, rope_cos, rope_sin, pos, t64, sq64, s1, kv_k, kv_v, heads,
+    kv0, block0, out, out0, qg, kb, vb, sc, pr, o, m, mb, ls, lb, alpha, D: int, H: int, KVH: int, eps: float, cooperative: bool,
+):  # fmt: skip
+    """decode_q4.attention for a gang worker: its q blocks, then its share of
+    the member's k and v blocks, from block block0, into kv_rows [1, KVH *
+    64], K before V, which the member's workers share. Its KV heads are
+    `heads` of the member's, whose rows start at kv0 of either."""
+    HD = 64
+    KH, group = KVH // (MEMBERS * NW), H // KVH
+    QW, KW, KV = KH * group * HD, KH * HD, KVH // MEMBERS * HD
+    st.run(phase, lambda b, rw, rs, k: store_block(b, rw, rs, k, xq, sa, acc, D, qkv, 0))
+    st.run(phase + 1, lambda b, rw, rs, k: store_block(b, rw, rs, k, xq, sa, acc, D, kv_rows, block0 * BLOCK))
+    T.sync_grid()
+    for d in T.Parallel(KW):
+        qkv[0, QW + d] = kv_rows[0, kv0 + d]
+    for d in T.Parallel(KW):
+        qkv[0, QW + KW + d] = kv_rows[0, KV + kv0 + d]
+    for h in list(range(KH * group)):
+        norm_rope(qkv, h * HD, lambda d: q_norm[ai, d], rope_cos, rope_sin, pos, t64, sq64, s1, eps)
+    for h in list(range(KH)):
+        norm_rope(qkv, QW + h * HD, lambda d: k_norm[ai, d], rope_cos, rope_sin, pos, t64, sq64, s1, eps)
+        for d in T.Parallel(HD):
+            kv_k[ai, heads[h], pos, d] = qkv[0, QW + h * HD + d]
+            kv_v[ai, heads[h], pos, d] = qkv[0, QW + KW + h * HD + d]
+    for h in list(range(KH)):
+        attend(
+            qkv, h * group * HD, kv_k, kv_v, ai, heads[h], pos, out, out0 + h * group * HD, group,
+            qg, kb, vb, sc, pr, o, m, mb, ls, lb, alpha, cooperative,
+        )  # fmt: skip
+
+
+@T.macro
+def _score_block(acc, run_m, run_s, bm, bs, ex):
+    """Add 64 logits to a running log-sum-exp as qwen3.decode_q4.head_block does."""
+    T.reduce_max(acc, bm, dim=1)
+    for i, j in T.Parallel(1, HEAD_BLOCK):
+        ex[i, j] = T.exp(acc[i, j] - T.max(run_m[0], bm[0]))
+    T.reduce_sum(ex, bs, dim=1)
+    run_s[0] = run_s[0] * T.exp(run_m[0] - T.max(run_m[0], bm[0])) + bs[0]
+    run_m[0] = T.max(run_m[0], bm[0])
+
+
+@T.macro
+def finish_gang_head(raw, logits, cand, proposals, merged, w, rank, tokens, scores, t, n_forced, V: int, max_tokens: int):
+    """Rank zero turns the eight proposals into the layer split's four, in
+    merged [NW, 4], which its workers share, and worker zero finishes them.
+
+    A forced token's score depends on the order of the softmax's fp32 sum. So
+    each worker sums its quarter of the vocabulary again, from the exchanged
+    logits, as the layer split's worker does."""
+    VW = V // (MEMBERS * NW)
+    acc = T.alloc_fragment((1, HEAD_BLOCK), "float32")
+    ex = T.alloc_fragment((1, HEAD_BLOCK), "float32")
+    bm = T.alloc_fragment((1,), "float32")
+    bs = T.alloc_fragment((1,), "float32")
+    run_m = T.alloc_fragment((1,), "float32")
+    run_s = T.alloc_fragment((1,), "float32")
+    if rank == 0 and T.call_extern("int32", "tl_gang_ok") != 0:
+        T.dma_copy(cand, proposals)
+        T.dma_wait()
+        run_m[0] = -T.infinity("float32")
+        run_s[0] = T.float32(0)
+        if t + 1 < n_forced:
+            for half in T.serial(2):
+                T.dma_copy(logits[:, (2 * w + half) * VW : (2 * w + half + 1) * VW], raw)
+                T.dma_wait()
+                for b in T.serial(VW // HEAD_BLOCK):
+                    for j in T.Parallel(HEAD_BLOCK):
+                        acc[0, j] = raw[0, b * HEAD_BLOCK + j]
+                    _score_block(acc, run_m, run_s, bm, bs, ex)
+        # The lower half keeps a tie, as the first of equal logits does.
+        upper = proposals[2 * w + 1, 0] > proposals[2 * w, 0]
+        merged[w, 0] = T.if_then_else(upper, proposals[2 * w + 1, 0], proposals[2 * w, 0])
+        merged[w, 1] = T.if_then_else(upper, proposals[2 * w + 1, 1], proposals[2 * w, 1])
+        merged[w, 2] = run_m[0]
+        merged[w, 3] = run_s[0]
+    T.sync_grid()
+    if w == 0 and rank == 0 and T.call_extern("int32", "tl_gang_ok") != 0:
+        finish_head(merged, tokens, logits, scores, t, n_forced, V, max_tokens, NW, True)
+
+
 def _share_ring(experts: Experts, st: Stream, proj: Projection):
     """Let the experts' w2 blocks use the dense w2's ring, when they have its
     shape. The dense layers come before the MoE layers: by the first expert
@@ -239,7 +406,16 @@ def _share_ring(experts: Experts, st: Stream, proj: Projection):
     experts.rings[key] = st.rings[key]
 
 
-def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True):
+def make_decode(
+    c: Config,
+    shapes: dict,
+    max_pos: int,
+    max_tokens: int,
+    layers: range | None = None,
+    *,
+    cooperative: bool = True,
+    tensor_parallel: bool = False,
+):
     """The decode kernel of stage `layers` (all of them by default) of config
     c, for the bundle's tensor `shapes`: step t of a generation, at position
     pos0 + t, a call, with stage_shapes' arguments.
@@ -250,14 +426,21 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
     At an inverse temperature sampling[0] > 0 it samples, with Gumbel noise
     seeded by sampling[1]. Cooperative checkpoints preserve VTCM across
     resource yields, inside attention scans and the head too.
+
+    With `tensor_parallel`, the kernel of both members of the stage's gang,
+    which takes GANG_ARGS and the member's rank before pos0.
     """
     layers = range(c.layers) if layers is None else layers
-    a = stage_shapes(c, shapes, layers, max_pos, max_tokens)
+    tp = tensor_parallel
+    a = stage_shapes(c, shapes, layers, max_pos, max_tokens, tensor_parallel=tp)
     first, last = layers.start == 0, layers.stop == c.layers
     D, F, V, HD = c.dim, c.ff, c.vocab, c.head_dim
     H, KVH, K = c.heads, c.kv_heads, c.moe.top_k
-    DW, FW, VW = D // NW, F // NW, V // NW  # a worker's share
-    QW, KW = H // NW * HD, KVH // NW * HD  # its query and key rows
+    workers = MEMBERS * NW if tp else NW
+    DW, FW, VW = D // workers, F // NW, V // workers  # a worker's share
+    QW, KW = H // workers * HD, KVH // workers * HD  # its query and key rows
+    LD, LF, KH = D // MEMBERS, F // MEMBERS, KVH // (MEMBERS * NW)  # a gang member's rows, its worker's KV heads
+    FB = dense_blocks(c)
     group = H // KVH
     La = sum(c.is_attention(i) for i in layers)
     Lm = sum(c.is_moe_layer(i) for i in layers)
@@ -307,12 +490,21 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
         logits: T.Tensor(*a["logits"]),
         scores: T.Tensor(*a["scores"]),
         sampling: T.Tensor(*a["sampling"]),
-        xs: T.Tensor(*a["xs"]),
+        # The gang's control page, in its place.
+        xs: T.Tensor(*a["control" if tp else "xs"]),
+        rank: T.int32,
         pos0: T.int32,
         n_forced: T.int32,
         t: T.int32,
     ):
         with T.Kernel(NW, num_workers=NW, cooperative=cooperative) as w:
+            if tp:
+                # The member and its worker's place among the gang's eight,
+                # within bounds that DMA lowering can prove.
+                member = T.max(0, T.min(rank, 1))
+                bx = member * NW + w
+                # Uneven shares overlap: two workers compute the same rows.
+                f0 = w * FB * BLOCK if FB * NW * BLOCK == LF else T.min(w * FB * BLOCK, LF - FB * BLOCK)
             p_in = Projection(in_w, in_s) if Lc else None
             p_qkv = Projection(qkv_w, qkv_s) if La else None
             p_out = Projection(out_w, out_s)
@@ -320,8 +512,9 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             p_2 = Projection(w2_w, w2_s) if Ld else None
             p_head = Projection.head(head_w, head_s) if last else None
 
-            xf = T.alloc_fragment((1, D), "float32")
-            hf = T.alloc_fragment((1, D), "float32")
+            # In a gang, DMA moves the vectors that the members exchange.
+            xf = T.alloc_shared((1, D), "float32") if tp else T.alloc_fragment((1, D), "float32")
+            hf = T.alloc_shared((1, D), "float32") if tp else T.alloc_fragment((1, D), "float32")
             sq = T.alloc_fragment((1, D), "float32")
             xq = T.alloc_fragment((1, D), "int16")
             s1 = T.alloc_fragment((1,), "float32")
@@ -330,17 +523,19 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             acc = T.alloc_fragment((1, BLOCK), "float32")
             if first:
                 tv = T.alloc_shared((32,), "int32")
-                erow = T.alloc_fragment((1, D), "int8")
-            if not (first and last):
+                erow = T.alloc_shared((1, D), "int8") if tp else T.alloc_fragment((1, D), "int8")
+            if not (tp or (first and last)):
                 xv = T.alloc_shared((1, D), "float32")
             if Ld:
-                ffx = T.alloc_fragment((1, F), "float32")
+                ffx = T.alloc_shared((1, F), "float32") if tp else T.alloc_fragment((1, F), "float32")
                 ffq = T.alloc_fragment((1, F), "int16")
                 ga = T.alloc_fragment((1, BLOCK), "float32")
             if Lc:
                 bcx = T.alloc_shared((3, BLOCK), "float32")
             if La:
                 qkv = T.alloc_shared((1, QW + 2 * KW), "float32")
+                if tp:
+                    kv_rows = T.alloc_global((1, KVH * HD), "float32", scope="global.vtcm")
                 t64 = T.alloc_shared((1, HD), "float32")
                 sq64 = T.alloc_fragment((1, HD), "float32")
                 qg = T.alloc_fragment((group, HD), "float32")
@@ -359,7 +554,14 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             phases = []
             ai = ci = di = 0
             for layer in list(layers):
-                if c.is_attention(layer):
+                if tp and c.is_attention(layer):
+                    phases.append(Phase.rows(p_qkv, ai, w * DW, DW // BLOCK))
+                    phases.append(Phase.rows(p_qkv, ai, LD + w * KH * BLOCK, KH))
+                    ai += 1
+                elif tp:
+                    phases.append(Phase(p_in, ci, 3 * DW // BLOCK, lambda b: b % 3 * LD + w * DW + b // 3 * BLOCK))
+                    ci += 1
+                elif c.is_attention(layer):
                     phases += operator_phases(c, w, layer, ai, p_in, p_qkv)
                     ai += 1
                 else:
@@ -367,7 +569,10 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                     ci += 1
                 phases.append(Phase.rows(p_out, layer - l0, w * DW, DW // BLOCK))
                 if not c.is_moe_layer(layer):
-                    phases.append(Phase(p_13, di, 2 * FW // BLOCK, lambda b: b % 2 * F + w * FW + b // 2 * BLOCK))
+                    if tp:
+                        phases.append(Phase(p_13, di, 2 * FB, lambda b: b % 2 * LF + f0 + b // 2 * BLOCK))
+                    else:
+                        phases.append(Phase(p_13, di, 2 * FW // BLOCK, lambda b: b % 2 * F + w * FW + b // 2 * BLOCK))
                     phases.append(Phase.rows(p_2, di, w * DW, DW // BLOCK))
                     di += 1
             if last:
@@ -375,7 +580,10 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             st = Stream(phases, DEPTH)
             layouts = st.layouts()
             if Lm:
-                experts = Experts(e13_w, e13_s, e2_w, e2_s, router, bias, K)
+                if tp:
+                    experts = Experts(e13_w, e13_s, e2_w, e2_s, router, bias, K, MEMBERS, member)
+                else:
+                    experts = Experts(e13_w, e13_s, e2_w, e2_s, router, bias, K)
                 if Ld:
                     _share_ring(experts, st, p_2)
                 # The expert of worker w's slot in each MoE layer.
@@ -384,8 +592,11 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             T.annotate_layout(layouts)
             # The residual crosses processes by DMA alone. So does the
             # token, which the last stage writes through to DDR.
-            T.annotate_dma_only(xs)
-            if last:
+            if tp:
+                T.annotate_dma_only(x, mix, ff, tokens, cand, logits)
+            else:
+                T.annotate_dma_only(xs)
+            if last and not tp:
                 T.annotate_write_through(tokens)
 
             pos = pos0 + t
@@ -393,11 +604,28 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                 at = T.max(T.min(t, max_tokens - 1), 0)
                 T.dma_copy(tokens[at : at + 1], tv[0:1])
                 T.dma_wait()
+                if tp:
+                    token = T.max(T.min(tv[0], V - 1), 0)
+                    if w == 0 and token // (V // MEMBERS) == rank:
+                        row = token % (V // MEMBERS)
+                        T.dma_copy(embed[row : row + 1, :], erow)
+                        T.dma_wait()
+                        for i, k in T.Parallel(1, D):
+                            xf[i, k] = T.Cast("float32", erow[i, k]) * embed_s[row]
+                        T.dma_copy(xf, x)
+                    st.prologue()
+                    gather(x, 0, D, xf, xs, w, st.prologue_groups)
+                else:
+                    st.prologue()
+                    token = T.max(T.min(tv[0], V - 1), 0)
+                    T.copy(embed[token : token + 1, :], erow)
+                    for i, k in T.Parallel(1, D):
+                        xf[i, k] = T.Cast("float32", erow[i, k]) * embed_s[token]
+            elif tp:
+                # The preceding gang joined after its last exchange.
+                T.dma_copy(x, xf)
                 st.prologue()
-                token = T.max(T.min(tv[0], V - 1), 0)
-                T.copy(embed[token : token + 1, :], erow)
-                for i, k in T.Parallel(1, D):
-                    xf[i, k] = T.Cast("float32", erow[i, k]) * embed_s[token]
+                T.dma_wait(st.prologue_groups)
             else:
                 T.dma_copy(xs, xv)
                 T.dma_wait()
@@ -407,6 +635,7 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
             # Each worker's xf holds the residual, except after a dense FFN,
             # whose workers add their rows to x.
             in_x = False
+            router_loaded = False
             i_ph = 0
             ai = ci = di = mi = 0
             for layer in list(layers):
@@ -415,62 +644,135 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                     T.copy(x, xf)
                 rms_norm(xf, lambda k, li=li: op_norm[li, k], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                if c.is_moe_layer(layer):
+                if c.is_moe_layer(layer) and not router_loaded:
                     # The operator's waits complete this older group, and
                     # the meeting after out_proj publishes every worker's rows.
                     experts.load_router(mi, w, NW)
-                if c.is_attention(layer):
-                    attention(
-                        st, i_ph, xq, sa, acc, qkv, ai, q_norm, k_norm, rope_cos, rope_sin, pos, t64, sq64, s1, kv_k, kv_v,
-                        *worker_heads(c, w), mix, qg, kb, vb, sc, pr, o, m, mb, ls, lb, alpha, D, H, KVH, eps, cooperative,
-                    )  # fmt: skip
-                    i_ph += 3
-                    ai += 1
-                else:
+                if tp:
+                    if c.is_attention(layer):
+                        heads = [w * KH + h for h in range(KH)]
+                        gang_attention(
+                            st, i_ph, xq, sa, acc, qkv, kv_rows, ai, q_norm, k_norm, rope_cos, rope_sin, pos, t64, sq64, s1, kv_k, kv_v, heads,
+                            w * KW, w * KH, hf, bx * DW, qg, kb, vb, sc, pr, o, m, mb, ls, lb, alpha, D, H, KVH, eps, cooperative,
+                        )  # fmt: skip
+                        i_ph += 2
+                        ai += 1
+                        publish_row(hf, mix, bx * DW, DW)
+                        gather(mix, 0, D, hf, xs, w)
+                    else:
+                        st.run(
+                            i_ph,
+                            lambda b, rw, rs, k, ci=ci: conv_block(
+                                b, rw, rs, k, xq, sa, acc, D, bcx, conv_w, conv_state, hf, ci, bx * DW, w * DW
+                            ),
+                            publish=lambda: publish_row(hf, mix, bx * DW, DW),
+                        )
+                        gather(mix, 0, D, hf, xs, w, st.newer(i_ph))
+                        i_ph += 1
+                        ci += 1
+                    quantize(hf, xq, sa, amax, D)
                     st.run(
                         i_ph,
-                        lambda b, rw, rs, k, ci=ci: conv_block(b, rw, rs, k, xq, sa, acc, D, bcx, conv_w, conv_state, mix, ci, w * DW),
+                        lambda b, rw, rs, k: residual_block(b, rw, rs, k, xq, sa, acc, D, 1, xf, bx * DW),
+                        publish=lambda: publish_row(xf, x, bx * DW, DW),
                     )
+                    gather(x, 0, D, xf, xs, w, st.newer(i_ph))
                     i_ph += 1
-                    ci += 1
-                T.sync_grid()
-                T.copy(mix, hf)
-                quantize(hf, xq, sa, amax, D)
-                st.run(i_ph, lambda b, rw, rs, k: out_block(b, rw, rs, k, xq, sa, acc, D, xf, x, w * DW))
-                i_ph += 1
-                T.sync_grid()
-                T.copy(x, xf)
-                rms_norm(xf, lambda k, li=li: ffn_norm[li, k], hf, sq, s1, D, eps)
-                quantize(hf, xq, sa, amax, D)
-                if c.is_moe_layer(layer):
-                    experts.route(mi, hf)
-                    experts.run(streams[mi], w, xq, sa, part)
-                    T.sync_grid()
-                    combine(x, part, xf, 0, D, K)
-                    in_x = False
-                    mi += 1
+                    rms_norm(xf, lambda k, li=li: ffn_norm[li, k], hf, sq, s1, D, eps)
+                    quantize(hf, xq, sa, amax, D)
+                    if c.is_moe_layer(layer):
+                        experts.route(mi, hf)
+                        experts.run(streams[mi], w, xq, sa, part, gang=(ff, xs, w))
+                        T.sync_grid()
+                        combine(xf, part, xf, bx * DW, DW, K, w * DW)
+                        publish_row(xf, x, bx * DW, DW)
+                        mi += 1
+                        # Every worker has routed. The next layer's router
+                        # keeps DMA busy while the members meet.
+                        router_loaded = mi < Lm
+                        if router_loaded:
+                            experts.load_router(mi, w, NW)
+                        gather(x, 0, D, xf, xs, w, int(router_loaded))
+                    else:
+                        st.run(
+                            i_ph,
+                            lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, D, ga, ffx, member * LF + f0),
+                            publish=lambda: publish_row(ffx, ff, member * LF + f0, FB * BLOCK),
+                        )
+                        gather(ff, 0, F, ffx, xs, w, st.newer(i_ph))
+                        i_ph += 1
+                        quantize(ffx, ffq, sa, amax, F)
+                        st.run(
+                            i_ph,
+                            lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, p_2.cols, p_2.slices, xf, bx * DW),
+                            publish=lambda: publish_row(xf, x, bx * DW, DW),
+                        )
+                        gather(x, 0, D, xf, xs, w, st.newer(i_ph))
+                        i_ph += 1
+                        di += 1
                 else:
-                    st.run(i_ph, lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, D, ga, ff, w * FW))
+                    if c.is_attention(layer):
+                        attention(
+                            st, i_ph, xq, sa, acc, qkv, ai, q_norm, k_norm, rope_cos, rope_sin, pos, t64, sq64, s1, kv_k, kv_v,
+                            *worker_heads(c, w), mix, qg, kb, vb, sc, pr, o, m, mb, ls, lb, alpha, D, H, KVH, eps, cooperative,
+                        )  # fmt: skip
+                        i_ph += 3
+                        ai += 1
+                    else:
+                        st.run(
+                            i_ph,
+                            lambda b, rw, rs, k, ci=ci: conv_block(b, rw, rs, k, xq, sa, acc, D, bcx, conv_w, conv_state, mix, ci, w * DW),
+                        )
+                        i_ph += 1
+                        ci += 1
+                    T.sync_grid()
+                    T.copy(mix, hf)
+                    quantize(hf, xq, sa, amax, D)
+                    st.run(i_ph, lambda b, rw, rs, k: out_block(b, rw, rs, k, xq, sa, acc, D, xf, x, w * DW))
                     i_ph += 1
                     T.sync_grid()
-                    T.copy(ff, ffx)
-                    quantize(ffx, ffq, sa, amax, F)
-                    st.run(i_ph, lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, p_2.cols, p_2.slices, x, w * DW))
-                    i_ph += 1
-                    T.sync_grid()
-                    in_x = True
-                    di += 1
+                    T.copy(x, xf)
+                    rms_norm(xf, lambda k, li=li: ffn_norm[li, k], hf, sq, s1, D, eps)
+                    quantize(hf, xq, sa, amax, D)
+                    if c.is_moe_layer(layer):
+                        experts.route(mi, hf)
+                        experts.run(streams[mi], w, xq, sa, part)
+                        T.sync_grid()
+                        combine(x, part, xf, 0, D, K)
+                        in_x = False
+                        mi += 1
+                    else:
+                        st.run(i_ph, lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, D, ga, ff, w * FW))
+                        i_ph += 1
+                        T.sync_grid()
+                        T.copy(ff, ffx)
+                        quantize(ffx, ffq, sa, amax, F)
+                        st.run(i_ph, lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, p_2.cols, p_2.slices, x, w * DW))
+                        i_ph += 1
+                        T.sync_grid()
+                        in_x = True
+                        di += 1
 
             if last:
                 if in_x:
                     T.copy(x, xf)
                 rms_norm(xf, lambda k: final_norm[k], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                propose(st, i_ph, w, xq, sa, logits, cand, pos, sampling, D, V, VW, cooperative)
-                T.sync_grid()
-                if w == 0:
-                    finish_head(cand, tokens, logits, scores, t, n_forced, V, max_tokens)
-            else:
+                if tp:
+                    raw = T.alloc_shared((1, VW), "float32")
+                    proposals = T.alloc_shared((MEMBERS * NW, 4), "float32")
+                    merged = T.alloc_global((NW, 4), "float32", scope="global.vtcm")
+                    propose(st, i_ph, bx, xq, sa, raw, proposals, pos, sampling, D, V, VW, cooperative, True)
+                    T.dma_copy(raw, logits[:, bx * VW : (bx + 1) * VW])
+                    T.dma_copy(proposals[bx, :], cand[bx, :])
+                    gang_barrier(xs, w, None)
+                    finish_gang_head(raw, logits, cand, proposals, merged, w, rank, tokens, scores, t, n_forced, V, max_tokens)
+                else:
+                    propose(st, i_ph, w, xq, sa, logits, cand, pos, sampling, D, V, VW, cooperative)
+                    T.sync_grid()
+                    if w == 0:
+                        finish_head(cand, tokens, logits, scores, t, n_forced, V, max_tokens)
+            elif not tp:
                 if w == 0:
                     if in_x:
                         T.copy(x, xv)
@@ -479,4 +781,9 @@ def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: 
                     T.dma_copy(xv, xs)
                     T.dma_wait()
 
-    return decode
+    if tp:
+        return decode
+    # The layer split's kernels have no rank.
+    params = list(decode.params)
+    params.pop(len(BUFFER_ARGS))
+    return type(decode)(params, decode.body, decode.ret_type, decode.buffer_map, decode.attrs)

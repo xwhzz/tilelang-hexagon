@@ -26,6 +26,10 @@ The experts' streams have rings of their own, so the dense stream keeps its
 next blocks in flight in its rings while the experts run: those groups are
 older than the experts', and a wait completes the oldest groups first.
 
+Two cDSPs can share each expert (``members``). Both route the same bits, so
+the routes agree. Worker w of either runs its half of slot w's rows, and the
+two meet once more, to exchange the halves of the hidden vectors.
+
 Two rules make the routed expert index correct:
 - clamp it into [0, E) with T.max/T.min. DMA lowering proves every copy's
   region in bounds, and it cannot see that a routed index is.
@@ -39,6 +43,7 @@ from tilelang import tvm
 from tilelang.hexagon import language as T
 
 from ...weights.q4_layout import BLOCK, GROUP
+from .gang import gather
 from .q4 import DEPTH
 from .stream import Phase, Projection, Stream, gemv_block, quantize
 
@@ -105,16 +110,16 @@ def route(logit, bias, s, score, idx, best, besti, sel, wts, E: int, top_k: int)
 
 
 @T.macro
-def swiglu_block(b, rw, rs, k, xq, sa, acc, D: int, gate, h):
+def swiglu_block(b, rw, rs, k, xq, sa, acc, D: int, gate, h, h0=0):
     """An expert's w13 block b: w1 (even b) or w3 (odd) of hidden block b // 2.
-    After w3, silu(w1 x) * (w3 x) into h."""
+    After w3, silu(w1 x) * (w3 x) into h, from h0."""
     gemv_block(xq, sa, rw, rs, k, acc, 0, D, GROUP, True)
     if b % 2 == 0:
         for j in T.Parallel(BLOCK):
             gate[0, j] = acc[0, j]
     else:
         for j in T.Parallel(BLOCK):
-            h[0, b // 2 * BLOCK + j] = gate[0, j] * T.sigmoid(gate[0, j]) * acc[0, j]
+            h[0, h0 + b // 2 * BLOCK + j] = gate[0, j] * T.sigmoid(gate[0, j]) * acc[0, j]
 
 
 @T.macro
@@ -128,16 +133,22 @@ def weighted_rows(b, rw, rs, k, hq, sh, acc, cols: int, slices: int, part, slot,
 
 
 @T.macro
-def combine(x, part, y, row0, rows: int, top_k: int):
+def combine(x, part, y, row0, rows: int, top_k: int, part0=None):
     """Rows [row0, row0 + rows) of the residual after the experts: x plus the
-    weighted expert outputs part [top_k, D], summed in top-k order. y may be x."""
+    weighted expert outputs part [top_k, D], summed in top-k order. y may be x.
+    A part that holds only some of the rows has row row0 at part0."""
     for j in T.Parallel(rows):
-        y[0, row0 + j] = x[0, row0 + j] + _sum([part[k, row0 + j] for k in range(top_k)])
+        y[0, row0 + j] = x[0, row0 + j] + _sum([part[k, (row0 if part0 is None else part0) + j] for k in range(top_k)])
 
 
 @T.macro
 def _load_rows(router, layer, rv, r0, rows: int):
     T.dma_copy(router[layer, r0 : r0 + rows, :], rv[r0 : r0 + rows, :])
+
+
+@T.macro
+def _publish_hidden(h, hidden, base, start, width: int):
+    T.dma_copy(h[:, start : start + width], hidden[:, base + start : base + start + width])
 
 
 class Experts:
@@ -148,24 +159,28 @@ class Experts:
     L layers, expert e of layer l at l·E + e: w1's rows then w3's, and w2 in S
     K-slices, each with its fp16 scales. router [L, E, D] and bias [L, E] are
     fp32. Each worker routes; the routes are in ``sel`` and ``wts`` (local).
+
+    With `members` 2, the stacks hold one cDSP's half of w1's, w3's and w2's
+    rows, those of `rank`. F and D are still the whole sizes.
     """
 
-    def __init__(self, w13, w13_s, w2, w2_s, router, bias, top_k: int):
+    def __init__(self, w13, w13_s, w2, w2_s, router, bias, top_k: int, members: int = 1, rank=0):
         L, E, D = (int(n) for n in router.shape)
         stacked, s13, rows13, cols13 = (int(n) for n in w13.shape)
         stacked2, S, rows2, cols2 = (int(n) for n in w2.shape)
-        F = rows13 // 2
+        F = rows13 // 2 * members
         if tuple(int(n) for n in bias.shape) != (L, E) or stacked != L * E or stacked2 != L * E:
             raise ValueError(
                 f"router {router.shape}, bias {bias.shape}, w13 {w13.shape} and w2 {w2.shape} must stack the same {L}x{E} experts"
             )
-        if s13 != 1 or cols13 != D or rows2 != D or S * cols2 != F:
+        if s13 != 1 or cols13 != D or rows2 * members != D or S * cols2 != F:
             raise ValueError(f"w13 must be [L*E, 1, 2F, {D}] and w2 [L*E, S, {D}, F/S]; got {w13.shape} and {w2.shape}")
-        if F % BLOCK or D % BLOCK or cols2 % GROUP or not 1 <= top_k <= E:
+        if F % (members * BLOCK) or D % (members * BLOCK) or cols2 % GROUP or not 1 <= top_k <= E:
             raise ValueError(f"unsupported MoE shapes: D={D}, F={F}, {S} w2 slices, E={E}, top_k={top_k}")
         self.p13, self.p2 = Projection(w13, w13_s), Projection(w2, w2_s)
         self.router, self.bias = router, bias
         self.E, self.D, self.F, self.top_k = E, D, F, top_k
+        self.members, self.rank = members, rank
         # The layer's router, in VTCM all the workers share.
         self.rv = T.alloc_global((E, D), "float32", scope="global.vtcm")
         self.logit = T.alloc_fragment((1, E), "float32")
@@ -180,7 +195,8 @@ class Experts:
         self.wts = T.alloc_local((top_k,), "float32")
         self.acc = T.alloc_fragment((1, BLOCK), "float32")
         self.gate = T.alloc_fragment((1, BLOCK), "float32")
-        self.h = T.alloc_fragment((1, F), "float32")
+        # DMA moves the halves of h between the cDSPs.
+        self.h = T.alloc_fragment((1, F), "float32") if members == 1 else T.alloc_shared((1, F), "float32")
         self.hq = T.alloc_fragment((1, F), "int16")
         self.sh = T.alloc_fragment((1,), "float32")
         self.amax = T.alloc_fragment((1,), "float32")
@@ -199,9 +215,9 @@ class Experts:
         blocks. Build every one before T.annotate_layout, and run it after
         ``route``."""
         e = self.index(layer, slot)
-        F = self.F
+        F, D = self.F // self.members, self.D // self.members
         st = Stream(
-            [Phase(self.p13, e, 2 * F // BLOCK, lambda b: b % 2 * F + b // 2 * BLOCK), Phase.rows(self.p2, e, 0, self.D // BLOCK)],
+            [Phase(self.p13, e, 2 * F // BLOCK, lambda b: b % 2 * F + b // 2 * BLOCK), Phase.rows(self.p2, e, 0, D // BLOCK)],
             DEPTH,
             rings=self.rings,
         )
@@ -243,13 +259,28 @@ class Experts:
             self.top_k,
         )
 
-    def run(self, st: Stream, slot, xq, sa, part, clock=None):
+    def run(self, st: Stream, slot, xq, sa, part, clock=None, gang=None):
         """The expert of `st` (``stream``) on the int16 FFN input (xq, sa):
         w1 and w3, SwiGLU, the hidden vector to int16 with its own scale,
-        then w2, its rows times wts[slot] into part[slot, :]."""
+        then w2, its rows times wts[slot] into part[slot, :].
+
+        `gang` is (hidden, control, w) with two members: each publishes its
+        half of the hidden vector in hidden [1, >= top_k * F], at the slot's
+        place, and loads the whole one, whose maximum sets the scale."""
         p2 = self.p2
         st.prologue()
-        st.run(0, lambda b, rw, rs, k: swiglu_block(b, rw, rs, k, xq, sa, self.acc, self.D, self.gate, self.h), clock)
+        if gang is None:
+            st.run(0, lambda b, rw, rs, k: swiglu_block(b, rw, rs, k, xq, sa, self.acc, self.D, self.gate, self.h), clock)
+        else:
+            hidden, control, w = gang
+            F, half = self.F, self.F // self.members
+            st.run(
+                0,
+                lambda b, rw, rs, k: swiglu_block(b, rw, rs, k, xq, sa, self.acc, self.D, self.gate, self.h, self.rank * half),
+                clock,
+                lambda: _publish_hidden(self.h, hidden, slot * F, self.rank * half, half),
+            )
+            gather(hidden, slot * F, F, self.h, control, w, st.newer(0))
         quantize(self.h, self.hq, self.sh, self.amax, self.F)
         st.run(
             1,
