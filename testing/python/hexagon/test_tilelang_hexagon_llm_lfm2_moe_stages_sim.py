@@ -151,7 +151,9 @@ def test_decoder_in_the_simulator(moe_bundle, monkeypatch, tmp_path, options, pa
     monkeypatch.setattr(target, "hexagon_arch", lambda _: os.environ.get("HEXAGON_DSP_ARCH", "v79"))
     monkeypatch.setattr(runtime, "Session", SimSession)
     monkeypatch.setattr(SimSession, "workdir", tmp_path)
-    d = Decoder(path, max_pos=128, max_tokens=64, **options)
+    # The decode alone: the W8A8 prefill, the default since #623, needs more
+    # workers than the simulated Session runs.
+    d = Decoder(path, max_pos=128, max_tokens=64, prefill_rows=None, **options)
     try:
         assert [st.layers for st in d.stages] == parts
         run = {"stages": parts}
