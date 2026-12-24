@@ -71,7 +71,10 @@ def add_placement_arguments(parser, *, scoring=False) -> None:
         help=argparse.SUPPRESS if scoring else "Qwen3: overlap W8A8 prompt batches on domains 3,4 (strict decode)",
     )
     parser.add_argument(
-        "--tensor-parallel", action="store_true", help="Qwen3: split every layer across cDSP domains 3 and 4, on one or two process pairs"
+        "--tensor-parallel",
+        action="store_true",
+        help="Qwen3 and LFM2-MoE: split every layer across cDSP domains 3 and 4, on one or two process pairs"
+        " (LFM2-MoE prompts then run through forced decode)",
     )
 
 

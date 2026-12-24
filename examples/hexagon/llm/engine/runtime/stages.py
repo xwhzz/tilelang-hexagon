@@ -28,7 +28,7 @@ from ..kernels.qwen3 import decode_q4 as q, prefill_w8a8
 from ..model.config import Config
 from ..weights import bundle
 from ..weights.panels import TILE
-from ..weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, PROJECTIONS
+from ..weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, PROJECTIONS, projection_args
 from .placement import MAX_PAIRS, V73_BANK_LIMIT, V79_STREAMED_KV_LIMIT, Placement, normalize_placement, target_arch
 
 if TYPE_CHECKING:
@@ -869,16 +869,21 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
         return parts, plan
     message = f"no Qwen3 placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}"
     if tp and processes != "auto":
-        # Name a larger pair count only if its complete plan fits.
-        for pairs in range(processes // 2 + 1, min(c.layers, MAX_PAIRS) + 1):
-            larger = replace(placement, processes=2 * pairs, domains=(3, 4) * pairs)
-            try:
-                _plan_qwen3(c, header, max_pos, max_tokens, larger)
-            except ValueError:
-                continue
-            message += f". Use --processes {larger.processes} or --domains {','.join(map(str, larger.domains))}"
-            break
+        message += _larger_pairs(_plan_qwen3, c, header, max_pos, max_tokens, placement)
     raise ValueError(message)
+
+
+def _larger_pairs(plan, c, header, max_pos, max_tokens, placement: Placement) -> str:
+    """For a tensor-parallel request that does not fit: the options of more
+    process pairs, if their complete `plan` does."""
+    for pairs in range(placement.processes // 2 + 1, min(c.layers, MAX_PAIRS) + 1):
+        larger = replace(placement, processes=2 * pairs, domains=(3, 4) * pairs)
+        try:
+            plan(c, header, max_pos, max_tokens, larger)
+        except ValueError:
+            continue
+        return f". Use --processes {larger.processes} or --domains {','.join(map(str, larger.domains))}"
+    return ""
 
 
 def open_qwen3(
@@ -1002,6 +1007,8 @@ MOE_SCRATCH = ("hid", "queries", "codes", "expert_out")
 # as a buffer of their own: with the rest of its slices, a stage of
 # LFM2-8B-A1B would pass a buffer's 2 GiB.
 MOE_EXPERTS = ("moe.w13", "moe.w13.scale")
+# The buffer that tensor-parallel halves load through, unless a layer is larger.
+LOAD_BYTES = 32 << 20
 
 
 def _arg_nbytes(arg: tuple) -> int:
@@ -1009,19 +1016,37 @@ def _arg_nbytes(arg: tuple) -> int:
     return prod(shape) * _BITS[dtype] // 8
 
 
-def lfm2_moe_stage_bytes(c: Config, header: dict, max_pos: int, layers: range) -> int:
+# The rows of each projection, in the ranges that gang members halve.
+def _moe_rows(c: Config) -> dict:
+    D, F, KV = c.dim, c.moe.ff, c.kv_heads * c.head_dim
+    return {
+        "conv.in_proj": (D, D, D),
+        "attn.qkv": (D, KV, KV),
+        "out_proj": (D,),
+        "ffn.w13": (c.ff, c.ff),
+        "ffn.w2": (D,),
+        "moe.w13": (F, F),
+        "moe.w2": (D,),
+    }
+
+
+def lfm2_moe_stage_bytes(c: Config, header: dict, max_pos: int, layers: range, members: int = 1) -> int:
     """The bytes a stage of LFM2-MoE's `layers` maps that grow with the model
     and the context: its slices of the stacks (decode_moe_q4.stage_ranges),
     the embedding in the first stage, the head and its logits in the last,
-    and its fp32 KV cache and the RoPE tables where it attends."""
-    total = sum(bundle.part_nbytes(header, name, count) for name, (_, count) in moe.stage_ranges(c, layers).items() if count)
+    and its fp32 KV cache and the RoPE tables where it attends. Each of two
+    `members` maps half of the projections, the embedding, the head and the KV."""
+    parts = {name: bundle.part_nbytes(header, name, count) for name, (_, count) in moe.stage_ranges(c, layers).items() if count}
+    split = projection_args(moe.PROJECTIONS)
+    total = sum(n // members if name in split else n for name, n in parts.items())
     if layers.start == 0:
-        total += sum(bundle.part_nbytes(header, k) for k in ("embed", "embed.scale"))
+        total += sum(bundle.part_nbytes(header, k) for k in ("embed", "embed.scale")) // members
     if layers.stop == c.layers:
-        total += sum(bundle.part_nbytes(header, k) for k in ("head", "head.scale", "final_norm")) + c.vocab * 4
+        total += sum(bundle.part_nbytes(header, k) for k in ("head", "head.scale")) // members
+        total += bundle.part_nbytes(header, "final_norm") + c.vocab * 4
     attention = sum(map(c.is_attention, layers))
     if attention:
-        total += 2 * attention * c.kv_heads * max_pos * c.head_dim * 4 + 2 * max_pos * c.head_dim // 2 * 4
+        total += 2 * attention * c.kv_heads // members * max_pos * c.head_dim * 4 + 2 * max_pos * c.head_dim // 2 * 4
     return total
 
 
@@ -1140,8 +1165,135 @@ def _lfm2_moe_buffers(
     return plan
 
 
+def _load_buffer_bytes(c: Config, header: dict) -> int:
+    """The size of the buffer that the gangs' halves load through: at least
+    one layer's K-slice of every projection."""
+    planes = [t["nbytes"] // prod(t["shape"][:2]) for name, t in header["tensors"].items() if name in projection_args(_moe_rows(c))]
+    return max(LOAD_BYTES, *planes)
+
+
+def _lfm2_moe_gang_buffers(c: Config, header: dict, max_pos: int, max_tokens: int, stages: list[Stage], *, arch: str) -> BufferPlan:
+    """Tensor parallel (decode_moe_q4.GANG_ARGS). A process holds its half of
+    its pair's projections and experts (_load_halves), KV and conv state. The
+    two ranks share the router, norms and conv taps. All processes map the
+    residual, the exchanges and the tokens, the last pair the head's outputs."""
+    from tilelang.hexagon.runtime.session import Session
+
+    plan = BufferPlan.for_target(len(stages), arch, gang=True)
+    pairs = gangs(stages)
+    plan.add_generation(pairs[-1][0].process)
+    shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
+    split = projection_args(moe.PROJECTIONS)
+
+    @cache
+    def tables():
+        return lfm_rope_tables(c, max_pos)
+
+    attends = [st.process for st in stages if any(map(c.is_attention, st.layers))]
+    if attends:
+        for j, key in enumerate(("cos", "sin")):
+            plan.add(key, max_pos * c.head_dim // 2 * 4, attends, lambda buf, path, device, j=j: buf.write(tables()[j]))
+    conv_bytes = 0
+    for pair in pairs:
+        layers, procs = pair[0].layers, [st.process for st in pair]
+        args = moe.stage_shapes(c, shapes, layers, max_pos, max_tokens, tensor_parallel=True)
+        size = {k: _arg_nbytes(a) for k, a in args.items()}
+        ranges = moe.stage_ranges(c, layers)
+
+        def tensor(name, start=0, count=None, *, key=pair[0].index, size=size):
+            def fill(buf, path, device_path):
+                bundle.load_part(buf, path, header, name, start, count, device_path)
+
+            return (key, name), size[name], fill
+
+        common = [tensor(name, *ranges[name]) for name in moe.STACKS if name not in split and ranges[name][1]]
+        if pair[0].last:
+            common.append(tensor("final_norm"))
+            for key in ("logits", "scores", "sampling", "cand"):
+                plan.add(key, size[key], procs)
+        plan.pack((pair[0].index, "common"), common, procs)
+        for st in pair:
+            i, own = st.index, [st.process]
+            halves = [name for name in split if ranges[name][1]]
+            for key, names in (("experts", MOE_EXPERTS), ("weights", [n for n in halves if n not in MOE_EXPERTS])):
+                parts = [((i, name), size[name], None) for name in names if name in halves]
+                if parts:
+                    plan.pack((i, key), parts, own)
+            for name, present in (("embed", st.first), ("head", st.last)):
+                if present:
+                    plan.pack((i, name + "_rows"), [_shard(header, st, name + s, (c.vocab,)) for s in ("", ".scale")], own)
+            local = ["conv_state", "part"]
+            if st.process in attends:
+                for key in ("kv_k", "kv_v"):
+                    plan.add((i, key), size[key], own)
+            else:
+                local += ["kv_k", "kv_v", "cos", "sin"]
+            local += [name for name in moe.STACKS if not ranges[name][1]]
+            if not st.first:
+                local += ["embed", "embed.scale"]
+            if not st.last:
+                local += ["head", "head.scale", "final_norm", "logits", "scores", "sampling", "cand"]
+            plan.pack((i, "scratch"), [((i, k), size[k], None) for k in local], own)
+            if ranges["conv"][1]:
+                conv_bytes += size["conv_state"]
+    # One stage per pair and the control stage of a token stream.
+    plan.add("control", Session.control_bytes(len(pairs) + 1))
+    for key in ("tokens", "x", "mix", "ff"):
+        plan.add(key, size[key])
+    # The load buffer is freed before the first chat checkpoint, which copies
+    # every conv state to process 0.
+    plan.temporary[0] = max(conv_bytes, _load_buffer_bytes(c, header))
+    return plan
+
+
+def _load_halves(session: Session, c: Config, header: dict, stages: list[Stage], bufs: dict, path: str, device_path: str | None):
+    """Load each rank's half of every row range of its pair's projections.
+
+    An expert's halves are small and interleaved: LFM2-8B-A1B has over ten
+    thousand. One request loads many layers' or experts' rows into a buffer
+    on process 0, and one more copies all their halves to both ranks."""
+    from tilelang.hexagon.runtime.sequence import MAX_OPERATIONS
+    from tilelang.hexagon.runtime.session import Copy
+
+    rows = _moe_rows(c)
+    whole = session.buffer(_load_buffer_bytes(c, header), [0])
+    for pair in gangs(stages):
+        ranges = moe.stage_ranges(c, pair[0].layers)
+        for name in projection_args(moe.PROJECTIONS):
+            start, count = ranges[name]
+            if not count:
+                continue
+            t, spans = header["tensors"][name], rows[name.removesuffix(".scale")]
+            slices = t["shape"][1]
+            plane = t["nbytes"] // (t["shape"][0] * slices)
+            row = plane // sum(spans)
+            batch = min(whole.nbytes // plane, MAX_OPERATIONS // (2 * len(spans)))
+            for first in range(0, count * slices, batch):
+                n = min(batch, count * slices - first)
+                bundle.load_bytes(whole, path, header, name, (start * slices + first) * plane, n * plane, device_path)
+                copies = []
+                for p in range(n):
+                    src, dst = p * plane, (first + p) * plane // 2
+                    for span in spans:
+                        half = span // 2 * row
+                        copies += [Copy(whole, bufs[st.index, name], half, src + st.rank * half, dst) for st in pair]
+                        src, dst = src + 2 * half, dst + half
+                session.run_sequence(copies)
+    whole.free()
+
+
 def plan_lfm2_moe(
-    c: Config, header: dict, max_pos: int, processes, max_tokens: int, *, target=None, streamed=False, domains=None, prefill_rows=None
+    c: Config,
+    header: dict,
+    max_pos: int,
+    processes,
+    max_tokens: int,
+    *,
+    target=None,
+    streamed=False,
+    domains=None,
+    tensor_parallel=False,
+    prefill_rows=None,
 ):
     """LFM2-MoE's stages and buffers, chosen before any Session.
 
@@ -1150,7 +1302,8 @@ def plan_lfm2_moe(
     least. Streamed weights take the fewest stages from three, of equal
     layer counts, whose largest pair of consecutive stages fits beside the
     resident KV, endpoints and scratch. `prefill_rows` adds the W8A8
-    prefill's buffers ("auto": the adaptive kernel's 1024 rows).
+    prefill's buffers ("auto": the adaptive kernel's 1024 rows). Tensor
+    parallel takes the fewest process pairs that fit, cut alike.
     """
     placement = normalize_placement(
         c,
@@ -1160,6 +1313,7 @@ def plan_lfm2_moe(
         processes,
         domains=domains,
         streamed=streamed,
+        tensor_parallel=tensor_parallel,
         prefill_rows=prefill_rows,
         offline=True,
         target=target,
@@ -1172,15 +1326,19 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
 
     _validate_lfm2_moe(c, header)
     processes, domains, streamed = placement.processes, placement.domains, placement.streamed
+    members = 2 if placement.tensor_parallel else 1
 
     # An adaptive prefill's kernel takes 1024-row batches.
     rows = 1024 if placement.adaptive else placement.rows
 
     def plan(parts):
-        stages = _stages(parts, streamed)
-        buffers = _lfm2_moe_buffers(
-            c, header, max_pos, max_tokens, stages, streamed, arch=placement.arch, rows=rows, profile=_moe_profile(placement)
-        )
+        stages = _gang_stages(parts) if placement.tensor_parallel else _stages(parts, streamed)
+        if placement.tensor_parallel:
+            buffers = _lfm2_moe_gang_buffers(c, header, max_pos, max_tokens, stages, arch=placement.arch)
+        else:
+            buffers = _lfm2_moe_buffers(
+                c, header, max_pos, max_tokens, stages, streamed, arch=placement.arch, rows=rows, profile=_moe_profile(placement)
+            )
         buffers.check()
         return stages, buffers
 
@@ -1194,9 +1352,10 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
             except ValueError as error:
                 failure = str(error)
     else:
-        limit = Session.MAX_PROCESSES * (len(set(domains)) if domains else 1)
-        cost = cache(partial(lfm2_moe_stage_bytes, c, header, max_pos))
-        for count in range(1, min(c.layers, limit) + 1) if processes == "auto" else [processes]:
+        # The most stages: of a process each, or of a pair.
+        limit = MAX_PAIRS if placement.tensor_parallel else Session.MAX_PROCESSES * (len(set(domains)) if domains else 1)
+        cost = cache(partial(lfm2_moe_stage_bytes, c, header, max_pos, members=members))
+        for count in range(1, min(c.layers, limit) + 1) if processes == "auto" else [processes // members]:
             empty = BufferPlan.for_target(count, placement.arch)
             cuts = ([range(a, b) for a, b in pairwise((0, *cut, c.layers))] for cut in combinations(range(1, c.layers), count - 1))
             # Report why the best cut of the most processes tried fails.
@@ -1215,7 +1374,10 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
                     return plan(parts)
                 except ValueError as error:
                     failure = failure or str(error)
-    raise ValueError(f"no LFM2-MoE placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}")
+    message = f"no LFM2-MoE placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}"
+    if placement.tensor_parallel and processes != "auto":
+        message += _larger_pairs(_plan_lfm2_moe, c, header, max_pos, max_tokens, placement)
+    raise ValueError(message)
 
 
 def _moe_profile(placement: Placement) -> tuple | None:
@@ -1276,7 +1438,7 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
         key = (st.first, st.last, tuple((c.is_attention(i), c.is_moe_layer(i)) for i in st.layers))
         if key not in indices:
             indices[key] = len(kernels)
-            kernels.append((moe.make_decode(c, shapes, max_pos, max_tokens, st.layers), []))
+            kernels.append((moe.make_decode(c, shapes, max_pos, max_tokens, st.layers, tensor_parallel=placement.tensor_parallel), []))
         st.kernel = indices[key]
     lowered = lower_kernels(kernels, target)
     if placement.rows:
@@ -1290,12 +1452,17 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
         lowered += prefills
     lowered += lower_kernels([(make_control(max_tokens), [])], target)
     options = {"streamed_budget": plan.streamed_budget} if placement.streamed else {}
-    session = Session.of_lowered(lowered, dsp_arch=hexagon_arch(target), processes=plan.processes, domains=placement.domains, **options)
+    domains = placement.domains
+    if placement.tensor_parallel:
+        domains = domains[:2] * len(gangs(stages))
+    session = Session.of_lowered(lowered, dsp_arch=hexagon_arch(target), processes=plan.processes, domains=domains, **options)
     try:
         required = max(NW, placement.workers or 0)
         if min(session.worker_capacities) < required:
             raise ValueError(f"LFM2-MoE needs {required} workers on every process, for its decode and its prefill (--workers)")
         bufs = plan.allocate(session, path, device_path)
+        if placement.tensor_parallel:
+            _load_halves(session, c, header, stages, bufs, path, device_path)
         _bind_lfm2_moe(session, stages, bufs, prefill=(c, shapes, placement.rows, max_pos, max_tokens) if placement.rows else None)
     except BaseException:
         session.close()
@@ -1305,7 +1472,7 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
 
 def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill=None):
     """Each stage's arguments by name: its own buffer where it has one, else
-    the shared one, and with `prefill` (c, shapes, rows, max_pos,
+    its pair's, else the shared one, and with `prefill` (c, shapes, rows, max_pos,
     max_tokens), its prefill's, the scratch a view of its process's, and the
     stage's phase profile if the plan has one. Each must be its kernel
     parameter's size exactly."""
@@ -1319,13 +1486,21 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
 
     for st in stages:
 
-        def arg(key, i=st.index):
-            return bufs[i, key] if (i, key) in bufs else bufs[key]
+        def arg(key, st=st):
+            # A pair's common buffers go by its rank zero.
+            for k in ((st.index, key), (st.index - (st.rank or 0), key)):
+                if k in bufs:
+                    return bufs[k]
+            return bufs[key]
 
-        st.decode = [arg(k) for k in moe.BUFFER_ARGS]
+        names = moe.BUFFER_ARGS if st.rank is None else moe.GANG_ARGS
+        st.decode = [arg(k) for k in names]
         st.kv = [arg("kv_k"), arg("kv_v")]
         st.conv_state = arg("conv_state")
-        check(st, st.kernel, moe.BUFFER_ARGS, st.decode)
+        check(st, st.kernel, names, st.decode)
+        if st.rank is not None:
+            st.control = bufs["control"]
+            st.decode.append(st.rank)
         if prefill:
             c, shapes, rows, max_pos, max_tokens = prefill
             a = moe_prefill.prefill_shapes(c, shapes, st.layers, rows, max_pos, max_tokens)

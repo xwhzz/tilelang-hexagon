@@ -130,19 +130,26 @@ def _pair_processes(c, processes, domains, streamed, stream_flag):
     return count, chosen
 
 
-def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, w8a8):
+def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, prefill_workers, w8a8, profile_prefill, profile_decode):
     """Reject what LFM2-MoE's stages cannot run yet. Return its prefill rows:
     W8A8 by default; --no-w8a8 or --prefill-rows none run prompts through
-    forced decode."""
-    if tensor_parallel:
-        raise ValueError("LFM2-MoE does not support --tensor-parallel yet. Use --domains 3,4 to split its layers across both cDSPs")
+    forced decode, as tensor parallel always does."""
     if overlap:
         raise ValueError("LFM2-MoE does not overlap prefill batches yet. Use --domains 3,4 without --overlap")
     if streamed_kv:
         raise ValueError("LFM2-MoE keeps its KV resident. Use --streamed to stream its weights")
+    if profile_decode:
+        raise ValueError("--profile-decode reports only Qwen3's phases, not LFM2-MoE's")
     if w8a8 is False:
         if prefill_rows not in ("auto", None):
             raise ValueError(f"--no-w8a8 uses forced decode on LFM2-MoE and conflicts with --prefill-rows {prefill_rows}")
+        return None
+    if tensor_parallel:
+        if w8a8 or prefill_rows not in ("auto", None) or prefill_workers is not None or profile_prefill:
+            raise ValueError(
+                "LFM2-MoE has no W8A8 prefill with --tensor-parallel yet: prompts run through forced decode. "
+                "Remove --w8a8, --workers, --profile-prefill and any --prefill-rows count, or use --domains 3,4 without --tensor-parallel"
+            )
         return None
     return prefill_rows
 
@@ -202,12 +209,15 @@ def normalize_placement(
             overlap=overlap,
             tensor_parallel=tensor_parallel,
             prefill_rows=prefill_rows,
+            prefill_workers=prefill_workers,
             w8a8=w8a8,
+            profile_prefill=profile_prefill,
+            profile_decode=profile_decode,
         )
     elif not qwen3:
         if streamed or domains is not None or tensor_parallel or overlap:
             raise ValueError(
-                "--streamed, --streamed-kv, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4. LFM2-MoE takes --streamed and --domains"
+                "--streamed, --streamed-kv, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4. LFM2-MoE takes --streamed, --domains and --tensor-parallel"
             )
         if not fp16 and processes not in ("auto", 1):
             raise ValueError(f"LFM2 Q4 supports --processes auto or 1, got {processes}")

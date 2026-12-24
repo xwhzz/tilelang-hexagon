@@ -24,7 +24,8 @@ bundle runs over as many DSP processes as its context needs (`--processes
 auto`), its layers split among them (stages.plan_stages). LFM2-MoE prefills
 with its W8A8 kernel on the layer split (`--processes`, `--domains`) or
 `--streamed`, in 512-row batches, or 1024-row batches for ppN of 1024 or
-more; `--prefill-rows none` runs the prompt through forced decode.
+more; `--prefill-rows none` and `--tensor-parallel` run the prompt through
+forced decode.
 """
 
 import argparse
