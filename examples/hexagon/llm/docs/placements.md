@@ -21,7 +21,7 @@ in sequence, or two processes can run one stage together.
 | LFM2-MoE layer split, one cDSP | `--processes auto` or a fixed count | One resident process per layer range |
 | LFM2-MoE streamed weights, one cDSP | `--streamed` | One process, several stages, resident KV |
 | LFM2-MoE layer split, both cDSPs | `--domains 3,4` | Two resident stages in strict order |
-| LFM2-MoE tensor parallel, both cDSPs | `--tensor-parallel` | Split every layer across two ranks, on one or two process pairs; prompts run through forced decode |
+| LFM2-MoE tensor parallel, both cDSPs | `--tensor-parallel` | Split every layer across two ranks, on one or two process pairs |
 
 The phone uses domain 3. The SA8650 Linux board has cDSP0 (domain 3)
 and cDSP1 (domain 4). For Qwen3 and LFM2-MoE, `--domains` lists one ID
@@ -92,9 +92,9 @@ second pair reads.
   `--domains 3,4` and `--domains 3,4,3,4`.
 - Two pairs are the limit. A probe with four processes on each cDSP hung
   both cDSPs.
-- LFM2-MoE also halves each expert and the conv state. It has
-  [no batched prefill](lfm2_moe.md#tensor-parallel-decode) on this
-  placement yet.
+- LFM2-MoE also halves each expert and the conv state, in its
+  [decode](lfm2_moe.md#tensor-parallel-decode) and its
+  [prefill](lfm2_moe.md#tensor-parallel-prefill).
 
 Overlapped prefill requires two resident processes on domains 3 and 4.
 It cannot be combined with tensor parallelism, nor either of them with
