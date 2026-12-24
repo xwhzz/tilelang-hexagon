@@ -330,8 +330,9 @@ layer's FFN groups the batch's rows by expert:
    routes each row with the decode's macro (the accurate HVX sigmoid, the
    top 4 with ties to the lower expert, the weights divided exactly) and
    quantizes the rows to int8 codes, which go to DDR, with a scale a row.
-2. **Routing table.** Worker 0 sorts the routes by expert: each expert's
-   count and offset, its rows' tokens and weights in token order, and the
+2. **Routing table.** The workers sort the routes by expert, each the rows
+   it routed, from each group of 8 rows' counts: each expert's count and
+   offset, its rows' tokens and weights in token order, and the
    row of each token's k-th expert.
 3. **Experts.** For each expert with rows, the workers gather the rows'
    codes from DDR by DMA, eight a wave, into the packed activations. They

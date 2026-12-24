@@ -20,9 +20,9 @@ layer's FFN groups the batch's rows by expert:
   from the layer's router in VTCM and routes it, eight rows at a time, with
   the decode's macros (common/moe.py), and quantizes it, the codes to DDR
   (``codes``);
-- one worker builds the routing table, a counting sort of the routes: each
+- the workers build the routing table, a counting sort of the routes: each
   expert's count and offset, its rows' tokens and weights, and the slot of
-  each token's k-th expert;
+  each token's k-th expert, each worker the rows it routed;
 - each expert with rows gathers them from ``codes`` by DMA, eight a wave,
   and runs the dense FFN's panel loops over them: w1 and w3, SwiGLU, the
   hidden rows quantized with the routing weight folded into their scale,
@@ -175,9 +175,10 @@ def profile_shape(c: Config, layers: range, tb: int, max_tokens: int, workers: i
 
 def routing_state(tb: int, E: int, D: int, top_k: int) -> SimpleNamespace:
     """The routing state of a batch of tb rows, in a kernel body: the layer's
-    router (rv) and the rows' scales (sa), routes (sel, wts) and routing
-    table (offsets, toks, tw, pos) in the VTCM that every worker reads, and
-    a worker's routing fragments."""
+    router (rv) and the rows' scales (sa), routes (sel, wts), each group of
+    ROUTE_ROWS rows' counts of routes by expert (groups) and routing table
+    (offsets, toks, tw, pos) in the VTCM that every worker reads, and a
+    worker's routing fragments."""
     return SimpleNamespace(
         rv=T.alloc_global((E, D), "float32", scope="global.vtcm"),
         sa=T.alloc_global((tb,), "float32", scope="global.vtcm"),
@@ -187,6 +188,7 @@ def routing_state(tb: int, E: int, D: int, top_k: int) -> SimpleNamespace:
         toks=T.alloc_global((tb * top_k,), "int32", scope="global.vtcm"),
         tw=T.alloc_global((tb * top_k,), "float32", scope="global.vtcm"),
         offsets=T.alloc_global((E + 1,), "int32", scope="global.vtcm"),
+        groups=T.alloc_global((tb // ROUTE_ROWS, E), "int32", scope="global.vtcm"),
         s=T.alloc_fragment((1, E), "float32"),
         score=T.alloc_fragment((1, E), "float32"),
         idx=T.alloc_fragment((1, E), "float32"),
@@ -326,6 +328,7 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
             for k in T.unroll(top_k):
                 rt.sel[row + r, k] = rt.sel_r[k]
                 rt.wts[row + r, k] = rt.wts_r[k]
+        count_routes(rt, row // nrows, valid)
         finish(bf, 0, ROUTES)
         start(bf, 0)
         T.reduce_absmax(rows, stats, dim=1)
@@ -344,31 +347,63 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
 
 
 @T.macro
-def route_table(rt, valid, E: int, top_k: int):
-    """The routing table of the batch's routes: each expert's count and the
-    offset of its rows, which are in token order; the token (toks) and the
-    weight (tw) of each row; and the row of each token's k-th expert (pos)."""
-    cnt = T.alloc_local((E,), "int32")
-    fill = T.alloc_local((E,), "int32")
+def count_routes(rt, g, valid):
+    """rt.groups[g, e]: how many routes of row group g's valid rows go to
+    expert e, for the routing table."""
+    E = int(rt.groups.shape[1])
+    counts = T.alloc_local((E,), "int32")
+    for e in T.vectorized(E):
+        counts[e] = 0
+    for r in T.serial(ROUTE_ROWS):
+        if g * ROUTE_ROWS + r < valid:
+            for k in T.unroll(int(rt.sel.shape[1])):
+                e = _clamp(rt.sel[g * ROUTE_ROWS + r, k], E - 1)
+                counts[e] = counts[e] + 1
+    for e in T.vectorized(E):
+        rt.groups[g, e] = counts[e]
+
+
+@T.macro
+def route_table(rt, valid, worker, nw: int):
+    """The routing table of the batch's routes (count_routes' groups), the
+    workers sharing it: each expert's count and the offset of its rows,
+    which are in token order; the token (toks) and the weight (tw) of each
+    row; and the row of each token's k-th expert (pos). Each worker places
+    the rows of the groups it routed, g = worker + i * nw, each expert's
+    from its offset plus the earlier groups' counts."""
+    E = int(rt.groups.shape[1])
+    top_k = int(rt.sel.shape[1])
     last = int(rt.toks.shape[0]) - 1
+    groups = T.ceildiv(valid, ROUTE_ROWS)
+    begin = T.alloc_local((E + 1,), "int32")
+    fill = T.alloc_local((E,), "int32")
+    for e in T.vectorized(E):
+        fill[e] = 0
+    for g in T.serial(groups):
+        for e in T.vectorized(E):
+            fill[e] = fill[e] + rt.groups[g, e]
+    begin[0] = 0
     for e in T.serial(E):
-        cnt[e] = 0
-    for t in T.serial(valid):
-        for k in T.serial(top_k):
-            e = _clamp(rt.sel[t, k], E - 1)
-            cnt[e] = cnt[e] + 1
-    rt.offsets[0] = 0
-    for e in T.serial(E):
-        fill[e] = rt.offsets[e]
-        rt.offsets[e + 1] = rt.offsets[e] + cnt[e]
-    for t in T.serial(valid):
-        for k in T.serial(top_k):
-            e = _clamp(rt.sel[t, k], E - 1)
-            p = T.min(fill[e], last)
-            rt.toks[p] = t
-            rt.tw[p] = rt.wts[t, k]
-            rt.pos[t, k] = p
-            fill[e] = fill[e] + 1
+        begin[e + 1] = begin[e] + fill[e]
+        fill[e] = begin[e]
+    if worker == 0:
+        for e in T.serial(E + 1):
+            rt.offsets[e] = begin[e]
+    for g in T.serial(groups):
+        if g % nw == worker:
+            for r in T.serial(ROUTE_ROWS):
+                t = g * ROUTE_ROWS + r
+                if t < valid:
+                    for k in T.serial(top_k):
+                        e = _clamp(rt.sel[t, k], E - 1)
+                        p = T.min(fill[e], last)
+                        rt.toks[p] = t
+                        rt.tw[p] = rt.wts[t, k]
+                        rt.pos[t, k] = p
+                        fill[e] = fill[e] + 1
+        else:
+            for e in T.vectorized(E):
+                fill[e] = fill[e] + rt.groups[g, e]
 
 
 @T.macro
@@ -816,8 +851,7 @@ def make_prefill(
                     mi = _clamp(layer - Ld, Lm - 1)
                     norm_route(bf, rt, ffn_norm, layer, bias, mi, valid, D, workers)
                     boundary(bf, times, batch, layer, phase["norm and route"])
-                    if w == 0:
-                        route_table(rt, valid, E, top_k)
+                    route_table(rt, valid, w, workers)
                     meet(bf, times, batch, layer, phase["routing table"])
                     # Every worker meets at every barrier, whatever an
                     # expert's count: the grid's control flow must not

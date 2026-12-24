@@ -192,7 +192,8 @@ def test_norm_route_pass(arch, tmp_path):
 def test_routing_table(arch, tmp_path):
     """The counting sort of the valid rows' routes: each expert's rows in token
     order, their weights, and each (row, k)'s place; routes past valid count
-    for nothing."""
+    for nothing. Each group's counts (count_routes), then each worker's
+    share of the table, as the routing pass and the table phase build them."""
     tb = 64
 
     @T.prim_func
@@ -209,7 +210,10 @@ def test_routing_table(arch, tmp_path):
             rt = pk.routing_state(tb, E, 64, K)
             T.copy(sel, rt.sel)
             T.copy(wts, rt.wts)
-            pk.route_table(rt, valid, E, K)
+            for g in T.serial(tb // pk.ROUTE_ROWS):
+                pk.count_routes(rt, g, valid)
+            for w in list(range(WORKERS)):
+                pk.route_table(rt, valid, w, WORKERS)
             T.copy(rt.offsets, offsets)
             T.copy(rt.toks, toks)
             T.copy(rt.tw, tw)
