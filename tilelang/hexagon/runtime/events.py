@@ -1,8 +1,6 @@
 """Dynamic pipeline service in the generated Hexagon Session agent."""
 
 AGENT = r"""
-#include <sched.h>
-
 static int service_sleep;
 static int service_cpu = -2;  // -2 pending discovery, -1 unpinned
 
@@ -62,10 +60,22 @@ static void pin_service(void) {
 #endif
 }
 
+// Wait 20 us between polls. While a kernel runs, spin in user space: periodic
+// CPU wakeups slow memory-bound DSP kernels on v79, and back-to-back
+// sched_yield() calls slow them on SA8650.
 static void service_idle(int running) {
-  // Periodic CPU wakeups slow memory-bound DSP kernels on v79.
-  if (running && !service_sleep) sched_yield();
-  else nanosleep(&(const struct timespec){0, 20000}, NULL);
+  if (!running || service_sleep) {
+    nanosleep(&(const struct timespec){0, 20000}, NULL);
+    return;
+  }
+  struct timespec start, now;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  do {
+#ifdef __aarch64__
+    for (int i = 0; i < 16; ++i) __asm__ volatile("yield" ::: "memory");
+#endif
+    clock_gettime(CLOCK_MONOTONIC, &now);
+  } while ((now.tv_sec - start.tv_sec) * 1000000000LL + now.tv_nsec - start.tv_nsec < 20000);
 }
 
 // Keep a single bounded frame across partial writes. A slow receiver must

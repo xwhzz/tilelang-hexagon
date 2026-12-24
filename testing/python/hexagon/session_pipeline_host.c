@@ -189,20 +189,18 @@ static AEEResult tl_session_x_stages(remote_handle64 h, const int32_t *schedule,
   return injected[p];
 }
 
-static int sleeps, yields;
+static int sleeps;
 static int count_sleep(const struct timespec *delay, struct timespec *rem) {
   assert(delay->tv_sec == 0 && delay->tv_nsec == 20000);
   ++sleeps;
   return nanosleep(delay, rem);
 }
 #define nanosleep count_sleep
-#define sched_yield() (++yields, sched_yield())
 #define malloc counted_malloc
 #define calloc counted_calloc
 #define free counted_free
 #define recv(...) (errno = EAGAIN, -1)
 // GENERATED_PIPELINE_LAUNCH
-#undef sched_yield
 #undef nanosleep
 static int serve_pipeline(int cli, unsigned char op) {
   // GENERATED_PIPELINE_HANDLER
@@ -436,10 +434,16 @@ int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "poll")) {
     int sleep = !strcmp(argv[2], "sleep");
     assert((service_cpu == -1) == !!strcmp(argv[2], "default"));
-    service_idle(1);
-    assert(sleeps == sleep && yields == !sleep);
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    service_idle(1); // Waits 20 us, in the kernel only in sleep mode.
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    assert((end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec -
+               start.tv_nsec >=
+           20000);
+    assert(sleeps == sleep);
     service_idle(0); // A blocked final drain still backs off.
-    assert(sleeps == sleep + 1 && yields == !sleep);
+    assert(sleeps == sleep + 1);
     return 0;
   }
 #ifdef __linux__
