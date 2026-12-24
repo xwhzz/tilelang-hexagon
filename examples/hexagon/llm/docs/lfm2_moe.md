@@ -10,7 +10,8 @@ decode kernels' arithmetic. On the device, `generate.py`, `bench.py` and
 two processes of the phone's cDSP, on both cDSPs of the SA8650 board, or
 on one process with streamed weights ([placements](#placements)). Prompts
 run through its [W8A8 prefill](#prefill-kernel), a batch of rows a
-pipeline step through the same stages. `convert.py` rejects the model: its
+pipeline step through the same stages, except with
+[tensor parallelism](#tensor-parallel-decode). `convert.py` rejects the model: its
 device kernels need the Q4 bundle.
 
 ## Model
@@ -149,6 +150,7 @@ routes only choose which of them a worker reads.
 |---|---|---|---|
 | Layer split, one cDSP | `--processes auto` (the default) or `--processes 2` | layers 0–12 and 13–23, a process each | 2.30 and 2.23 GiB |
 | Layer split, both SA8650 cDSPs | `--domains 3,4` | the same, one on each cDSP | 2.30 and 2.23 GiB |
+| Tensor parallel, both SA8650 cDSPs | `--tensor-parallel` | all 24 layers, half of each on either cDSP | 2.24 and 2.21 GiB |
 | Streamed weights, one process | `--streamed` | three stages of eight layers | 3.32 GiB at most, 2.91 GiB of it streamed |
 
 - **Layer split.** `--processes auto` takes the fewest processes that fit,
@@ -166,7 +168,9 @@ routes only choose which of them a worker reads.
   resident; `--streamed-kv` is Qwen3's. On the board, prefer `--domains
   3,4`: [releasing streamed mappings](placements.md#mapping-budgets) is slow
   there.
-- `--tensor-parallel` and `--overlap` do not run LFM2-MoE yet.
+- **Tensor parallel.** `--tensor-parallel` runs every layer on both cDSPs
+  at once, [described below](#tensor-parallel-decode).
+- `--overlap` does not run LFM2-MoE yet.
 
 The planner checks each placement's mappings, the [per-target
 budgets](placements.md#mapping-budgets) and the 2 GiB limit of a buffer
@@ -189,15 +193,19 @@ planner rejects, with the prefill and with prompts through forced decode
 | Phone, streamed weights (24 stages at the limit) | 137216 | 137344 | 139904 | 139968 |
 | Board, layer split on `--domains 3,4` or `3,3` | 106752 | 106880 | 112192 | 112256 |
 | Board, streamed weights (24 stages at the limit) | 121344 | 121472 | 124096 | 124160 |
+| Board, tensor parallel, one process pair | | | 111808 | 111872 |
 
-So the phone's layer split covers the model's 128K context. Streamed
+So the phone's layer split covers the model's 128K context, and so do two
+tensor-parallel process pairs on the board. Streamed
 weights take more stages as the resident KV grows: three at 4096 positions,
 four at 32K on the phone, and 24, a layer each, at the limit.
 
 Each stage is a kernel of its own, since a stage unrolls its layers;
 stages of the same layer kinds in the same order share one. The first run
 of a placement lowers and builds its kernels: for the 8B, about a minute to
-lower and two to four minutes to build each. Later runs reuse them.
+lower and two to four minutes to build each. Later runs reuse them. One
+tensor-parallel pair's kernel holds all 24 layers: about two and a half
+minutes to lower and six to build.
 
 ## Phone commands (Android, v79)
 
@@ -236,6 +244,9 @@ Set `H` and `MODEL` as above and `D` to the bundle's path on the board.
     # Layer split across both cDSPs, in strict turns
     python bench.py "$H" "$D" --domains 3,4 --pp 0 --tg 128
     python bench.py "$H" "$D" --domains 3,4 --pp 512,1024 --tg 0
+
+    # Tensor parallel: every layer on both cDSPs
+    python bench.py "$H" "$D" --tensor-parallel --pp 0 --tg 128
 
     python generate.py "$H" "$D" "$MODEL" --domains 3,4 --show-ids --max-new 32 \
         --prompt "Explain why the sky looks blue during the day in two short paragraphs."
@@ -300,6 +311,48 @@ In hexagon-sim, on a small model with every kind of layer
 (`tiny_lfm2_moe_decode`), in one, two or three stages, the kernels take the
 reference's routes and greedy tokens, with logits within 2.1e-4 of
 `BundleModel`'s.
+
+## Tensor-parallel decode
+
+`--tensor-parallel` splits every layer over the board's two cDSPs, on one
+process pair, or on two that also split the layers, by
+[Qwen3's rules](placements.md#both-cdsps-on-the-board). It gives the layer
+split's tokens, logits, scores, KV and conv state bit for bit. Each rank of
+a pair has:
+
+- half the output rows of every row range of each projection: a rank's
+  `conv.in_proj` has half of each of its three ranges, `ffn.w13` and
+  `moe.w13` half of w1 and half of w3;
+- half the KV heads with their query groups, and its own channels of the
+  conv state;
+- half the vocabulary of the embedding and the head.
+
+Both ranks read one copy of the router, the biases, the norms and the conv
+taps. Each worker of either rank owns an eighth of the rows, and the two
+workers of the same number run the same expert, half its rows each.
+
+The ranks exchange vectors by DMA and meet at four gang barriers a layer:
+
+| exchange | buffer | then |
+|---|---|---|
+| the operator's output | `mix` | `out_proj` |
+| the residual after `out_proj` | `x` | both ranks route the same bits |
+| the FFN's hidden units, the 4 experts' one after another | `ff` | the int16 scale from the whole vector, and w2 |
+| the residual after the FFN | `x` | the next layer |
+
+A buffer is written again only after another exchange, by when the peer has
+read it. The first pair adds one barrier for the token's embedding, the
+last pair one for the logits. The last exchange of the first pair leaves
+the residual in `x`, which the second pair reads.
+
+A rank's halves are not contiguous in the bundle: the 8B has 11,264 row
+ranges in its experts alone. The Decoder loads whole experts into a buffer on
+process 0, a batch at a time, and one request copies the batch's halves to
+both ranks. The bundle's format does not change.
+
+- Prompts run through forced decode. `--w8a8` and `--prefill-rows` with a
+  count are rejected.
+- `--streamed`, `--overlap` and `--profile-decode` cannot be combined with it.
 
 ## Prefill kernel
 
