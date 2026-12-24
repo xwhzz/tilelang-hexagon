@@ -29,7 +29,7 @@ from engine.kernels.common.w8a8 import ATT, R  # noqa: E402
 from engine.kernels.lfm.prefill_w8a8 import DOWN_ROWS, GATE_ROWS, gate_scales, quantize_down, write_gate_chunk  # noqa: E402
 from engine.weights import moe  # noqa: E402
 from engine.weights.evaluate import BundleModel  # noqa: E402
-from engine.weights.w8a8 import quantize_rows  # noqa: E402
+from engine.weights.w8a8 import quantize_rows, requantize_block  # noqa: E402
 from llm_test_utils import LOGIT_ERROR, ROUTE_TIE, SIGMOID_ERROR, logit_error, near_tie_routes  # noqa: E402
 
 pytestmark = [
@@ -417,6 +417,78 @@ def test_hidden_rows_with_routing_weights(arch, tmp_path, rows, span):
         end = part * slab - (-rows // span) * span
         got = sa.numpy()
         assert (got[part * slab + rows : end] > 0).all() and not got[end : (part + 1) * slab].any()
+
+
+def test_w2_panel_conversion(arch, tmp_path):
+    """An expert's w2 panel of 896 columns, converted in line from Q4 to
+    int8 as expert_down converts it, with and without the grouped
+    conversion (hexagon.batch_panel_loads): the NumPy requantization's
+    bytes, scales, biases and shifts either way."""
+    from engine.kernels.common.w8a8 import B as Bw, prepare, weight_tile
+    from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout, pack_panel
+
+    K, rows = 896, 128
+
+    def kernel(grouped):
+        @T.prim_func
+        def convert(
+            W: T.Tensor((1, 1, rows, K), "int4"),
+            S: T.Tensor((1, 1, 1, K // 64, rows), "float16"),
+            Q: T.Tensor((2, Bw, K), "int8"),
+            Scale: T.Tensor((2, Bw), "float32"),
+            Bias: T.Tensor((2, Bw), "int32"),
+            Shift: T.Tensor((2, Bw), "int32"),
+        ):
+            T.annotate_pass_configs({"tl.enable_fast_math": True})
+            with T.Kernel(1):
+                work = T.alloc_shared(((2 * Bw + 6) * 2048,), "uint8", align=2048)
+                tile = weight_tile(work, 0, K)
+                scale = T.alloc_shared((Bw,), "float32")
+                bias = T.alloc_shared((Bw,), "int32")
+                shift = T.alloc_shared((Bw,), "int32")
+                T.annotate_layout(
+                    {
+                        W: make_hvx_panel_layout(W),
+                        tile.raw: make_hvx_panel_layout(tile.raw),
+                        tile.w: make_hvx_panel_layout(tile.w, paired=True),
+                        Q: make_hvx_panel_layout(Q, paired=True),
+                    }
+                )
+                bf = SimpleNamespace(profile=False)
+                for p in list(range(2)):
+                    pk.fetch_panel(bf, W, S, 0, 0, p * Bw, tile, p)
+                T.dma_wait()
+                for p in list(range(2)):
+                    prepare(bf, tile, p, tile.w, scale, bias, shift, K, outline=False)
+                    T.copy(tile.w, Q[p, :, :])
+                    T.copy(scale, Scale[p, :])
+                    T.copy(bias, Bias[p, :])
+                    T.copy(shift, Shift[p, :])
+
+        return convert.with_attr("hexagon.batch_panel_loads", 1) if grouped else convert
+
+    torch.manual_seed(5)
+    raw = torch.randint(-8, 8, (rows, K), dtype=torch.int8)
+    scales = torch.rand(rows, K // 64).half() / 32
+    scales[::64] = 0
+    raw[2::64] = -8
+    args = [pack_panel(raw[None], 4), scales.t()[None, None, None], torch.empty(2, 64, K, dtype=torch.uint8), torch.empty(2, 64)]
+    args += [torch.empty(2, 64, dtype=torch.int32)] * 2
+    results = []
+    for grouped in (False, True):
+        (tmp_path / str(grouped)).mkdir()
+        results.append(_simulate(tmp_path / str(grouped), arch, kernel(grouped), [args], 4)[0])
+    for got in results:
+        q, s, bias, shift = got
+        for p in range(2):
+            want, scale = requantize_block(raw[p * 64 : (p + 1) * 64].numpy(), scales[p * 64 : (p + 1) * 64].numpy(), token_batch=True)
+            assert torch.equal(q[p].flatten(), pack_panel(torch.from_numpy(want), 8, paired=True))
+            bound = torch.from_numpy(want).int().abs().sum(1) * 128
+            expected = (torch.frexp(bound.double()).exponent - 15).clamp_min(0)
+            assert torch.equal(shift[p], expected)
+            assert torch.equal(bias[p], ((1 << expected) >> 1) - 128 * torch.from_numpy(want).int().sum(1))
+            torch.testing.assert_close(s[p], torch.from_numpy(scale) * (1 << expected), rtol=1e-6, atol=0)
+    assert all(torch.equal(a, b) for a, b in zip(*results))
 
 
 def test_expert_row_stores(arch, tmp_path):

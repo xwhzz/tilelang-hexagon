@@ -485,7 +485,9 @@ def expert_down(bf, W, S, index, first, count, col, step, has_next, next_col, sl
             fetch_panel(bf, W, S, index, part + 1, col, tile, 1 - slot)
         elif has_next:
             fetch_panel(bf, W, S, index, 0, next_col, tile, 1 - slot)
-        prepare(bf, tile, slot, tile.w, bf.sw, bf.bias, bf.shift, K)
+        # In line, as gate/up converts: as a function of its own the
+        # conversion of an 896-column slice took 11 % more in hexagon-sim.
+        prepare(bf, tile, slot, tile.w, bf.sw, bf.bias, bf.shift, K, outline=False)
         # Whole 64-row tiles: an expert's rows are rarely whole 128-row blocks.
         for chunk in T.serial(T.ceildiv(count, R)):
             row = chunk * R
