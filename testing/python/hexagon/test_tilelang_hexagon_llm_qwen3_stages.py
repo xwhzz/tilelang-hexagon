@@ -255,6 +255,145 @@ def test_qwen3_tensor_parallel_binding(model, host_session, device_file):
         d.close()
 
 
+@pytest.fixture(scope="module")
+def pair_model(tmp_path_factory):
+    c, w, q = tiny_qwen3(vocab=1409, layers=5)
+    path = tmp_path_factory.mktemp("pairs") / "tiny.bundle"
+    bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
+    return str(path)
+
+
+@pytest.mark.parametrize("device_file", [False, True])
+def test_qwen3_two_pair_loading(pair_model, host_session, device_file):
+    """Both ranks' panels of both layer ranges make up the whole tensors."""
+    h = bundle.read_header(pair_model)
+    d = Decoder(pair_model, pair_model if device_file else None, max_pos=512, max_tokens=300, tensor_parallel=True, processes=4)
+    try:
+        assert d.session.domains == (3, 4, 3, 4)
+        ranges = [st.layers for st in d.stages]
+        assert ranges[0] == ranges[1] and ranges[2] == ranges[3] and [*ranges[0], *ranges[2]] == list(range(5))
+        args = [dict(zip(qwen.GANG_ARGS, st.decode[:-2], strict=True)) for st in d.stages]
+        for st, a in zip(d.stages, args):
+            params = d.session.kernels[st.kernel].plans[: len(qwen.GANG_ARGS)]
+            for (key, buf), param in zip(a.items(), params, strict=True):
+                assert buf.nbytes == param.nbytes * (len(st.layers) if key in qwen.LAYER_ARGS else 1), key
+        with open(pair_model, "rb") as f:
+            for key in qwen.BUNDLE_ARGS:
+                t = h["tensors"][key]
+                f.seek(h["data_offset"] + t["offset"])
+                data = f.read(t["nbytes"])
+                if key.startswith("embed"):
+                    assert (args[0][key].read() + args[1][key].read())[: len(data)] == data
+                elif key == "final_norm":
+                    assert args[2][key].read() == args[3][key].read() == data
+                elif not key.startswith((*qwen.PROJECTIONS, "head")):
+                    for i in range(2):
+                        assert args[i][key].read() + args[2 + i][key].read() == data, key
+                else:
+                    count, slices = t["shape"][:2]
+                    parts = {"attn.qkv": [2, 1, 1], "ffn.w13": [1, 1]}.get(key.removesuffix(".scale"), [1])
+                    pairs = [args[2:]] if key.startswith("head") else [args[:2], args[2:]]
+                    joined = []
+                    for pair in pairs:
+                        ranks = [torch.frombuffer(a[key].read(), dtype=torch.uint8) for a in pair]
+                        halves = [r.view(-1, slices, sum(parts), len(data) // (2 * count * slices * sum(parts))) for r in ranks]
+                        spans = zip(*(half.split(parts, dim=2) for half in halves))
+                        joined.append(torch.cat([part for span in spans for part in span], dim=2))
+                    assert torch.cat(joined).contiguous().numpy().tobytes() == data, key
+    finally:
+        d.close()
+
+
+def test_qwen3_two_pair_pipeline(pair_model, host_session, capsys):
+    """Buffer mappings, gang grouping, the control stage and both profiles."""
+    import bench
+    from engine.kernels.common import profile_decode as prof
+    from engine.kernels.common.profile_prefill import PHASES, PROFILE_WORDS
+
+    d = Decoder(
+        pair_model, max_pos=1536, max_tokens=1536, domains=[3, 4, 3, 4], tensor_parallel=True, profile_decode=True, profile_prefill=True
+    )
+    try:
+        s, page = d.session, d.stages[0].control
+        assert page.processes == (0, 1, 2, 3) and page.nbytes == runtime.Session.control_bytes(3)
+        assert [(st.process, st.rank, st.first, st.last) for st in d.stages] == [
+            (0, 0, True, False),
+            (1, 1, True, False),
+            (2, 0, False, True),
+            (3, 1, False, True),
+        ]
+        # The ranks of a pair share kernels, the pairs do not.
+        assert [st.kernel for st in d.stages] == [st.prefill_kernel for st in d.stages] == [0, 0, 1, 1]
+        assert len(s.kernels) == 5 and d.prefill_first == 2
+        for out in (d.logits, d.scores, d.sampling):
+            assert out.processes == (2, 3)
+        assert d.tokens.processes == (0, 1, 2, 3) and d.stops.processes == (2,)
+        shared = {"control", "tokens", "x", "mix", "ff", "cos", "sin"}
+        for st in d.stages:
+            args = dict(zip((*qwen.GANG_ARGS, "times"), st.decode[:-2], strict=True))
+            assert st.decode[-2:] == [st.rank, len(st.layers)] and args["control"] is page
+            outputs = {"op_norm", "ffn_norm", "q_norm", "k_norm", "final_norm", "logits", "scores", "sampling", "cand"}
+            for key, buf in args.items():
+                procs = (0, 1, 2, 3) if key in shared else (2, 3) if st.last and key in outputs else (st.process,)
+                assert buf.processes == procs, key
+            assert st.prefill[-2:] == [page, st.rank] and st.prefill[-3] is d.tokens
+            assert st.prefill[-8] is d.batch_x and st.prefill[-7] is d.stages[0].prefill[-7]
+            assert all(b.processes == (st.process,) for b in st.prefill[-6:-3])
+            assert [b.nbytes for b in st.prefill[:-1]] == [p.nbytes for p in s.kernels[2 + st.prefill_kernel].plans[:-4]]
+
+        seen = []
+
+        def pipeline(calls, steps, *, control, dynamic=False, on_event=None):
+            records, groups, depths = s._pipeline_plan(calls)
+            assert control is page and control.nbytes >= s.control_bytes(len(calls))
+            members = [(0, 0), (0, 1), (1, 2), (1, 3)]
+            assert [(r.index, r.process) for r in records] == members + [(2, 2)] * dynamic and not any(depths)
+            for p, local in groups.items():
+                runtime._stage_schedule(p, local, steps, 0)
+            gangs = [m for gang in calls[:2] for m in gang]
+            steps_at = {args[-1].first for _, _, args in gangs}
+            assert len(steps_at) == 1
+            seen.append((s.kernels.index(gangs[0][0]), s.kernels.index(gangs[2][0]), *steps_at, steps))
+            if dynamic:
+                assert calls[2][0] is s.kernels[-1] and calls[2][2][:2] == [d.tokens, d.stops]
+                on_event(runtime.PipelineEvent(2, 0, 2, 0, 17))
+                return runtime.PipelineResult(1, True)
+
+        s.pipeline = pipeline
+        d.CALL_STEPS = 2
+        d.prefill([7] * 1026)
+        d.run([7], 1026, 3, 1)
+        assert list(d.stream([7], 4, stop_tokens=[17])) == [[17]]
+        assert seen == [(2, 3, 0, 2), (2, 3, 2, 1), (0, 1, 0, 2), (0, 1, 2, 1), (0, 1, 0, 4)]
+
+        for p, st in enumerate(d.stages):
+            for buf in st.kv:
+                buf.write(struct.pack("e", p) * (buf.nbytes // 2))
+            ticks = torch.arange(PROFILE_WORDS, dtype=torch.int64) * (p + 1)
+            d.phase_times[p].write(ticks.repeat(3 * len(st.layers) * 4))
+            d.decode_times[p].write(torch.full((d.decode_times[p].nbytes // 8,), 10**p, dtype=torch.int64))
+        split = len(d.stages[0].layers)
+        cache = d.kv_positions(2)
+        assert len(cache) == 5
+        for i, (k, v, _) in enumerate(cache):
+            for t in (k, v):
+                assert t[:, 0, 0].tolist() == ([0, 0, 1, 1] if i < split else [2, 2, 3, 3])
+        phases = d.prefill_profile(1026)
+        assert phases.shape == (3, 5, 8, len(PHASES))
+        for layers, workers, value in ((slice(split), slice(4), 1), (slice(split), slice(4, 8), 2), (slice(split, 5), slice(4, 8), 4)):
+            assert (phases[:, layers, workers] == value).all()
+        # Each rank's cycles add up over the pairs that run in turn.
+        data = d.decode_profile(2)
+        assert data.shape == (2, *prof.shape(2, 2)) and (data[0] == 101).all() and (data[1] == 1010).all()
+        bench.print_qwen3_prefill_profile(d.stages, 512, 1026, 1.0, *d.prefill_profile(1026, details=True))
+        summary = capsys.readouterr().out
+        assert summary.count(f"layers [0,{split})") == summary.count(f"layers [{split},5)") == 3
+        bench.print_decode_profile(d, 2)
+        assert "1 4 head 1010" in capsys.readouterr().out
+    finally:
+        d.close()
+
+
 def test_qwen3_tensor_parallel_prefill_binding(model, host_session, capsys):
     from bench import print_qwen3_prefill_profile
     from engine.kernels.common.profile_prefill import PHASES, PROFILE_WORDS
@@ -649,16 +788,38 @@ def test_qwen3_rejects_invalid_prefill_and_bad_capacity_before_session(model, no
         Decoder(model, max_pos=384)
     with pytest.raises(ValueError, match="one process"):
         Decoder(model, processes=2, streamed_kv=True)
-    for options in ({"domains": [3, 3]}, {"domains": [3]}, {"processes": 1}, {"streamed": True}, {"streamed_kv": True}):
-        with pytest.raises(ValueError, match="two resident processes"):
+    for options in (
+        {"domains": [3, 3]},
+        {"domains": [4, 3]},
+        {"domains": [3]},
+        {"domains": [3, 4, 3]},
+        {"domains": [3, 3, 4, 4]},
+        {"domains": [3, 4, 4, 3]},
+        {"domains": [3, 4] * 3},
+        {"domains": [3, 4] * 4},
+        {"domains": [3, 4], "processes": 4},
+        {"domains": [3, 4, 3, 4], "processes": 2},
+        {"processes": 1},
+        {"processes": 3},
+        {"processes": 6},
+        {"processes": 4, "streamed": True},
+        {"streamed": True},
+        {"streamed_kv": True},
+    ):
+        with pytest.raises(
+            ValueError, match="process pairs on --domains 3,4 or 3,4,3,4. Use --processes auto or 2 or 4 without --streamed"
+        ):
             Decoder(model, tensor_parallel=True, **options)
     for options in (
         {"domains": [3, 3]},
         {"domains": [4, 3]},
         {"processes": 1},
+        {"processes": 4},
+        {"domains": [3, 4, 3, 4]},
         {"streamed": True},
         {"streamed_kv": True},
         {"tensor_parallel": True},
+        {"tensor_parallel": True, "processes": 4},
         {"w8a8": False},
     ):
         with pytest.raises(ValueError, match="overlap requires"):
@@ -942,11 +1103,42 @@ def test_qwen3_tensor_parallel_device(model):
     os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("TL_HEXAGON_DOMAINS") != "3,4",
     reason="requires both SA8650 cDSPs",
 )
-def test_qwen3_tensor_parallel_profile_device(model):
+def test_qwen3_two_pairs_device(pair_model):
+    """Two pairs match one, with sampled and streamed tokens and every KV entry."""
+    results = []
+    for processes in (2, 4):
+        result = _device_result(pair_model, tensor_parallel=True, processes=processes)
+        d = Decoder(pair_model, max_pos=1536, max_tokens=1536, tensor_parallel=True, processes=processes)
+        try:
+            assert d.w8a8 and d.session.domains == (3, 4) * (processes // 2)
+            prompt = [(i * 37 + 11) % d.c.vocab for i in range(1030)]
+            tokens = [t for part in d.stream(prompt, 12) for t in part]
+            # The token stream and the host's chunks take different schedules.
+            assert d.generate(prompt, 12) == tokens
+            assert [t for part in d.stream(prompt, 12, stop_tokens=[tokens[4]]) for t in part] == tokens[: tokens.index(tokens[4]) + 1]
+            d.reset()
+            d.prefill(prompt)
+            x = torch.frombuffer(bytearray(d.batch_x.read(6 * d.c.dim * 4)), dtype=torch.float32)
+            cache = [t for k, v, _ in d.kv_positions(len(prompt)) for t in (k, v)]
+        finally:
+            d.close()
+        results.append(([*result[:3], tokens], [*result[3], x, *cache]))
+    (ids, tensors), (ids2, tensors2) = results
+    assert ids == ids2
+    for a, b in zip(tensors, tensors2, strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(
+    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("TL_HEXAGON_DOMAINS") != "3,4",
+    reason="requires both SA8650 cDSPs",
+)
+@pytest.mark.parametrize("processes", [2, 4])
+def test_qwen3_tensor_parallel_profile_device(model, processes):
     from engine.kernels.common import profile_decode as prof
 
     single = _device_result(model, domains=[3])
-    d = Decoder(model, max_pos=256, max_tokens=32, tensor_parallel=True, profile_decode=True)
+    d = Decoder(model, max_pos=256, max_tokens=32, tensor_parallel=True, processes=processes, profile_decode=True)
     try:
         d.CALL_STEPS = 3
         ids, logits = d.run([7, 1408, 11, 1053, 8], 0, 12, 5)

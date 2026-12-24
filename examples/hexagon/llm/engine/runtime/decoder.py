@@ -40,7 +40,9 @@ class Decoder:
     stays resident. Embedding and head stay resident. With `overlap=True`,
     two resident Qwen3 stages on domains 3 and 4 pipeline successive W8A8
     batches and decode in strict turns. With `tensor_parallel=True` the two
-    cDSPs run every Qwen3 layer together on domains 3 and 4.
+    cDSPs run every Qwen3 layer together. One process on each cDSP holds all
+    layers. If they do not fit, or with `processes=4`, two such pairs each
+    hold a contiguous layer range and run in strict turns.
 
     LFM2-MoE prefills with its W8A8 kernel (prefill_moe_w8a8.py), on as
     many workers as the DSP runs (six on v79, four on v73), in 512-row
@@ -188,8 +190,11 @@ class Decoder:
         self._check_idle()
         if self.tensor_parallel:
             # Both layouts put the KV head outside all layer and tile axes.
-            k, v = (b"".join(st.kv[j].read() for st in self.stages) for j in range(2))
-            return kv.kv_positions(self.c, self.max_pos, k, v, n)
+            out = []
+            for pair in stages.gangs(self.stages):
+                k, v = (b"".join(st.kv[j].read() for st in pair) for j in range(2))
+                out += kv.kv_positions(self.c, self.max_pos, k, v, n, pair[0].layers)
+            return out
         out = []
         for st in self.stages:
             if any(self.c.is_attention(i) for i in st.layers):
@@ -367,7 +372,8 @@ class Decoder:
             self.seconds = self.session.last_run_seconds()
 
     def decode_profile(self, n):
-        """Last n-step tensor-parallel run in pcycles [rank, token, worker, phase, field]."""
+        """Last n-step tensor-parallel run in pcycles [rank, token, worker, phase, field].
+        Pairs run in turn, so their cycles add up on each rank."""
 
         self._check_idle()
         if not self.profile_decode:
@@ -376,7 +382,8 @@ class Decoder:
             raise ValueError("invalid decode profile length")
         shape = prof.shape(n, gang_workers(self.c))
         size = 8 * math.prod(shape)
-        return torch.stack([torch.frombuffer(bytearray(buf.read(size)), dtype=torch.int64).view(shape) for buf in self.decode_times])
+        ticks = [torch.frombuffer(bytearray(buf.read(size)), dtype=torch.int64).view(shape) for buf in self.decode_times]
+        return sum(torch.stack(pair) for pair in stages.gangs(ticks))
 
     def prefill_profile(self, n, *, details=False):
         """Phase intervals and optionally their subcounters, by batch, layer and worker.
@@ -422,13 +429,13 @@ class Decoder:
             tail = (self.prefill_workers, moe_profile_words(self.c.moe.experts))
             return torch.cat([read(buf, (len(st.layers), *tail)) for buf, st in zip(self.phase_times, self.stages, strict=True)], dim=1)
         if self.qwen3:
-            words = torch.cat(
-                [
-                    read(buf, (len(st.layers), self.prefill_workers, PROFILE_WORDS))
-                    for buf, st in zip(self.phase_times, self.stages, strict=True)
-                ],
-                dim=2 if self.tensor_parallel else 1,
-            )
+            parts = [
+                read(buf, (len(st.layers), self.prefill_workers, PROFILE_WORDS))
+                for buf, st in zip(self.phase_times, self.stages, strict=True)
+            ]
+            if self.tensor_parallel:
+                parts = [torch.cat(pair, dim=2) for pair in stages.gangs(parts)]
+            words = torch.cat(parts, dim=1)
         else:
             words = read(self.phase_times, self.profile_shape[1:])
         return words
@@ -461,8 +468,8 @@ class Decoder:
         args = [[*st.decode, pos0, n_forced] for st in self.stages]
         calls = stages.members(self.session, self.stages, 0, args, 0)
         control = self.stages[0].control
-        if control is not None:  # one gang, then one member on rank zero
-            calls = [calls]
+        if control is not None:  # the gangs, then one member on the last one's rank zero
+            calls = stages.gangs(calls)
         process = self.stops.processes[0]
         stage = len(calls)
         calls.append((self.session.kernels[-1], process, [self.tokens, self.stops, self.session.STEP, n_forced, n_new]))

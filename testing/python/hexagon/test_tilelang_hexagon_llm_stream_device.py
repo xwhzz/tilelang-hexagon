@@ -38,7 +38,13 @@ def test_stream_device():
             _control_probe(cached)
         return
 
-    options = {"p1": {"processes": 2}, "p2": {"streamed": True}, "p4": {"tensor_parallel": True}, "lfm3": {}}
+    options = {
+        "p1": {"processes": 2},
+        "p2": {"streamed": True},
+        "p4": {"tensor_parallel": True},
+        "pairs": {"tensor_parallel": True, "processes": 4},
+        "lfm3": {},
+    }
     checkpoint = os.getenv("TL_HEXAGON_LLM_TOKENIZER")
     if checkpoint:
         from engine.model.text import Text

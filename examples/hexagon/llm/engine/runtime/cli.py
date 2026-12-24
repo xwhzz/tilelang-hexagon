@@ -54,7 +54,12 @@ def prefill_options(args) -> dict:
 def add_placement_arguments(parser, *, scoring=False) -> None:
     """Options shared by generation, benchmarking and perplexity scoring."""
     parser.add_argument("--max-pos", type=int, help="set both context and token capacity (default 4096)")
-    parser.add_argument("--processes", type=_auto_or_count, default="auto", help="DSP processes (auto chooses the fewest that fit)")
+    parser.add_argument(
+        "--processes",
+        type=_auto_or_count,
+        default="auto",
+        help="DSP processes (auto chooses the fewest that fit, 2 or 4 with --tensor-parallel)",
+    )
     parser.add_argument("--domains", type=_domains, help="Qwen3 and LFM2-MoE FastRPC domains in process order, e.g. 3,4")
     parser.add_argument(
         "--streamed", action="store_true", help="Qwen3 and LFM2-MoE: stream weights on one process (Qwen3 also KV, if needed)"
@@ -65,7 +70,9 @@ def add_placement_arguments(parser, *, scoring=False) -> None:
         action="store_true",
         help=argparse.SUPPRESS if scoring else "Qwen3: overlap W8A8 prompt batches on domains 3,4 (strict decode)",
     )
-    parser.add_argument("--tensor-parallel", action="store_true", help="Qwen3: split every layer across cDSP domains 3 and 4")
+    parser.add_argument(
+        "--tensor-parallel", action="store_true", help="Qwen3: split every layer across cDSP domains 3 and 4, on one or two process pairs"
+    )
 
 
 def placement_options(args) -> dict:

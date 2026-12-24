@@ -159,7 +159,7 @@ for the mapping schedule and the long-context splits.
 
 In the board environment set `H` to the same host header and `D` to the
 bundle's location on the board. Domain 3 is cDSP0 and domain 4 is cDSP1.
-Each command opens one process on each cDSP.
+Each command opens one process on each cDSP, except the last, which opens two.
 
     H=qwen3-8b-gptq.header
     D=/path/on/board/qwen3-8b-gptq.bundle
@@ -173,10 +173,14 @@ Each command opens one process on each cDSP.
     # Tensor parallel: split every layer across both cDSPs for prefill and decode
     python bench.py "$H" "$D" --domains 3,4 --tensor-parallel --pp 512,1024,2048,4096 --tg 128
 
+    # Tensor parallel on two process pairs, for long contexts
+    python bench.py "$H" "$D" --domains 3,4,3,4 --tensor-parallel --max-pos 33024 --depth 32768 --pp 0 --tg 128 --runs 1
+
 [The layer split and overlapped prefill](placements.md#both-cdsps-on-the-board)
 both put 18 layers on each cDSP. Overlapped prefill also overlaps
 successive prefill batches. Tensor parallel splits every layer across
-the two cDSPs for both prefill and decode.
+the two cDSPs for both prefill and decode. Without `--domains`, it opens a
+[second pair of processes](placements.md#both-cdsps-on-the-board) when the context needs one.
 
 ## Measured throughput
 
@@ -256,7 +260,9 @@ usable context.
 | Board, tensor parallel with prefill | 16896 | 17152 |
 | Board, tensor parallel, decode only (`--no-w8a8`) | 17152 | 17408 |
 
-Without a fixed process count or domain list, the layer split can add a process.
+The tensor-parallel rows fix `--domains 3,4`. Without a fixed process count
+or domain list, tensor parallel can add a second process pair and the layer
+split can add a process.
 At 20480 positions the planner selects 11/14/11 on v73 and 18/18 on v79.
 At 33024 positions, `--streamed-kv` uses nine four-layer stages on
 v79 and eight stages alternating four and five layers on v73.
@@ -334,7 +340,7 @@ Pass the whole bundle's tensor shapes and a contiguous layer range. Omitting
 the range builds a single stage for all layers. `engine.runtime.stages.open_qwen3`
 binds one decode kernel per role (first, middle, last or single) for
 `Session.pipeline`. Prefill stages with the same role and layer count
-share a kernel. Decode can also share a role across different lengths.
+share a kernel, as do the two ranks of a tensor-parallel pair. Decode can also share a role across different lengths.
 All FULL layers in a stage run in one loop. Each worker prefetches the next
 layer's QKV blocks while finishing the current layer, switching to the head
 on the last layer of the last stage.
@@ -373,6 +379,12 @@ each read and the next overwrite. Partial down sums and queries stay local.
 With `--profile-prefill` the first four workers belong to domain 3 and the
 next four to domain 4. The maximum includes time waiting for the other rank.
 
+With two process pairs each pair runs a contiguous layer range. Only the
+first pair embeds, and only the last reads the head. The first pair's last
+exchange leaves the residual in the shared `[tb, dim]` buffer for prefill
+or in `x` for decode, and the second pair reads it by DMA after both
+members have joined.
+
 For tensor-parallel decode both members share one kernel. `GANG_ARGS` replaces
 `xs` with the resident control page passed to `Session.pipeline`. The rank
 precedes the four step scalars. Each member keeps all K slices of its rows
@@ -382,7 +394,8 @@ SwiGLU outputs and the final residual by DMA in every layer. Each exchange
 finishes its writes before worker zero enters the cross-cDSP barrier between
 two local grid checkpoints. One final exchange publishes logits and proposals
 in vocabulary order. Rank zero scores or writes the next token before the
-pipeline joins the members. Only real logits are returned to the caller.
+pipeline joins the members. With two pairs this is rank zero of the last
+pair. Only real logits are returned to the caller.
 
 ## Tensor-parallel decode profile
 
@@ -399,7 +412,9 @@ Exchange DMA includes outstanding weights drained there and the embedding
 owner's row lookup and conversion. KV work and any pending loads drained by
 attention count toward the attention phase. The head includes its final norm,
 logits and token selection. Read all worker counters from
-`Decoder.decode_profile(n)` as `[rank, step, worker, phase, field]`.
+`Decoder.decode_profile(n)` as `[rank, step, worker, phase, field]`. With two
+process pairs, each rank sums the pairs. The time a pair waits for its turn is not
+included, and `embed` also counts the second pair's load of the residual.
 [`engine/kernels/common/profile_decode.py`](../engine/kernels/common/profile_decode.py)
 defines the fields. Time throughput with profiling disabled to exclude
 the cost of timer reads.

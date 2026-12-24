@@ -13,6 +13,9 @@ V73_BANK_LIMIT = 3584 << 20
 # A 3734 MiB peak on v79 failed to map the next stage's V at 33024
 # positions. Allow space for runtime allocations and gaps between mappings.
 V79_STREAMED_KV_LIMIT = 3072 << 20
+# Tensor-parallel process pairs, each with one process on either cDSP. Two
+# pairs are validated on the board. A probe with four hung both cDSPs.
+MAX_PAIRS = 2
 
 
 def target_arch(target=None) -> str:
@@ -24,6 +27,7 @@ def target_arch(target=None) -> str:
 
 @dataclass(frozen=True)
 class Placement:
+    # With "auto" processes, tensor parallel repeats its domains per pair.
     processes: int | str
     domains: tuple[int, ...] | None
     streamed: bool
@@ -87,14 +91,15 @@ def _stage_processes(c, processes, domains, *, streamed, streamed_kv, overlap, t
         raise ValueError("--overlap requires strict stage order within each batch and conflicts with --tensor-parallel")
     if overlap and rows is None:
         raise ValueError("--overlap requires W8A8 prefill and conflicts with --no-w8a8 or --prefill-rows none")
-    if overlap or tensor_parallel:
+    if overlap:
         if streamed or processes not in ("auto", 2) or domains not in (None, (3, 4)):
-            mode = "--overlap" if overlap else "--tensor-parallel"
             raise ValueError(
-                f"{mode} requires two resident processes on --domains 3,4. "
+                "--overlap requires two resident processes on --domains 3,4. "
                 f"Use --processes auto or 2 without {stream_flag}, got --processes {processes}, --domains {domains}, {stream_flag}={streamed}"
             )
         domains = (3, 4)
+    if tensor_parallel:
+        return _pair_processes(c, processes, domains, streamed, stream_flag)
     if domains is not None:
         if processes not in ("auto", len(domains)):
             raise ValueError(f"--domains must list one domain per process, got {domains} with --processes {processes}")
@@ -104,9 +109,25 @@ def _stage_processes(c, processes, domains, *, streamed, streamed_kv, overlap, t
     if streamed and processes not in ("auto", 1):
         raise ValueError(f"{stream_flag} uses one process, got --processes {processes} and --domains {domains}")
     most = min(c.layers, Session.MAX_PROCESSES * (len(set(domains)) if domains else 1))
-    if not tensor_parallel and processes != "auto" and processes > most:
+    if processes != "auto" and processes > most:
         raise ValueError(f"{family} --processes must be auto or 1 to {most}, got {processes}")
     return processes, domains
+
+
+def _pair_processes(c, processes, domains, streamed, stream_flag):
+    """Each pair runs its layers as one gang. "auto" leaves the number of
+    pairs to the planner. Explicit domains fix it."""
+    choices = {2 * n: (3, 4) * n for n in range(1, min(c.layers, MAX_PAIRS) + 1)}
+    count = processes if domains is None else len(domains)
+    chosen = (3, 4) if count == "auto" else choices.get(count)
+    if streamed or processes not in ("auto", count) or chosen is None or domains not in (None, chosen):
+        listed = " or ".join(",".join(map(str, d)) for d in choices.values())
+        raise ValueError(
+            f"--tensor-parallel requires resident process pairs on --domains {listed}. "
+            f"Use --processes auto or {' or '.join(map(str, choices))} without {stream_flag}, "
+            f"got --processes {processes}, --domains {domains}, {stream_flag}={streamed}"
+        )
+    return count, chosen
 
 
 def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, w8a8):
@@ -257,7 +278,7 @@ def normalize_placement(
                 f"--domains {selected} requires cDSP 4 on SA8650 Linux. "
                 f"Use domain 3 without --overlap or --tensor-parallel on {arch} {hlos()}"
             )
-        Session._placement(1 if processes == "auto" else processes, None, domains)
+        Session._placement(len(domains) if domains else 1 if processes == "auto" else processes, None, domains)
     return Placement(
         processes=processes,
         domains=domains,

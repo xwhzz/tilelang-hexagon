@@ -17,7 +17,7 @@ in sequence, or two processes can run one stage together.
 | Qwen3 streamed weights, one cDSP | `--streamed` or `--streamed-kv` | One process, several stages |
 | Qwen3 layer split, both cDSPs | `--domains 3,4` | Two resident stages in strict order |
 | Qwen3 overlapped prefill, both cDSPs | `--domains 3,4 --overlap` | Overlap successive W8A8 prefill batches |
-| Qwen3 tensor parallel, both cDSPs | `--domains 3,4 --tensor-parallel` | Split every layer across two ranks |
+| Qwen3 tensor parallel, both cDSPs | `--tensor-parallel` | Split every layer across two ranks, on one or two process pairs |
 | LFM2-MoE layer split, one cDSP | `--processes auto` or a fixed count | One resident process per layer range |
 | LFM2-MoE streamed weights, one cDSP | `--streamed` | One process, several stages, resident KV |
 | LFM2-MoE layer split, both cDSPs | `--domains 3,4` | Two resident stages in strict order |
@@ -69,12 +69,31 @@ finishes batch *k*. Two DMA-only residual slots alternate. Domain 3 waits
 for the consumer of batch *k* before reusing its slot for *k+2*. A single
 batch and all decode tokens still run in strict turns.
 
-**Tensor parallel** runs one gang stage with two members. Each cDSP holds half the
+**Tensor parallel** runs gang stages with two members. Each cDSP holds half the
 output rows of each projection, half the KV heads with their query groups,
 and half the vocabulary for embedding and classification. The two ranks
-exchange vectors within each layer. Overlapped prefill and tensor parallel
-each require two resident processes on domains 3 and 4. They cannot be combined with each other or
-with weight streaming.
+exchange vectors within each layer.
+
+One process pair runs all layers in one gang. When a process cannot map
+its half of the model and KV, two pairs split the layers as well. Processes
+0 and 1 run the first range on domains 3 and 4, then processes 2 and 3
+run the rest. The pairs take strict turns within each token and each
+prefill batch, so both cDSPs always work on the same layer. The first
+pair holds the embedding and the last pair the final norm and head. The
+cut balances these endpoints with the layers. The last exchange of the
+first pair leaves the complete residual in a DMA-only buffer, which the
+second pair reads.
+
+- `--tensor-parallel` alone, or with `--processes auto`, takes the fewest
+  pairs that fit. Qwen3-8B uses one pair at 4096 positions and two at 32768.
+- `--processes 2` or `4` fixes the number of processes, as do
+  `--domains 3,4` and `--domains 3,4,3,4`.
+- Two pairs are the limit. A probe with four processes on each cDSP hung
+  both cDSPs.
+
+Overlapped prefill requires two resident processes on domains 3 and 4.
+It cannot be combined with tensor parallelism, nor either of them with
+weight streaming.
 
 See the [board commands](qwen3.md#board-commands-sa8650-linux-v73)
 and the [gang and ring protocol](../../../../docs/hexagon_backend.md#gang-stages-and-overlapped-steps-on-sa8650).
@@ -135,6 +154,7 @@ and the [LFM3 stage splits](lfm3.md#long-contexts).
 | Layer split or overlapped prefill, two stages | 128 | 256 | 384 | 2 |
 | Streamed weights, four stages in one process | 128 | 512 | 640 | 1 |
 | Tensor parallel, two concurrent members of one gang | 128 | 256 | 384 | 2 |
+| Tensor parallel, two pairs, a gang each | 128 | 512 | 640 | 4 |
 
 `engine.runtime.stages.run_pipeline` continues longer ordinary runs with
 `Session.STEP + s0` and sums the agent times. On staged models, prefill,
@@ -148,8 +168,8 @@ step with one invocation for `--stream-decode`.
 token to decode. On every Qwen3 and LFM2-MoE placement and on LFM fp16, a final control stage
 reads each prediction by DMA, emits a token event and stops on EOS, the
 template's end-of-turn ID or the requested count. Forced prompt tokens
-produce no events. The stage runs on the head's process, or on process
-0 after both tensor-parallel members finish. Decode always uses strict turns.
+produce no events. The stage runs on the head's process. With tensor
+parallelism this is rank 0 of the last pair, after both members finish. Decode always uses strict turns.
 
 On [LFM2 Q4](lfm2.md#streaming-from-the-q4-token-loop), the kernel emits
 tokens and checks stops inside its own loop. One dynamic pipeline step

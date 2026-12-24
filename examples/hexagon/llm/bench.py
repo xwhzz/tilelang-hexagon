@@ -194,10 +194,11 @@ def main():
 
 def _run(decoder, args, seconds):
     pp, tg = args.pp, args.tg
-    stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
+    # Both ranks of a tensor-parallel pair run the same layers.
+    stages = " ".join(dict.fromkeys(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", [])))
     if (decoder.qwen3 or decoder.moe) and stages:
         if args.tensor_parallel:
-            stages = f"[0, {decoder.c.layers}) tensor parallel"
+            stages += " tensor parallel"
         stages += f" on domains {decoder.session.domains}"
         if args.overlap:
             stages += ", overlapped prefill (two slots), strict decode"

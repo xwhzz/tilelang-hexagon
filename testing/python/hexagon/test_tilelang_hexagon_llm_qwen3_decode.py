@@ -86,8 +86,70 @@ def test_qwen3_tensor_parallel_8b_plan():
                 assert plan.buffers[root].processes == [rank]
         for key in ("kv_k", "kv_v"):
             assert plan.buffers[rank, key].nbytes == 36 * 4096 * 4 * 128 * 2
-    with pytest.raises(ValueError, match="budget"):
-        stages.plan_qwen3(c, header, 32768, "auto", 32768, tensor_parallel=True)
+
+
+V73 = {"kind": "hexagon", "mcpu": "hexagonv73"}
+
+
+@pytest.mark.parametrize("rows", [None, 512, 1024])
+def test_qwen3_two_pairs_8b_plan(rows):
+    c = _wide(36)
+    header = _header(c)
+    options = {"tensor_parallel": True, "rows": rows, "target": V73}
+    one, _ = stages.plan_qwen3(c, header, 4096, "auto", 4096, **options)
+    assert [(st.process, st.rank, st.layers) for st in one] == [(p, p, range(36)) for p in range(2)]
+    parts, plan = stages.plan_qwen3(c, header, 32768, "auto", 32768, **options)
+    first, last = parts[0].layers, parts[2].layers
+    assert (first.start, first.stop, last.stop) == (0, last.start, 36) and abs(len(first) - len(last)) <= 1
+    assert [(st.index, st.process, st.rank, st.first, st.last, st.layers) for st in parts] == [
+        (0, 0, 0, True, False, first),
+        (1, 1, 1, True, False, first),
+        (2, 2, 0, False, True, last),
+        (3, 3, 1, False, True, last),
+    ]
+    totals = plan.check()
+    assert max(totals) <= plan.budget == 3584 << 20 and plan.turn_bytes == 0
+    # The cut balances the endpoints with the layers to within one layer.
+    size = sum(plan.buffers[0, k].nbytes for k in ("weights", "kv_k", "kv_v"))
+    assert max(totals) - min(totals) < size // len(first)
+    # Both ends use the token feedback, and all gangs the residual and page.
+    shared = ("control", "tokens", "x", "mix", "ff", "cos", "sin") + (("batch_x", "hid") if rows else ())
+    assert all(plan.buffers[k].processes is None for k in shared)
+    assert plan.buffers["control"].nbytes == Session.control_bytes(3)
+    assert plan.buffers["stops"].processes == [2]
+    assert all(plan.buffers[k].processes == [2, 3] for k in ("norms", "logits", "scores", "sampling", "cand"))
+    for st in parts:
+        p, count = st.process, len(st.layers)
+        assert ((p, "embed_rows") in plan.buffers) == st.first and ((p, "head_rows") in plan.buffers) == st.last
+        for key in ("embed", "head", "final_norm", "logits"):
+            absent = not (st.first if key == "embed" else st.last)
+            assert (plan.views.get((p, key), ("",))[0] == (p, "scratch")) == absent
+            assert not absent or plan.views[p, key][2] == 128
+        for key in qwen.projection_args(qwen.PROJECTIONS):
+            assert plan.views[p, key][2] == header["tensors"][key]["nbytes"] // 72 * count
+        assert {tuple(b.processes) for k, b in plan.buffers.items() if isinstance(k, tuple) and k[0] == p} == {(p,)}
+        assert plan.buffers[p, "kv_k"].nbytes == plan.buffers[p, "kv_v"].nbytes == count * 32768 * 4 * 128 * 2
+    explicit = stages.plan_qwen3(c, header, 32768, "auto", 32768, domains=[3, 4, 3, 4], **options)
+    assert [st.layers for st in explicit[0]] == [st.layers for st in parts] and explicit[1].check() == totals
+
+
+def test_qwen3_pair_count_and_no_fit_messages():
+    c = _wide(36)
+    header = _header(c)
+
+    def plan(capacity, processes="auto", **options):
+        return stages.plan_qwen3(c, header, capacity, processes, 4096, tensor_parallel=True, target=V73, **options)
+
+    assert plan(4096, 4)[1].processes == 4 and plan(4096, 2)[1].processes == 2
+    for processes, domains in ((2, None), ("auto", [3, 4])):
+        with pytest.raises(ValueError, match="v73 IOVA bank budget .* Use --processes 4 or --domains 3,4,3,4$"):
+            plan(32768, processes, domains=domains)
+    # Do not name an option that fails as well.
+    huge = _wide(160)
+    for processes in (2, 4, "auto"):
+        with pytest.raises(ValueError, match="no Qwen3 placement fits") as exc:
+            stages.plan_qwen3(huge, _header(huge), 32768, processes, 4096, tensor_parallel=True, target=V73)
+        assert "Use --processes" not in str(exc.value)
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -110,6 +172,35 @@ def test_qwen3_tensor_parallel_8b_lowers(profile):
         copies = [line for line in src.splitlines() if "_submit(" in line and f"&({name}_w[" in line]
         for direction in (3, 4):
             assert any(f", {direction}))" in line for line in copies), name
+
+
+@pytest.mark.parametrize("profile", [False, True])
+@pytest.mark.parametrize("role", ["first", "middle", "last"])
+def test_qwen3_pair_decode_lowers(role, profile):
+    c = _wide(36)
+    layers = {"first": range(18), "middle": range(9, 27), "last": range(18, 36)}[role]
+    func = qwen.make_decode(c, _shapes(c), 32768, 4096, layers, tensor_parallel=True, profile=profile)
+    _, src, params, _ = qwen.lower_stage(func, V73)
+    assert len(params) == len(qwen.GANG_ARGS) + 5 + int(profile)
+    shapes = dict(zip(qwen.BUFFER_ARGS, (list(p.shape) for p in params)))
+    first, last = role == "first", role == "last"
+    assert shapes["embed"] == ([76032, 4096] if first else [1, 128])
+    assert shapes["head"] == ([1, 1, 76032, 4096] if last else [1, 1, 1, 128])
+    assert shapes["logits"] == [1, 152064 if last else 32]
+    # Four exchanges per layer. The ends add the embedding and the head.
+    assert src.count("tl_gang_barrier(") == src.count("tl_gang_ok()") == 4 + first + last
+    copies = [line for line in src.splitlines() if "_submit(" in line]
+    for name, used in (("embed", first), ("head_w", last), ("cand", last), ("logits", last), ("tokens", first or last)):
+        assert any(f"{name}_w[" in line for line in copies) == used, name
+    # A later gang loads the residual by DMA before its first layer. The
+    # final exchange of every gang publishes it uncached.
+    residual = [line for line in copies if "(x_w[" in line]
+    before = src[: src.index("for (int32_t layer = 0;")]
+    loads = [line for line in before.splitlines() if "_submit(" in line and "(x_w[" in line]
+    assert any(", 3))" in line for line in loads) and any(", 4))" in line for line in residual)
+    assert any(", 4))" in line for line in loads) == first
+    assert ("times_w[" in src) == profile
+    assert int(re.search(r"tl_vtcm_worker_arenas\((\d+)u\)", src)[1]) * 4 <= 8 << 20
 
 
 def test_qwen3_streamed_8b_plan():
@@ -182,8 +273,8 @@ def test_qwen3_long_streamed_plan(capacity, rows, lengths):
         ("v73", {"domains": [3, 4]}, 512, 16896),
         ("v73", {"domains": [3, 3]}, 512, 16896),
         ("v73", {"overlap": True}, 512, 16640),
-        ("v73", {"tensor_parallel": True}, None, 17152),
-        ("v73", {"tensor_parallel": True}, 512, 16896),
+        ("v73", {"tensor_parallel": True, "domains": [3, 4]}, None, 17152),
+        ("v73", {"tensor_parallel": True, "domains": [3, 4]}, 512, 16896),
         ("v79", {"domains": [3, 3]}, 512, 22016),
     ],
 )

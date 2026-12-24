@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from itertools import accumulate, combinations, pairwise, product
 from math import prod
@@ -29,7 +29,7 @@ from ..model.config import Config
 from ..weights import bundle
 from ..weights.panels import TILE
 from ..weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, PROJECTIONS
-from .placement import V73_BANK_LIMIT, V79_STREAMED_KV_LIMIT, Placement, normalize_placement, target_arch
+from .placement import MAX_PAIRS, V73_BANK_LIMIT, V79_STREAMED_KV_LIMIT, Placement, normalize_placement, target_arch
 
 if TYPE_CHECKING:
     from tilelang.hexagon.runtime.session import DeviceBuffer, Session
@@ -53,7 +53,9 @@ class Stage:
     kv: list = field(default_factory=list)
     conv_state: DeviceBuffer | None = None
     kernel: int | None = None
-    # Set for the two concurrent members of a single tensor-parallel stage.
+    # Set for the two concurrent members of a tensor-parallel gang. Its
+    # members are consecutive, rank zero first.
+    rank: int | None = None
     control: DeviceBuffer | None = None
     prefill_kernel: int | None = None
     # Only the producer of a two-stage prefill ring owns this edge.
@@ -62,6 +64,20 @@ class Stage:
 
 def _stages(parts, streamed=False):
     return [Stage(i, part, process=0 if streamed else i, first=i == 0, last=i == len(parts) - 1) for i, part in enumerate(parts)]
+
+
+def _gang_stages(parts):
+    """Pair g runs parts[g] on processes 2g and 2g + 1."""
+    return [
+        Stage(2 * g + rank, part, 2 * g + rank, first=g == 0, last=g == len(parts) - 1, rank=rank)
+        for g, part in enumerate(parts)
+        for rank in range(2)
+    ]
+
+
+def gangs(items: list) -> list:
+    """Split one item per tensor-parallel process into [rank zero, rank one] pairs."""
+    return [items[i : i + 2] for i in range(0, len(items), 2)]
 
 
 def placements(layers: int, processes, cost: Callable[[range], int]):
@@ -296,7 +312,7 @@ def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, 
         elif control is None:
             session.pipeline(calls, count)
         else:
-            session.pipeline([calls], count, control=control)
+            session.pipeline(gangs(calls), count, control=control)
         seconds += session.last_run_seconds()
     return seconds
 
@@ -562,14 +578,15 @@ def _validate_qwen3(c, header):
             raise ValueError(f"invalid dtype, layout or byte count for {name}")
 
 
-def _shard(header, rank, name, rows):
-    """Pack this rank's half of each row range in every (layer, K slice).
+def _shard(header, st, name, rows):
+    """Pack this rank's half of each row range in every (layer, K slice) of its stage.
 
     The ranges are multiples of a whole panel or scale block. Consequently
     the byte intervals are identical fractions for codes and scales, even
     for the two parts of W13 and the three parts of QKV.
     """
     t = header["tensors"][name]
+    rank, key = st.rank, (st.index, name)
     if name in ("embed", "embed.scale"):
         # The writer pads the head only. Reserve matching embedding slots
         # for both ranks but never read beyond the real vocabulary.
@@ -581,13 +598,15 @@ def _shard(header, rank, name, rows):
             if count > 0:
                 bundle.load_part(buf, path, header, name, start, count, device_path)
 
-        return (rank, name), bundle.part_nbytes(header, name, half), embed
+        return key, bundle.part_nbytes(header, name, half), embed
 
-    planes = prod(t["shape"][:2])
-    stride = t["nbytes"] // (planes * sum(rows))
+    count, slices = t["shape"][:2]
+    layers = st.layers if name in q.STACKS else range(count)
+    planes = len(layers) * slices
+    stride = t["nbytes"] // (count * slices * sum(rows))
 
     def fill(buf, path, device_path):
-        src = dst = 0
+        src, dst = layers.start * slices * sum(rows) * stride, 0
         for _ in range(planes):
             for span in rows:
                 n = span // 2 * stride
@@ -595,32 +614,49 @@ def _shard(header, rank, name, rows):
                 src += 2 * n
                 dst += n
 
-    return (rank, name), t["nbytes"] // 2, fill
+    return key, planes * sum(rows) * stride // 2, fill
 
 
-def _gang_buffers(plan, c, header, max_pos, max_tokens, tensor):
-    """Tensor parallel. Shared read-only norms and tables, private weights and KV."""
+def _gang_buffers(plan, c, header, max_pos, max_tokens, stages, tensor):
+    """Tensor parallel. The last pair shares its norms, head outputs and
+    sampling state. Earlier pairs map placeholders for the head's arguments.
+    Weights and KV are private to each process."""
     from tilelang.hexagon.runtime.session import Session
 
     kv = c.kv_heads * c.head_dim
     padded = header["tensors"]["head"]["shape"][2]
     projections = {"attn.qkv": (c.dim, kv, kv), "out_proj": (c.dim,), "ffn.w13": (c.ff, c.ff), "ffn.w2": (c.dim,)}
-    plan.pack("norms", [tensor(k) for k in ("op_norm", "ffn_norm", "q_norm", "k_norm", "final_norm")], None)
-    for p in range(2):
-        weights = [_shard(header, p, name + suffix, rows) for name, rows in projections.items() for suffix in ("", ".scale")]
-        plan.pack((p, "weights"), weights, [p])
-        for name in ("embed", "head"):
-            parts = [_shard(header, p, name + suffix, (padded,)) for suffix in ("", ".scale")]
-            plan.pack((p, name + "_rows"), parts, [p])
+    layer_norms = ("op_norm", "ffn_norm", "q_norm", "k_norm")
+    outputs = {"scores": max_tokens * 4, "sampling": 8, "logits": padded * 4, "cand": 2 * q.gang_workers(c) * 4 * 4}
+    *_, last = pairs = gangs(stages)
+    head_procs = [st.process for st in last] if len(pairs) > 1 else None
+    norms = [(k, *tensor(k, last[0])[1:]) for k in layer_norms]
+    plan.pack("norms", [*norms, tensor("final_norm")], head_procs)
+    for st in stages:
+        p, procs = st.index, [st.process]
+        weights = [_shard(header, st, name + suffix, rows) for name, rows in projections.items() for suffix in ("", ".scale")]
+        if not st.last:
+            weights += [tensor(k, st) for k in layer_norms]
+        plan.pack((p, "weights"), weights, procs)
+        for name, present in (("embed", st.first), ("head", st.last)):
+            if present:
+                parts = [_shard(header, st, name + suffix, (padded,)) for suffix in ("", ".scale")]
+                plan.pack((p, name + "_rows"), parts, procs)
         for key in ("kv_k", "kv_v"):
-            plan.add((p, key), c.layers * max_pos * (kv // 2) * 2, [p])
+            plan.add((p, key), len(st.layers) * max_pos * (kv // 2) * 2, procs)
+        # Absent arguments are never accessed but still need their formal extents.
+        absent = {} if st.first else dict.fromkeys(("embed", "embed.scale"), 128)
+        if not st.last:
+            absent.update(outputs)
+            absent.update(dict.fromkeys(("head", "head.scale", "final_norm", "logits"), 128))
+        if absent:
+            plan.pack((p, "scratch"), [((p, k), size, None) for k, size in absent.items()], procs)
 
-    plan.add("control", Session.control_bytes(2))
+    # One stage per pair and the control stage of a token stream.
+    plan.add("control", Session.control_bytes(len(pairs) + 1))
     plan.add("tokens", max_tokens * 4)
-    plan.add("scores", max_tokens * 4)
-    plan.add("sampling", 8)
-    plan.add("logits", padded * 4)
-    plan.add("cand", 2 * q.gang_workers(c) * 4 * 4)
+    for key, size in outputs.items():
+        plan.add(key, size, head_procs)
     plan.add("x", c.dim * 4)
     plan.add("mix", c.dim * 4)
     plan.add("ff", c.ff * 4)
@@ -645,7 +681,7 @@ def _qwen3_buffers(
     """Pack the read-only stacks separately from each stage's K and V."""
     plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed, streamed_kv=streamed_kv, gang=tensor_parallel)
     first, last = stages[0].process, stages[-1].process
-    plan.add_generation(0 if tensor_parallel else last)
+    plan.add_generation(stages[-2].process if tensor_parallel else last)
 
     def tensor(name, st=None):
         start, count = (st.layers.start, len(st.layers)) if st else (0, None)
@@ -663,16 +699,17 @@ def _qwen3_buffers(
     for j, key in enumerate(("cos", "sin")):
         plan.add(key, rope.nbytes(max_pos), fill=lambda buf, path, device, j=j: buf.write(tables()[j]))
     if tensor_parallel:
-        _gang_buffers(plan, c, header, max_pos, max_tokens, tensor)
+        _gang_buffers(plan, c, header, max_pos, max_tokens, stages, tensor)
         if rows:
             plan.add("batch_x", rows * c.dim * 4)
             # Attention and SwiGLU publish into the same shared rows, with
             # the O exchange between them. Only local columns need partials.
             plan.add("hid", rows * max(c.dim, c.ff) * 2)
-            words = -(-max_tokens // rows) * c.layers * workers * PROFILE_WORDS if profile else 1
-            for p in range(2):
+            for st in stages:
+                p = st.index
+                words = -(-max_tokens // rows) * len(st.layers) * workers * PROFILE_WORDS if profile else 1
                 scratch = {"partial": rows * (c.dim // 2) * 4, "queries": rows * (c.dim // 2) * 2, "prefill_times": words * 8}
-                plan.pack((p, "prefill"), [((p, k), size, None) for k, size in scratch.items()], [p])
+                plan.pack((p, "prefill"), [((p, k), size, None) for k, size in scratch.items()], [st.process])
         return plan
     plan.add("xs", c.dim * 4)
     if rows:
@@ -744,8 +781,8 @@ def plan_qwen3(
     fits, unless explicitly streaming KV with the weights. Space cuts
     evenly to minimize the largest cyclic pair of stage mappings.
     Overlapped prefill overlaps batches of two resident stages on separate
-    cDSPs. Tensor parallel runs one gang with a resident half of every layer
-    on each domain.
+    cDSPs. Tensor parallel runs one gang per process pair, with a resident
+    half of the pair's layers on each domain.
     """
     placement = normalize_placement(
         c,
@@ -775,31 +812,14 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
     processes, domains = placement.processes, placement.domains
     streamed, overlap = placement.streamed, placement.overlap
     rows, workers, profile = placement.rows, placement.workers, placement.profile_prefill
-    if placement.tensor_parallel:
-        parts = [Stage(p, range(c.layers), p, first=True, last=True) for p in range(2)]
-        plan = _qwen3_buffers(
-            c,
-            header,
-            max_pos,
-            max_tokens,
-            parts,
-            False,
-            arch=placement.arch,
-            tensor_parallel=True,
-            rows=rows,
-            workers=workers,
-            profile=profile,
-        )
-        if placement.profile_decode:
-            size = prod(prof.shape(max_tokens, q.gang_workers(c))) * 8
-            for st in parts:
-                plan.add((st.index, "times"), size, [st.process])
-        plan.check()
-        return parts, plan
+    tp = placement.tensor_parallel
     limit = Session.MAX_PROCESSES * (len(set(domains)) if domains else 1)
     if streamed:
         # With only two stages a current/next pair maps every weight.
         counts = range(min(3, c.layers), c.layers + 1)
+    elif tp:
+        # A count of pairs. Both ranks of a pair hold the same layers.
+        counts = range(1, min(c.layers, MAX_PAIRS) + 1) if processes == "auto" else [processes // 2]
     else:
         most = min(c.layers, limit)
         counts = range(1, most + 1) if processes == "auto" else [processes]
@@ -820,7 +840,8 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
             for _ in range(c.layers - count):
                 sizes[min(range(count), key=lambda i: sizes[i] * per_layer + extra[i])] += 1
             bounds = accumulate(sizes, initial=0)
-        parts = _stages([range(a, b) for a, b in pairwise(bounds)], streamed)
+        ranges = [range(a, b) for a, b in pairwise(bounds)]
+        parts = _gang_stages(ranges) if tp else _stages(ranges, streamed)
         plan = _qwen3_buffers(
             c,
             header,
@@ -830,18 +851,34 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
             streamed,
             arch=placement.arch,
             streamed_kv=stream_cache,
+            tensor_parallel=tp,
             overlap=overlap,
             rows=rows,
             workers=workers,
             profile=profile,
         )
+        if placement.profile_decode:
+            size = prod(prof.shape(max_tokens, q.gang_workers(c))) * 8
+            for st in parts:
+                plan.add((st.index, "times"), size, [st.process])
         try:
             plan.check()
         except ValueError as error:
             failure = str(error)
             continue
         return parts, plan
-    raise ValueError(f"no Qwen3 placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}")
+    message = f"no Qwen3 placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}"
+    if tp and processes != "auto":
+        # Name a larger pair count only if its complete plan fits.
+        for pairs in range(processes // 2 + 1, min(c.layers, MAX_PAIRS) + 1):
+            larger = replace(placement, processes=2 * pairs, domains=(3, 4) * pairs)
+            try:
+                _plan_qwen3(c, header, max_pos, max_tokens, larger)
+            except ValueError:
+                continue
+            message += f". Use --processes {larger.processes} or --domains {','.join(map(str, larger.domains))}"
+            break
+    raise ValueError(message)
 
 
 def open_qwen3(
@@ -853,7 +890,7 @@ def open_qwen3(
     max_tokens: int,
     placement: Placement,
 ):
-    """Share identical stage kernels, including both ranks of a gang."""
+    """Share identical stage kernels, including both ranks of each gang."""
     from tilelang.backend.target import determine_target
     from tilelang.hexagon.target import hexagon_arch
     from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -861,6 +898,8 @@ def open_qwen3(
     stages, plan = _plan_qwen3(c, header, max_pos, max_tokens, placement)
     streamed, domains, overlap = placement.streamed, placement.domains, placement.overlap
     tensor_parallel, profile_decode = placement.tensor_parallel, placement.profile_decode
+    if tensor_parallel:
+        domains = domains[:2] * len(gangs(stages))
     rows, workers, profile = placement.rows, placement.workers, placement.profile_prefill
     shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
     target = determine_target("hexagon", return_object=True)
@@ -937,7 +976,7 @@ def open_qwen3(
                     raise ValueError(f"invalid {name} buffer for {len(st.layers)} layers")
             if tensor_parallel:
                 st.control = bufs["control"]
-                st.decode.append(st.process)
+                st.decode.append(st.rank)
             st.decode.append(len(st.layers))
             if rows:
                 st.prefill = [local(k) for k in (*q.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "batch_x")]
@@ -945,7 +984,7 @@ def open_qwen3(
                 st.prefill += [bufs[st.process, k] for k in ("partial", "queries")]
                 st.prefill += [local("prefill_times" if tensor_parallel else "times"), local("tokens")]
                 if tensor_parallel:
-                    st.prefill += [st.control, st.process]
+                    st.prefill += [st.control, st.rank]
         if tensor_parallel:
             # DMA publishes whole worker stripes. Hide the padded last rows.
             bufs["logits"] = bufs["logits"].at(0, c.vocab * 4)
@@ -1192,8 +1231,6 @@ def _lfm2_moe_prefills(c: Config, shapes: dict, stages: list[Stage], max_pos: in
     """Lower a prefill kernel for each distinct stage, the adaptive 1024-row
     kernel if the target's VTCM holds it, else 512 rows. Returns the lowered
     kernels and the placement with the rows taken."""
-    from dataclasses import replace
-
     from tilelang.hexagon.runtime.session import lower_kernels
     from tvm.error import InternalError
 
