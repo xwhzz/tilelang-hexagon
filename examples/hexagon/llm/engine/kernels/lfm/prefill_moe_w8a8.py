@@ -908,6 +908,9 @@ def make_prefill(
         times = params.pop(len(BUFFER_ARGS))
         buffers = {k: v for k, v in prefill_moe.buffer_map.items() if not k.same_as(times)}
         prefill_moe = type(prefill_moe)(params, prefill_moe.body, prefill_moe.ret_type, buffers, prefill_moe.attrs)
+    # Qwen3's grouped Q4 panel conversion (#570, BatchMapLoads): each
+    # conversion computes eight vectors before it stores them. The same bytes.
+    prefill_moe = prefill_moe.with_attr("hexagon.batch_panel_loads", 1)
     # The Session compiles a placement's kernels in one translation unit:
     # their outlined helpers take the kernel's name.
     return prefill_moe.with_attr("global_symbol", f"prefill_lfm2_moe_{layers.start}_{layers.stop}")
