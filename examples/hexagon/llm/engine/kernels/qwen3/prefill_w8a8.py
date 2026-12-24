@@ -681,13 +681,15 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     prefill = prefill.with_attr("hexagon.batch_panel_loads", 1)
     # Session compiles the stages in one translation unit. Give their
     # outlined helpers distinct names even when the stage lengths match.
+    last = layers.stop == c.layers
+    role = "first" if first else "last" if last else "middle"
     if tp:
-        return prefill.with_attr("global_symbol", "prefill_qwen3_tp")
+        name = "prefill_qwen3_tp" if first and last else f"prefill_qwen3_tp_{role}_{L}"
+        return prefill.with_attr("global_symbol", name)
     # Keep the existing staged ABI without the gang control page and rank.
     params = list(prefill.params)
     page = params[-5]
     del params[-5:-3]
     buf_map = {k: v for k, v in prefill.buffer_map.items() if not k.same_as(page)}
     prefill = type(prefill)(params, prefill.body, prefill.ret_type, buf_map, prefill.attrs)
-    role = "first" if first else "last" if layers.stop == c.layers else "middle"
     return prefill.with_attr("global_symbol", f"prefill_qwen3_{role}_{L}")

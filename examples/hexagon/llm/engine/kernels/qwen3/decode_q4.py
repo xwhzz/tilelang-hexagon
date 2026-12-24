@@ -5,9 +5,10 @@ scales. Only the first stage embeds and only the last reads the untied head.
 Between them xs carries an fp32 residual by DMA. The token buffer is shared
 by the two ends. The final scalar is the pipeline step, relative to pos0.
 
-In a two-cDSP gang both members run every layer. Each computes disjoint
-output rows over all K slices, then gathers the complete vector by DMA.
-KV and the paired query heads stay local throughout.
+In a two-cDSP gang both members run every layer of their stage. Each
+computes disjoint output rows over all K slices, then gathers the complete
+vector by DMA. KV and the paired query heads stay local throughout. The last
+exchange of a stage leaves the complete residual in x for the next gang.
 """
 
 from dataclasses import replace
@@ -107,15 +108,12 @@ def stage_shapes(c: Config, shapes: dict, layers: range, *, tensor_parallel=Fals
     check("final_norm", (D,))
     local = {name: tuple(shapes[name]) for name in BUNDLE_ARGS}
     if tensor_parallel:
-        if layers != range(c.layers):
-            raise ValueError("both Qwen3 gang members must run every layer")
         for name in (*PROJECTIONS, "head"):
             for key in (name, name + ".scale"):
                 count, slices, rows, *rest = local[key]
                 local[key] = (count, slices, rows // 2, *rest)
         # Match the padded head split. The last embedding rows are unread.
         local["embed"], local["embed.scale"] = (padded // 2, D), (padded // 2,)
-        return local
     for name in STACKS:
         local[name] = (len(layers), *local[name][1:])
     if layers.start:
@@ -428,7 +426,7 @@ def make_decode(
         raise ValueError(f"Qwen3 stage exceeds {limit} addressable layers")
     for name in STACKS:
         sh[name] = (limit, *sh[name][1:])
-    vl = padded if tp else V if last else 32
+    vl = (padded if tp else V) if last else 32
 
     @T.prim_func
     def decode(
@@ -461,7 +459,7 @@ def make_decode(
         logits: T.Tensor((1, vl), "float32"),
         scores: T.Tensor((max_tokens,), "float32"),
         sampling: T.Tensor((2,), "float32"),
-        # A gang has no inter-stage residual. Bind its control page here.
+        # Gangs hand the residual on in x. Bind their control page here.
         xs: T.Tensor((1024,) if tp else (1, D), "int32" if tp else "float32"),
         times: T.Tensor(prof.shape(max_tokens, nw), "int64"),
         rank: T.int32,
@@ -495,7 +493,7 @@ def make_decode(
             gate = T.alloc_fragment((1, BLOCK), "float32")
             tv = T.alloc_shared((32,), "int32") if first else None
             erow = T.alloc_shared((1, D), "int8") if first else None
-            xv = T.alloc_shared((1, D), "float32") if not (first and last) else None
+            xv = T.alloc_shared((1, D), "float32") if not (tp or (first and last)) else None
             qkv = T.alloc_shared((1, DW + 2 * KW), "float32")
             att = T.alloc_fragment((1, DW), "float16")
             tmp = T.alloc_shared((1, HD), "float32")
@@ -566,6 +564,12 @@ def make_decode(
                     T.dma_wait()
                     for i, j in T.Parallel(1, D):
                         xf[i, j] = T.Cast("float32", erow[i, j]) * embed_s[token]
+            elif tp:
+                # The preceding gang joined after publishing its last exchange.
+                prof.start(clock)
+                T.dma_copy(x, xf)
+                T.dma_wait()
+                prof.stop(clock, prof.DMA)
             else:
                 T.dma_copy(xs, xv)
                 T.dma_wait()
@@ -673,22 +677,22 @@ def make_decode(
                         T.dma_wait()
                         prof.stop(clock, prof.DMA)
                         finish_head(proposals, tokens, logits, scores, t, n_forced, V, max_tokens, workers, True)
-                    if profile:
-                        prof.stop(clock, prof.TOTAL, 1)
-                        for p in T.unroll(len(prof.PHASES)):
-                            for j in T.unroll(len(prof.FIELDS)):
-                                times[t, w, p, j] = clock.words[p, j]
+                    prof.stop(clock, prof.TOTAL, 1)
                     # The pipeline joins both members before the next token.
                 else:
                     propose(st.head, 0, w, xq, sa, logits, cand, pos, sampling, D, V, VW, cooperative)
                     T.sync_grid()
                     if w == 0:
                         finish_head(cand, tokens, logits, scores, t, n_forced, V, max_tokens)
-            else:
+            elif not tp:
                 if w == 0:
                     T.copy(x, xv)
                     T.dma_copy(xv, xs)
                     T.dma_wait()
+            if profile:
+                for p in T.unroll(len(prof.PHASES)):
+                    for j in T.unroll(len(prof.FIELDS)):
+                        times[t, w, p, j] = clock.words[p, j]
 
             if streamed_kv:
                 # Only the new position is stored through cache. fetch_layer

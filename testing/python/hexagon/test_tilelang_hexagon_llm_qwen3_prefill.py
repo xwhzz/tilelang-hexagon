@@ -236,13 +236,17 @@ def test_tensor_parallel_8b_plan():
     _, smaller = stages.plan_qwen3(c, h, 16384, "auto", 4096, tensor_parallel=True, rows=512)
     assert max(smaller.check()) < smaller.budget
     with pytest.raises(ValueError, match="budget"):
-        stages.plan_qwen3(c, h, 17408, "auto", 4096, tensor_parallel=True, rows=512)
+        stages.plan_qwen3(c, h, 17408, 2, 4096, tensor_parallel=True, rows=512)
 
 
-def test_tensor_parallel_8b_lowers():
+@pytest.mark.parametrize("layers", [range(36), range(18), range(18, 36)], ids=["single", "first", "last"])
+def test_tensor_parallel_8b_lowers(layers):
     c = _wide(36)
     target = {"kind": "hexagon", "mcpu": "hexagonv73", "vtcm-capacity": 8 << 20}
-    fn = pp.make_prefill(c, _shapes(c), 512, 4096, 4096, workers=4, target=target, tensor_parallel=True)
+    fn = pp.make_prefill(c, _shapes(c), 512, 4096, 4096, layers, workers=4, target=target, tensor_parallel=True)
+    # Session compiles the kernels of both pairs in one unit.
+    role = "" if len(layers) == 36 else "_first_18" if layers.start == 0 else "_last_18"
+    assert fn.attrs["global_symbol"] == "prefill_qwen3_tp" + role
     ((_, src, params, _),) = lower_kernels([(fn, [])], target=target)
     # Per rank, in 64-column panels per layer, with all input slices.
     panels = [int(params[i].shape[1] * params[i].shape[2]) // 64 for i in (0, 2, 4, 6)]
@@ -252,7 +256,9 @@ def test_tensor_parallel_8b_lowers():
     # Drain each worker's DMA queue before worker zero publishes. Peers
     # must pass the next grid checkpoint before launching dependent DMAs.
     phases = src.split("tl_gang_barrier(")
-    assert len(phases) == 6 and "tl_gang_ok()" in src
+    first = layers.start == 0
+    assert len(phases) == 5 + first and "tl_gang_ok()" in src
+    assert ("embed_s_w[" in src) == first
     for before, after in zip(phases[:-1], phases[1:], strict=True):
         drain = before.rindex("tl_hexagon_dma_async_wait(tl_dma_async, 0)")
         assert before.rindex("dma_async_submit(") < drain < before.rindex("tl_cooperative_checkpoint(")
