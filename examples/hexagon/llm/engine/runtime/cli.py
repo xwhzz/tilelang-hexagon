@@ -37,7 +37,10 @@ def add_prefill_arguments(parser) -> None:
         "--w8a8", dest="w8a8", action="store_const", const=True, help="require the W8A8 prefill (an error if the bundle cannot)"
     )
     parser.add_argument(
-        "--workers", type=int, default=None, help="W8A8 prefill workers (Qwen3 supports four or six, with four for 1024 rows)"
+        "--workers",
+        type=int,
+        default=None,
+        help="W8A8 prefill workers (Qwen3 supports four or six, with four for 1024 rows; four per cDSP with --tensor-parallel)",
     )
     parser.add_argument(
         "--prefill-rows",
@@ -73,8 +76,7 @@ def add_placement_arguments(parser, *, scoring=False) -> None:
     parser.add_argument(
         "--tensor-parallel",
         action="store_true",
-        help="Qwen3 and LFM2-MoE: split every layer across cDSP domains 3 and 4, on one or two process pairs"
-        " (LFM2-MoE prompts then run through forced decode)",
+        help="Qwen3 and LFM2-MoE: split every layer across cDSP domains 3 and 4, on one or two process pairs",
     )
 
 

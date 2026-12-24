@@ -28,6 +28,7 @@ from engine.model.config import CONV, FULL, Config  # noqa: E402
 from engine.model.tiny import tiny_lfm2_moe_decode  # noqa: E402
 from engine.runtime import stages  # noqa: E402
 from engine.runtime.decoder import Decoder  # noqa: E402
+from engine.runtime.placement import normalize_placement  # noqa: E402
 from engine.weights import bundle  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
 from llm_test_utils import DEVICE, MULTI_PROCESS  # noqa: E402
@@ -271,6 +272,50 @@ def test_tensor_parallel_adds_a_pair_for_space(big):
     assert len(parts) == 4 and max(plan.check()) <= plan.budget
 
 
+@pytest.mark.parametrize("rows", [512, 1024])
+@pytest.mark.parametrize("processes", [2, 4])
+def test_tensor_parallel_prefill_plan(big, processes, rows):
+    """The prefill adds the exchanges, which every process maps, and each
+    process's scratch. The decode's buffers stay as they are."""
+    c, h = big
+    _, before = stages.plan_lfm2_moe(c, h, 4096, processes, 4096, target=V73, tensor_parallel=True)
+    options = {"target": V73, "tensor_parallel": True, "prefill_rows": rows}
+    parts, plan = stages.plan_lfm2_moe(c, h, 4096, processes, 4096, **options)
+    E, Fe, D = c.moe.experts, c.moe.ff, c.dim
+    added = {
+        "batch_x": rows * D * 4,
+        # The dense layers' hidden rows.
+        "hid": rows * c.ff * 2,
+        "codes": rows * D,
+        "hidden": (4 * rows + 64) * Fe * 2,
+        "routes": rows * (1 + 2 * 4) * 4 + rows // 8 * E * 4,
+    }
+    for key, size in added.items():
+        assert plan.buffers[key].processes is None and plan.buffers[key].nbytes == size, key
+    assert {k for k in plan.buffers if k not in before.buffers} == {*added, *((st.process, "prefill") for st in parts)}
+    for key, buf in before.buffers.items():
+        assert plan.buffers[key].nbytes == buf.nbytes and plan.buffers[key].processes == buf.processes, key
+    for st in parts:
+        assert plan.buffers[st.process, "prefill"].processes == [st.process]
+        assert plan.views[st.process, "queries"][2] == 16 * rows * 64 * 2
+        assert plan.views[st.process, "expert_out"][2] == (4 * rows + 512) * D // 2 * 4
+    assert max(plan.check()) <= plan.budget
+    # A profile a process.
+    placement = normalize_placement(c, h, 4096, 4096, processes, offline=True, profile_prefill=True, **options)
+    _, profiled = stages._plan_lfm2_moe(c, h, 4096, 4096, placement)
+    for st in parts:
+        shape = moe_prefill.profile_shape(c, st.layers, rows, 4096, 4, False)
+        assert (
+            profiled.views[st.index, "times"][0] == (st.process, "prefill") and profiled.views[st.index, "times"][2] == np.prod(shape) * 8
+        )
+
+
+def test_24b_tensor_parallel_prefill_fits():
+    c = _real_24b()
+    parts, plan = stages.plan_lfm2_moe(c, _header(c), 4096, "auto", 4096, target=V73, tensor_parallel=True, prefill_rows="auto")
+    assert len(parts) == 4 and max(plan.check()) <= plan.budget
+
+
 @pytest.fixture
 def no_build(monkeypatch):
     """Fail if an invalid request reaches a kernel, its lowering or a Session."""
@@ -290,10 +335,6 @@ def no_build(monkeypatch):
     [
         ({"processes": 1}, "no LFM2-MoE placement fits at 4096 positions .* layers 0 to 23 need at least"),
         ({"tensor_parallel": True}, "requires cDSP 4 on SA8650 Linux"),
-        ({"tensor_parallel": True, "w8a8": True}, "no W8A8 prefill with --tensor-parallel yet: prompts run through forced decode"),
-        ({"tensor_parallel": True, "prefill_rows": 512}, "Remove --w8a8, --workers, --profile-prefill and any --prefill-rows count"),
-        ({"tensor_parallel": True, "prefill_workers": 4}, "no W8A8 prefill with --tensor-parallel"),
-        ({"tensor_parallel": True, "profile_prefill": True}, "no W8A8 prefill with --tensor-parallel"),
         ({"tensor_parallel": True, "profile_decode": True}, "--profile-decode reports only Qwen3's phases"),
         ({"tensor_parallel": True, "streamed": True}, "--tensor-parallel requires resident process pairs .* without --streamed"),
         ({"tensor_parallel": True, "domains": [4, 3]}, "--tensor-parallel requires resident process pairs on --domains 3,4 or 3,4,3,4"),
@@ -322,6 +363,29 @@ def test_8b_rejected_before_any_kernel(big, no_build, monkeypatch, tmp_path, opt
     path = _write_header(tmp_path / "8b.header", big[1])
     with pytest.raises(ValueError, match=message):
         Decoder(path, "/data/local/tmp/lfm2-8b-a1b-rtn.bundle", **options)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"prefill_workers": 2}, "--tensor-parallel W8A8 prefill needs four workers per cDSP, got --workers 2"),
+        ({"prefill_rows": 100}, "must be a positive multiple of 128 rows, got 100"),
+        ({"prefill_rows": None, "w8a8": True}, "--prefill-rows none conflicts with --w8a8"),
+        ({"prefill_rows": 512, "w8a8": False}, "--no-w8a8 uses forced decode on LFM2-MoE"),
+        ({"prefill_rows": None, "profile_prefill": True}, "--profile-prefill requires W8A8 prefill"),
+        ({"max_pos": 4160, "max_tokens": 4160}, "128-aligned"),
+    ],
+)
+def test_tensor_parallel_prefill_rejected_before_any_kernel(big, no_build, monkeypatch, tmp_path, options, message):
+    from tilelang.hexagon import target
+    from tilelang.hexagon.runtime import config
+
+    # The board.
+    monkeypatch.setattr(config, "hlos", lambda: "linux")
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: "v73")
+    path = _write_header(tmp_path / "8b.header", big[1])
+    with pytest.raises(ValueError, match=message):
+        Decoder(path, "/data/local/tmp/lfm2-8b-a1b-rtn.bundle", tensor_parallel=True, **options)
 
 
 def test_config_allows_q4_only():
@@ -545,7 +609,7 @@ def test_tensor_parallel_loading(moe_bundle, host_session, monkeypatch, processe
     h = bundle.read_header(path)
     # Two K-slices of w1 and w3, or of a smaller projection more.
     monkeypatch.setattr(stages, "LOAD_BYTES", 1 << 20)
-    d = Decoder(path, path if device_file else None, 128, 64, tensor_parallel=True, processes=processes)
+    d = Decoder(path, path if device_file else None, 128, 64, tensor_parallel=True, processes=processes, prefill_rows=None)
     try:
         assert d.prefill_rows is None and not d.w8a8 and d.session.domains == (3, 4) * (processes // 2)
         assert [st.rank for st in d.stages] == [0, 1] * (processes // 2)
@@ -600,7 +664,7 @@ def test_two_pairs_pipeline(moe_bundle, host_session):
     """Call grouping, the control stage's process, and the KV and conv state
     that the ranks' halves make up, over a chat checkpoint and a reset."""
     c, path = moe_bundle
-    d = Decoder(path, max_pos=128, max_tokens=64, domains=[3, 4, 3, 4], tensor_parallel=True)
+    d = Decoder(path, max_pos=128, max_tokens=64, domains=[3, 4, 3, 4], tensor_parallel=True, prefill_rows=None)
     try:
         s, page, seen = d.session, d.stages[0].control, []
         assert page.nbytes == runtime.Session.control_bytes(3) and d.stops.processes == (2,)
@@ -677,6 +741,94 @@ def test_prefill_bindings_and_calls(moe_bundle, host_session, tmp_path, options,
         d.prefill([5, 8, 1])
         d.prefill([5, 8], 3)
         assert d.session.calls == [("prefill", 0, 3, 0, 1), (0, 2)]
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize("processes", [2, 4])
+@pytest.mark.parametrize("profile", [False, True], ids=["plain", "profile"])
+def test_tensor_parallel_prefill_bindings_and_calls(moe_bundle, host_session, processes, profile):
+    """Both ranks' prefill arguments: the decode's halves and state, one copy
+    of each exchange, a scratch of their own; and a gang a batch and a pair."""
+    from engine.kernels.common.profile_prefill import MOE_PHASES, moe_profile_words
+
+    c, path = moe_bundle
+    d = Decoder(path, max_pos=512, max_tokens=300, prefill_rows=128, tensor_parallel=True, processes=processes, profile_prefill=profile)
+    try:
+        pairs = processes // 2
+        assert d.w8a8 and d.prefill_rows == 128 and d.prefill_workers == 4 and not d.adaptive_prefill
+        assert [st.prefill_kernel for st in d.stages] == [i // 2 for i in range(processes)]
+        assert d.prefill_first == pairs and len(d.session.kernels) == 2 * pairs + 1
+        names = [*moe_prefill.GANG_ARGS[:-1], *(["times"] if profile else []), "control"]
+        for st in d.stages:
+            assert st.prefill[-1] == st.rank
+            args = dict(zip(names, st.prefill[:-1], strict=True))
+            plans = d.session.kernels[d.prefill_first + st.prefill_kernel].plans
+            assert len(plans) == len(names) + 4 and [b.nbytes for b in st.prefill[:-1]] == [p.nbytes for p in plans[: len(names)]]
+            decode = dict(zip(moe.GANG_ARGS, st.decode))
+            for name in (*moe.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "conv_state", "tokens", "control"):
+                assert args[name] is decode[name], name
+            for name in moe_prefill.SHARED:
+                assert args[name].processes == tuple(range(processes)), name
+            for name in ("queries", "expert_out", *(["times"] if profile else [])):
+                assert args[name].processes == (st.process,), name
+        for a, b in stages.gangs(d.stages):
+            for name, x, y in zip(names, a.prefill, b.prefill):
+                if name in moe_prefill.SHARED:
+                    assert (x.id, x.offset, x.nbytes) == (y.id, y.offset, y.nbytes), name
+
+        seen = []
+
+        def pipeline(calls, steps, *, control):
+            assert control is d.stages[0].control and len(calls) == pairs
+            for gang in calls:
+                assert [args[-4] for _, _, args in gang] == [0, 1]
+                pos0, n, step = gang[0][2][-3:]
+                kernels = {k.index for k, _, _ in gang}
+                assert len(kernels) == 1
+            seen.append(("prefill" if min(kernels) >= pairs else "decode", pos0, n, step.first, steps))
+
+        d.session.pipeline = pipeline
+        d.prefill(list(range(300)), 5)
+        d.prefill([5, 8, 1])
+        d.prefill([5, 8], 3)
+        assert seen[:2] == [("prefill", 5, 300, 0, 3), ("prefill", 0, 3, 0, 1)]
+        assert len(seen) == 3 and seen[2][0] == "decode" and seen[2][-1] == 2
+        if profile:
+            words = moe_profile_words(c.moe.experts)
+            for st, times in zip(d.stages, d.phase_times, strict=True):
+                assert times.nbytes == 3 * len(st.layers) * 4 * words * 8
+                times.write(torch.full((times.nbytes // 8,), st.rank, dtype=torch.int64))
+            phases, _ = d.prefill_profile(300, details=True)
+            assert phases.shape == (3, c.layers, 8, len(MOE_PHASES))
+            assert (phases[:, :, :4] == 0).all() and (phases[:, :, 4:] == 1).all()
+            assert d.prefill_expert_profile(300)[0].shape == (3, c.layers, 8, c.moe.experts)
+    finally:
+        d.close()
+
+
+def test_tensor_parallel_prefill_falls_back_to_512_rows(moe_bundle, host_session, monkeypatch):
+    """When VTCM does not hold the adaptive kernel, the buffers of 512 rows
+    in the tensor-parallel plan."""
+    from tvm.error import InternalError
+
+    c, path = moe_bundle
+    lower = runtime.lower_kernels
+
+    def short(kernels, target):
+        # The residual's rows are the kernel's largest batch.
+        for func, _ in kernels:
+            if any(tuple(b.shape) == (1024, c.dim) for b in func.buffer_map.values()):
+                raise InternalError("the kernel needs 9 MiB in simultaneous VTCM arenas")
+        return lower(kernels, target)
+
+    monkeypatch.setattr(runtime, "lower_kernels", short)
+    d = Decoder(path, max_pos=2048, max_tokens=2048, tensor_parallel=True)
+    try:
+        assert d.tensor_parallel and d.prefill_rows == 512 and not d.adaptive_prefill
+        assert d.batch_x.nbytes == 512 * c.dim * 4 and [st.rank for st in d.stages] == [0, 1]
+        hidden = dict(zip(moe_prefill.GANG_ARGS, d.stages[1].prefill))["hidden"]
+        assert hidden.nbytes == (512 * c.moe.top_k + 64) * c.moe.ff * 2
     finally:
         d.close()
 
@@ -916,8 +1068,8 @@ def test_cli(big, monkeypatch, tmp_path, capsys):
 @pytest.mark.parametrize(
     ("script", "options", "message"),
     [
-        ("bench", "--tensor-parallel --w8a8", "no W8A8 prefill with --tensor-parallel"),
-        ("bench", "--tensor-parallel --prefill-rows 512", "no W8A8 prefill with --tensor-parallel"),
+        ("bench", "--tensor-parallel --prefill-rows 100", "must be a positive multiple of 128 rows"),
+        ("bench", "--tensor-parallel --overlap", "LFM2-MoE does not overlap prefill batches yet"),
         ("bench", "--tensor-parallel --profile-decode", "--profile-decode reports only Qwen3's phases"),
         ("bench", "--domains 3,4 --overlap", "LFM2-MoE does not overlap prefill batches yet"),
         ("bench", "--streamed-kv", "LFM2-MoE keeps its KV resident"),

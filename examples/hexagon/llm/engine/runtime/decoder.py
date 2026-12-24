@@ -43,12 +43,13 @@ class Decoder:
     cDSPs run every Qwen3 or LFM2-MoE layer together. One process on each
     cDSP holds half of all layers. If they do not fit, or with
     `processes=4`, two such pairs each hold a contiguous layer range and run
-    in strict turns. LFM2-MoE prompts then run through forced decode.
+    in strict turns.
 
     LFM2-MoE prefills with its W8A8 kernel (prefill_moe_w8a8.py), on as
-    many workers as the DSP runs (six on v79, four on v73), in 512-row
-    batches, or in 1024-row batches for prompts of 1024 rows or more where
-    the target's VTCM holds them ("auto"). Prompts of one or two tokens, and
+    many workers as the DSP runs (six on v79, four on v73; four per cDSP
+    with tensor parallelism), in 512-row batches, or in 1024-row batches for
+    prompts of 1024 rows or more where the target's VTCM holds them
+    ("auto"). Prompts of one or two tokens, and
     all of them with `prefill_rows=None` or `w8a8=False`, run through forced
     decode.
 
@@ -61,7 +62,7 @@ class Decoder:
     requires it. Its `prefill_workers` default to the DSP's worker capacity
     (prefill_worker_count). Qwen3 defaults to 512 rows and six v79 or
     four v73 workers. Its 1024-row schedule uses four workers on either.
-    Tensor-parallel Qwen3 uses four workers per cDSP. For any Qwen3
+    Tensor parallelism uses four workers per cDSP. For any Qwen3
     placement, set w8a8=False or prefill_rows=None for decode only.
     Set profile_prefill to record phase cycles."""
 
@@ -397,6 +398,7 @@ class Decoder:
 
     def prefill_profile(self, n, *, details=False):
         """Phase intervals and optionally their subcounters, by batch, layer and worker.
+        With tensor parallelism, rank 1's workers follow rank 0's.
         LFM2-MoE's phases are profile_prefill.MOE_PHASES, its counters MOE_COUNTERS."""
 
         words = self._prefill_words(n)
@@ -413,7 +415,9 @@ class Decoder:
 
     def prefill_expert_profile(self, n):
         """LFM2-MoE: each expert's rows and its cycles from its gather to its
-        last barrier, by batch, layer (0 for dense layers), worker and expert."""
+        last barrier, by batch, layer (0 for dense layers), worker and expert.
+        Tensor parallel: the cycles of its two parts, without the exchange of
+        all the hidden rows between them."""
         if not self.moe:
             raise ValueError("only LFM2-MoE's prefill profiles its experts")
         words = self._prefill_words(n)
@@ -435,14 +439,9 @@ class Decoder:
             ticks = torch.frombuffer(bytearray(buf.read(8 * math.prod(shape))), dtype=torch.int64)
             return ticks.view(shape)
 
-        if self.moe:
-            tail = (self.prefill_workers, moe_profile_words(self.c.moe.experts))
-            return torch.cat([read(buf, (len(st.layers), *tail)) for buf, st in zip(self.phase_times, self.stages, strict=True)], dim=1)
-        if self.qwen3:
-            parts = [
-                read(buf, (len(st.layers), self.prefill_workers, PROFILE_WORDS))
-                for buf, st in zip(self.phase_times, self.stages, strict=True)
-            ]
+        if self.qwen3 or self.moe:
+            size = moe_profile_words(self.c.moe.experts) if self.moe else PROFILE_WORDS
+            parts = [read(buf, (len(st.layers), self.prefill_workers, size)) for buf, st in zip(self.phase_times, self.stages, strict=True)]
             if self.tensor_parallel:
                 parts = [torch.cat(pair, dim=2) for pair in stages.gangs(parts)]
             words = torch.cat(parts, dim=1)

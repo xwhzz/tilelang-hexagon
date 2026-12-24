@@ -22,10 +22,9 @@ A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
 auto`), its layers split among them (stages.plan_stages). LFM2-MoE prefills
-with its W8A8 kernel on the layer split (`--processes`, `--domains`) or
-`--streamed`, in 512-row batches, or 1024-row batches for ppN of 1024 or
-more; `--prefill-rows none` and `--tensor-parallel` run the prompt through
-forced decode.
+with its W8A8 kernel on every placement, in 512-row batches, or 1024-row
+batches for ppN of 1024 or more; `--prefill-rows none` runs the prompt
+through forced decode.
 """
 
 import argparse

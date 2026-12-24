@@ -132,6 +132,51 @@ def test_tiny_stages_lower(moe_bundle, arch, workers):
         assert "HAP_perf_get_pcycles" not in src
 
 
+def test_tensor_parallel_shapes():
+    """A gang member's arguments for LFM2-8B-A1B: halves of the weights, the
+    state, the queries' heads and the experts' output columns, and the
+    exchanges of whole rows."""
+    c = _real_config()
+    shapes, tb = real_shapes(c), 1024
+    a = pk.prefill_shapes(c, shapes, range(24), tb, 4096, 4096, tensor_parallel=True)
+    assert tuple(a) == pk.GANG_ARGS
+    half, whole = (pk.prefill_shapes(c, shapes, range(13), tb, 4096, 4096, tensor_parallel=tp) for tp in (True, False))
+    for name in ("batch_x", "hid", "codes", "moe.router", "conv", "tokens"):
+        assert half[name] == whole[name], name
+    assert a["moe.w13"] == ((704, 1, 1792, 2048), "int4") and a["moe.w2"] == ((704, 2, 1024, 896), "int4")
+    assert a["embed"] == ((32768, 2048), "int8") and a["kv_k"] == ((6, 4, 4096, 64), "float32")
+    assert a["conv_state"] == ((18, 2, 1024), "float32") and a["queries"] == ((16, tb, 64), "float16")
+    assert a["expert_out"] == ((4 * tb + 512, 1024), "float32")
+    # 64 rows past the last: an expert's last store covers a whole block.
+    assert a["hidden"] == ((4 * tb + 64, 1792), "float16")
+    # Of 32 rows: scales, experts, weights and 4 groups' counts of 32 experts.
+    assert a["routes"] == ((tb // 64, 2 * (32 * 9 + 4 * 32)), "int32")
+    dense = pk.prefill_shapes(c, shapes, range(2), tb, 4096, 4096, tensor_parallel=True)
+    assert dense["hidden"] == ((1, 64), "float16") and dense["routes"] == ((1, 32), "int32")
+    with pytest.raises(ValueError, match="needs 4 workers per cDSP, got 6"):
+        pk.make_prefill(c, shapes, tb, 4096, 4096, workers=6, tensor_parallel=True)
+
+
+@pytest.mark.parametrize("profile", [False, True], ids=["plain", "profile"])
+def test_tensor_parallel_stages_lower(moe_bundle, profile):
+    """One kernel for both members, its barriers unconditional. Gang barriers:
+    the embedding's, the operator's two, a dense FFN's two and a MoE FFN's
+    three, each between two of the workers' own."""
+    c, path = moe_bundle
+    shapes = {k: tuple(t["shape"]) for k, t in bundle.read_header(path)["tensors"].items()}
+    target = {"kind": "hexagon", "mcpu": "hexagonv73"}
+    # The other barriers: three in the operator, three in a dense FFN and
+    # seven in a MoE FFN.
+    for layers, gang, local in ((range(5), 1 + 2 + 2 + 3, 3 + 3 + 7), (range(3, 5), 2 + 3, 3 + 7), (range(1), 1 + 2 + 2, 3 + 3)):
+        func = pk.make_prefill(c, shapes, ROWS, MAX_POS, MAX_POS, layers, workers=4, tensor_parallel=True, profile=profile)
+        assert len(func.params) == len(pk.GANG_ARGS) + 4 + profile
+        ((name, src, _, _),) = lower_kernels([(func, [])], target=target)
+        assert name == f"prefill_lfm2_moe_tp_{layers.start}_{layers.stop}_kernel"
+        assert src.count("tl_gang_barrier(") == gang, layers
+        assert src.count("tl_cooperative_checkpoint(") == 2 * gang + local, layers
+        assert "tl_gang_ok(" in src
+
+
 @pytest.mark.parametrize("arch", ["v73", "v79"])
 def test_profiled_stage_lowers(moe_bundle, arch):
     """--profile-prefill: the profile follows the buffer arguments, and the
@@ -528,6 +573,77 @@ def test_domains_match_the_reference_device(moe_bundle):
     assert torch.equal(across["prefill"][1], local["prefill"][1]) and across["prefill_ids"] == local["prefill_ids"]
 
 
+def _exact_run(path, rows, prompt, **options) -> tuple:
+    """Prompts of several lengths and positions through the prefill, then
+    greedy, streamed and chat tokens; and the state, residual and logits that
+    each leaves."""
+    from engine.runtime.decoder import Decoder
+
+    max_pos = 2048 if rows == "auto" else MAX_POS
+    d = Decoder(path, max_pos=max_pos, max_tokens=max_pos, prefill_rows=rows, **options)
+    try:
+        ids, tensors = [], []
+
+        def prefill(tokens, pos0=0):
+            d.prefill(tokens, pos0)
+            n, R = len(tokens), d.prefill_rows
+            if n > 2:
+                R = 512 if d.adaptive_prefill and n < 1024 else R
+                last = (n - 1) % R + 1
+                tensors.append(torch.frombuffer(bytearray(d.batch_x.read(last * d.c.dim * 4)), dtype=torch.float32))
+            tensors.extend([d.conv_states(), *(t for k, v, _ in d.kv_positions(pos0 + n) for t in (k, v))])
+
+        def continue_from(token, pos0):
+            out, logits = d.run([token], pos0, CONTINUE, 1)
+            ids.append(out)
+            tensors.append(logits)
+
+        n = len(prompt) - 1
+        # Whole and partial batches; three tokens, whose routes leave experts
+        # without rows; and one and two tokens, through forced decode.
+        for count in (n, 3, 2, 1):
+            d.reset()
+            prefill(prompt[:count])
+            continue_from(prompt[count], count)
+        # The prompt in parts: the later ones start within a batch and within
+        # a block of rows, the last continues a decode.
+        d.reset()
+        prefill(prompt[:70])
+        prefill(prompt[70:n], 70)
+        continue_from(prompt[n], n)
+        prefill(prompt[:37], n + CONTINUE)
+        continue_from(prompt[37], n + CONTINUE + 37)
+        # Streamed tokens, and a chat whose second turn continues the first
+        # and whose third departs from the second's reply.
+        streamed = [t for part in d.stream(prompt[:200], 6) for t in part]
+        assert streamed == d.generate(prompt[:200], 6)
+        chat, turns = prompt[:200], []
+        for extra in (prompt[200:240], prompt[240:280], []):
+            turns.append([t for part in d.stream(chat, 6, reuse=True) for t in part])
+            tensors.extend([d.conv_states(), *(t for k, v, _ in d.kv_positions(len(chat) + 5) for t in (k, v))])
+            chat = [*chat, *(turns[-1] if len(turns) == 1 else turns[-1][:1]), *extra]
+        return (ids, streamed, turns), tensors
+    finally:
+        d.close()
+
+
+@pytest.mark.skipif(
+    __import__("os").environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or __import__("os").environ.get("TL_HEXAGON_DOMAINS") != "3,4",
+    reason="requires both SA8650 cDSPs",
+)
+@pytest.mark.parametrize(("processes", "rows"), [(2, ROWS), (4, ROWS), (2, "auto")], ids=["one_pair", "two_pairs", "adaptive"])
+def test_tensor_parallel_prefill_device(moe_bundle, processes, rows):
+    """One and two process pairs against the layer split's W8A8 prefill, bit
+    for bit; the adaptive kernel with a 1024-row batch and a partial one."""
+    c, path = moe_bundle
+    prompt = _prompt(c, 1100 if rows == "auto" else N)
+    want, want_tensors = _exact_run(path, rows, prompt, domains=[3, 4])
+    got, tensors = _exact_run(path, rows, prompt, tensor_parallel=True, processes=processes)
+    assert got == want
+    for i, (a, b) in enumerate(zip(tensors, want_tensors, strict=True)):
+        assert torch.isfinite(a).all() and torch.equal(a, b), i
+
+
 def _layers_run(c, path, prompt, monkeypatch) -> tuple:
     """A stage a layer on one process, each stage's kernel a pipeline call
     of one batch: each layer's output residual (batch_x), then the KV cache
@@ -568,6 +684,9 @@ def test_device_runs_on_a_host_session(moe_bundle, host_session, monkeypatch):
         run = _run(c, path, prompt, **options)
         assert len(run["prefill_ids"]) == len(run["decode_ids"]) == CONTINUE + 1
         assert len(run["prefill"][0]) == len(c.attention_layers) and run["prefill"][1].shape == (3, 2, c.dim)
+    for rows, n in ((ROWS, N), ("auto", 1100)):
+        (ids, streamed, turns), tensors = _exact_run(path, rows, _prompt(c, n), domains=[3, 4])
+        assert len(ids) == 6 and len(streamed) == 6 and len(turns) == 3 and all(torch.is_tensor(t) for t in tensors)
     plain, profiled = _profile_run(c, path, prompt[:-1])
     assert "phases" not in plain and profiled["phases"].shape[:2] == profiled["rows"].shape[:2] == (3, c.layers)
     # Last: it plans a stage a layer for the rest of the test.

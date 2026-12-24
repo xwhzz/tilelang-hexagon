@@ -130,10 +130,10 @@ def _pair_processes(c, processes, domains, streamed, stream_flag):
     return count, chosen
 
 
-def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, prefill_workers, w8a8, profile_prefill, profile_decode):
+def _moe_options(*, streamed_kv, overlap, prefill_rows, w8a8, profile_decode):
     """Reject what LFM2-MoE's stages cannot run yet. Return its prefill rows:
     W8A8 by default; --no-w8a8 or --prefill-rows none run prompts through
-    forced decode, as tensor parallel always does."""
+    forced decode."""
     if overlap:
         raise ValueError("LFM2-MoE does not overlap prefill batches yet. Use --domains 3,4 without --overlap")
     if streamed_kv:
@@ -143,13 +143,6 @@ def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, prefill
     if w8a8 is False:
         if prefill_rows not in ("auto", None):
             raise ValueError(f"--no-w8a8 uses forced decode on LFM2-MoE and conflicts with --prefill-rows {prefill_rows}")
-        return None
-    if tensor_parallel:
-        if w8a8 or prefill_rows not in ("auto", None) or prefill_workers is not None or profile_prefill:
-            raise ValueError(
-                "LFM2-MoE has no W8A8 prefill with --tensor-parallel yet: prompts run through forced decode. "
-                "Remove --w8a8, --workers, --profile-prefill and any --prefill-rows count, or use --domains 3,4 without --tensor-parallel"
-            )
         return None
     return prefill_rows
 
@@ -207,11 +200,8 @@ def normalize_placement(
         prefill_rows = _moe_options(
             streamed_kv=streamed_kv,
             overlap=overlap,
-            tensor_parallel=tensor_parallel,
             prefill_rows=prefill_rows,
-            prefill_workers=prefill_workers,
             w8a8=w8a8,
-            profile_prefill=profile_prefill,
             profile_decode=profile_decode,
         )
     elif not qwen3:
@@ -265,12 +255,12 @@ def normalize_placement(
         arch = "v73" if offline and target is None and domains and 4 in domains else target_arch(target)
     if c.is_moe and rows and workers is None:
         # The DSP's worker capacity, which the stages' cooperative grids take.
-        workers = 6 if arch == "v79" else 4
+        workers = 6 if arch == "v79" and not tensor_parallel else 4
+    if qwen3 and rows and workers is None:
+        workers = 6 if arch == "v79" and rows <= 512 and not tensor_parallel else 4
+    if tensor_parallel and rows and workers != 4:
+        raise ValueError(f"--tensor-parallel W8A8 prefill needs four workers per cDSP, got --workers {workers}")
     if qwen3 and rows:
-        if workers is None:
-            workers = 6 if arch == "v79" and rows <= 512 and not tensor_parallel else 4
-        if tensor_parallel and workers != 4:
-            raise ValueError(f"--tensor-parallel W8A8 prefill needs four workers per cDSP, got --workers {workers}")
         schedule(c, {k: t["shape"] for k, t in header["tensors"].items()}, rows, workers)
     if not offline and arch in ("v73", "v79") and workers is not None:
         capacity = 4 if arch == "v73" else 6
