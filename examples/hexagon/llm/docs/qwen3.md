@@ -235,6 +235,17 @@ Board decode varies with the board's state. With the same code, tensor-parallel 
 ranged from about 10.3 to 12.5 t/s across sessions and reboots, and prefill
 moved by a few percent. DSP-side power votes did not change it.
 
+Two process pairs run as fast as one within that variation. Alternating
+one, two, two and one pair at 4096 positions gave tg128 of 12.0, 11.1, 11.8
+and 10.9 t/s with the GPTQ bundle.
+
+At 33024 positions, with the GPTQ bundle and one run each:
+
+| Placement | pp32768 | tg128 at depth 32768 |
+|---|---:|---:|
+| Layer split, `--domains 3,4,3,4` | 141.5 | 3.4 |
+| Tensor parallel, two pairs | 267.7 | 5.0 |
+
 There is no full-NPU llama.cpp number for this board. Its Hexagon backend
 opens only one cDSP per process on this BSP. A split that keeps some layers
 on the CPU runs, but far slower.
@@ -259,8 +270,9 @@ usable context.
 | Board, overlapped prefill | 16640 | 16896 |
 | Board, tensor parallel with prefill | 16896 | 17152 |
 | Board, tensor parallel, decode only (`--no-w8a8`) | 17152 | 17408 |
+| Board, tensor parallel on two pairs, `--domains 3,4,3,4` | 40960 | — |
 
-The tensor-parallel rows fix `--domains 3,4`. Without a fixed process count
+The other tensor-parallel rows fix `--domains 3,4`. 40960 is the kernels' own limit. Without a fixed process count
 or domain list, tensor parallel can add a second process pair and the layer
 split can add a process.
 At 20480 positions the planner selects 11/14/11 on v73 and 18/18 on v79.
