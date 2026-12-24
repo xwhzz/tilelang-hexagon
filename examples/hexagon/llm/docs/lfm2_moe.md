@@ -258,7 +258,7 @@ These measurements use the RTN bundle at 4096 positions. Each figure is the mean
 - **llama.cpp** is build `15fcfc7`, measured with `llama-bench -p 512,1024 -n 128 -r 5`, using its integer HMX matmuls (`GGML_HEXAGON_MM_SELECT=3`). Its runs read `LiquidAI/LFM2-8B-A1B-GGUF`'s `LFM2-8B-A1B-Q4_0.gguf`.
 - **Greedy decode.** For the prompt above, the 32 reply tokens equal the host's on the phone and on the board, through the prefill and through forced decode alike. The host runs the prefill's emulation and the decode reference, and is teacher-forced with the device's tokens.
 - **Perplexity.**
-  - On 4 WikiText-2 windows through forced decode, the phone scores 16.2159 and the board 16.2278, against 16.2308 for the host's decode arithmetic.
+  - On 4 WikiText-2 windows through forced decode, the phone scores 16.2160 and the board 16.2206, against 16.2308 for the host's decode arithmetic.
   - The prefill's host emulation scores 16.3176 on the same windows, 0.5 % above. LFM2-1.2B's W8A8 prefill shows the same cost.
 - **Where the prefill's time goes.** `--profile-prefill` reports cycles per phase, layer and worker. At 512 rows on the phone, the experts' gate/up and down take most of the batch, and their Q4-to-int8 weight conversion is about a third of it. Every expert is converted once a batch, however few rows it has, so longer batches amortize it.
 
