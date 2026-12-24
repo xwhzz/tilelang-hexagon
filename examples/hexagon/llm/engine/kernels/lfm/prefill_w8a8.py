@@ -247,26 +247,26 @@ def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, 
 
 
 @T.macro
-def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col, valid):
+def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col, valid, span: int = GATE_ROWS):
     start(bf, 0)
-    # Two 128-row slots. Both are free after the panel waits. Drain the old
-    # slot only when it will be overwritten, keeping the newer write in flight.
+    # Two slots of `span` rows. Both are free after the panel waits. Drain the
+    # old slot only when it will be overwritten, keeping the newer write in flight.
     start(bf, 2)
-    if chunk % (GATE_ROWS // R) == 0 and chunk >= 2 * (GATE_ROWS // R):
+    if chunk % (span // R) == 0 and chunk >= 2 * (span // R):
         wait(bf, 1)
     else:
         # Four prefetched weight/scale groups and one older output may remain.
         wait(bf, 5)
     finish(bf, 2, GATE_WAIT)
-    out_row = row % (2 * GATE_ROWS)
+    out_row = row % (2 * span)
     start(bf, 2)
     gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, bf.out_ring, out_row, valid, bf.cycles if bf.profile else None)
     finish(bf, 2, GATE_MAP)
-    if (chunk + 1) % (GATE_ROWS // R) == 0:
-        block = chunk // (GATE_ROWS // R)
-        first = block * GATE_ROWS
-        begin = block % 2 * GATE_ROWS
-        store_hidden(bf, bf.out_ring[begin : begin + GATE_ROWS, :], first, col, GATE_ROWS)
+    if (chunk + 1) % (span // R) == 0:
+        block = chunk // (span // R)
+        first = block * span
+        begin = block % 2 * span
+        store_hidden(bf, bf.out_ring[begin : begin + span, :], first, col, span)
     finish(bf, 0, EPILOGUE)
 
 
@@ -278,9 +278,12 @@ def fetch_first_panel(bf, layer, W, S, col, tile):
 
 
 @T.macro
-def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=None):
+def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=None, span: int = GATE_ROWS):
     """`then` is the next phase's first panel (W, S, column, tile), fetched
-    into the free raw slot once this worker's last panels are converted."""
+    into the free raw slot once this worker's last panels are converted.
+    The rows run in blocks of `span`, a multiple of 64: the hidden rows of
+    each block go out together, and a block's rows past `valid` are computed
+    too."""
     tile = bf.weights[D]
     su = T.alloc_shared((B,), "float32")
     bias = T.alloc_shared((B,), "int32")
@@ -306,20 +309,21 @@ def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=Non
     start(bf, 0)
     gate_scales(bf.sw, su, hg, hu, panel_ok)
     finish(bf, 0, EPILOGUE)
-    for chunk in T.serial(T.ceildiv(valid, ATT) * (ATT // R)):
+    for chunk in T.serial(T.ceildiv(valid, span) * (span // R)):
         row = chunk * R
         start(bf, 0)
         gemm_chunk(bf.aq, row, tile.w, bf.narrow, bf.bias, bf.shift, D)
         gemm_chunk(bf.aq, row, bf.up_weight, up, bias, shift, D)
         finish(bf, 0, GEMM)
-        write_gate_chunk(bf, bf.narrow, up, bf.sa, row, bf.sw, su, hg, hu, panel_ok, chunk, col, valid)
+        write_gate_chunk(bf, bf.narrow, up, bf.sa, row, bf.sw, su, hg, hu, panel_ok, chunk, col, valid, span)
 
 
 @T.macro
-def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int, weight=None):
+def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int, weight=None, span: int = ATT):
     """The hidden rows [base, base + valid) for down, each K-slice with its
-    own scale. weight(r), if given, multiplies the scale of row base + r: a
-    MoE expert's routing weight."""
+    own scale, in blocks of `span` rows, the rows past valid of the last too.
+    weight(r), if given, multiplies the scale of row base + r: a MoE expert's
+    routing weight."""
     start(bf, 0)
     rows = DOWN_ROWS
     width = parts * K
@@ -329,7 +333,7 @@ def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int, weigh
     lanes = T.ceildiv(rows * parts, 32) * 32
     den = T.alloc_shared((lanes,), "float32")
     rec = T.alloc_shared((lanes,), "float32")
-    groups = T.ceildiv(valid, ATT) * (ATT // rows)
+    groups = T.ceildiv(valid, span) * (span // rows)
     waves = T.ceildiv(groups - bf.worker, nw)
     if bf.worker < groups:
         first = base + bf.worker * rows

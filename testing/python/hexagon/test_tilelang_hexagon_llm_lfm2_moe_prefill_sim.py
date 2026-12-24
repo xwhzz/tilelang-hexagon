@@ -25,7 +25,8 @@ from test_tilelang_hexagon_llm_qwen3_decode_sim import _simulate
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
 from engine.kernels.common.moe import route  # noqa: E402
 from engine.kernels.lfm import prefill_moe_w8a8 as pk  # noqa: E402
-from engine.kernels.lfm.prefill_w8a8 import DOWN_ROWS, quantize_down  # noqa: E402
+from engine.kernels.common.w8a8 import ATT, R  # noqa: E402
+from engine.kernels.lfm.prefill_w8a8 import DOWN_ROWS, GATE_ROWS, gate_scales, quantize_down, write_gate_chunk  # noqa: E402
 from engine.weights import moe  # noqa: E402
 from engine.weights.evaluate import BundleModel  # noqa: E402
 from engine.weights.w8a8 import quantize_rows  # noqa: E402
@@ -295,10 +296,64 @@ def test_gather_waves(arch, tmp_path):
         assert not rows[padded:].any() and not sa[padded:].any()
 
 
-def test_hidden_rows_with_routing_weights(arch, tmp_path):
+def test_gate_chunks_in_64_row_blocks(arch, tmp_path):
+    """The experts' gate/up epilogue in 64-row blocks (write_gate_chunk with
+    span R), each block's hidden rows stored from a two-slot ring: the rows
+    LFM2's 128-row blocks give, bit for bit, and none past the last block."""
+    valid, F, n = 300, 128, 384
+
+    @T.prim_func
+    def kernel(
+        gate: T.Tensor((n, 64), "int16"),
+        up: T.Tensor((n, 64), "int16"),
+        sa: T.Tensor((n,), "float32"),
+        by128: T.Tensor((n, F), "float16"),
+        by64: T.Tensor((n, F), "float16"),
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            T.annotate_dma_only(by128, by64)
+            sa_v = T.alloc_global((n,), "float32", scope="global.vtcm")
+            narrow = T.alloc_shared((R, 64), "int16")
+            up_v = T.alloc_shared((R, 64), "int16")
+            sg = T.alloc_shared((64,), "float32")
+            su = T.alloc_shared((64,), "float32")
+            hg = T.alloc_shared((64,), "float16")
+            hu = T.alloc_shared((64,), "float16")
+            ok = T.alloc_shared((1,), "int32")
+            T.copy(sa, sa_v)
+            for j in T.Parallel(64):
+                sg[j] = T.float32(2**-12)
+                su[j] = T.float32(2**-11)
+            gate_scales(sg, su, hg, hu, ok)
+            for span, hid in ((ATT, by128), (R, by64)):
+                bf = SimpleNamespace(worker=0, profile=False, out_ring=T.alloc_shared((2 * GATE_ROWS, 64), "float16"), hid=hid)
+                for c in T.serial(T.ceildiv(valid, span) * (span // R)):
+                    T.copy(gate[c * R : c * R + R, :], narrow)
+                    T.copy(up[c * R : c * R + R, :], up_v)
+                    write_gate_chunk(bf, narrow, up_v, sa_v, c * R, sg, su, hg, hu, ok, c, 0, valid, span)
+                T.dma_wait()
+
+    rng = np.random.default_rng(23)
+    gate, up = (torch.from_numpy(rng.integers(-20000, 20000, (n, 64)).astype(np.int16)) for _ in range(2))
+    # Rows of the fp16 path, and two chunks of the fp32 one: a scale too
+    # large for half in each.
+    sa = torch.full((n,), 2.0**-6)
+    sa[[70, 200]] = 4.0
+    blank = torch.full((n, F), 7.0, dtype=torch.float16)
+    ((by128, by64),) = _simulate(tmp_path, arch, kernel, [[gate, up, sa, blank, blank.clone()]], 2)
+    assert not torch.equal(by128[:valid, :64], blank[:valid, :64])
+    assert torch.equal(by64[:valid, :64].view(torch.int16), by128[:valid, :64].view(torch.int16))
+    # The 64-row blocks end at row 320; the 128-row blocks wrote to 384.
+    assert torch.equal(by64[320:], blank[320:]) and not torch.equal(by128[320:384, :64], blank[320:384, :64])
+
+
+@pytest.mark.parametrize(("rows", "span"), [(100, ATT), (40, R)])
+def test_hidden_rows_with_routing_weights(arch, tmp_path, rows, span):
     """An expert's hidden rows for w2, two K-slices each with its own scale,
-    the routing weight folded into it: (peak / 127) * weight."""
-    F, parts, slab, rows = 512, 2, 128, 100
+    the routing weight folded into it: (peak / 127) * weight; in blocks of
+    `span` rows, so the rows past the last block keep their scales."""
+    F, parts, slab = 512, 2, 128
     fq = F // parts
 
     @T.prim_func
@@ -329,7 +384,7 @@ def test_hidden_rows_with_routing_weights(arch, tmp_path):
                     down_ring=T.Tensor((2, DOWN_ROWS, F), "float16", data=column.data, scope="shared.dyn"),
                     down_codes=T.alloc_shared((DOWN_ROWS, fq), "uint8"),
                 )
-                quantize_down(bf, 0, rows, slab, parts, fq, WORKERS, lambda i: rt.tw[T.min(at + i, TB * K - 1)])
+                quantize_down(bf, 0, rows, slab, parts, fq, WORKERS, lambda i: rt.tw[T.min(at + i, TB * K - 1)], span)
             T.copy(aq, codes)
             T.copy(sa_e, sa)
 
@@ -351,6 +406,10 @@ def test_hidden_rows_with_routing_weights(arch, tmp_path):
         assert np.array_equal(codes.numpy()[part * slab : part * slab + rows], want)
         weighted = scale[:, 0] * tw[at : at + rows]
         assert np.array_equal(sa.numpy()[part * slab : part * slab + rows].view(np.int32), weighted.view(np.int32))
+        # The last block's rows past valid get scales too, the rows after it none.
+        end = part * slab - (-rows // span) * span
+        got = sa.numpy()
+        assert (got[part * slab + rows : end] > 0).all() and not got[end : (part + 1) * slab].any()
 
 
 def test_expert_row_stores(arch, tmp_path):

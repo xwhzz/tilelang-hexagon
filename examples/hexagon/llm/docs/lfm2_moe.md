@@ -333,9 +333,10 @@ layer's FFN groups the batch's rows by expert:
    row of each token's k-th expert.
 3. **Experts.** For each expert with rows, the workers gather the rows'
    codes from DDR by DMA, eight a wave, into the packed activations. They
-   run LFM2's w1 and w3 panel loop and SwiGLU over them, quantize the hidden
-   rows with the routing weight folded into each row's scale, and run w2
-   over its two K-slices, in passes of up to 512 rows. The rows go to the
+   run LFM2's w1 and w3 panel loop and SwiGLU over them, in blocks of 64
+   rows (an expert has 32 rows at the median at 512 rows), quantize the
+   hidden rows with the routing weight folded into each row's scale, and run
+   w2 over its two K-slices, in passes of up to 512 rows. The rows go to the
    expert's place in `expert_out`, in DDR. An expert without rows does
    nothing but meet the others at the barriers, since the grid's control
    flow cannot depend on data.

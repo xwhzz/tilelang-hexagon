@@ -861,7 +861,10 @@ def make_prefill(
                             for wave in T.serial(T.ceildiv(Fe // B, workers)):
                                 col = (wave * workers + w) * B
                                 if col < Fe:
-                                    gate_up(bf, e13_w, e13_s, index, col, wave, count, D, Fe, workers, None)
+                                    # 64-row blocks: an expert has 32 rows at
+                                    # the median, and padding them to 128
+                                    # computed 2.27 rows for each at 512.
+                                    gate_up(bf, e13_w, e13_s, index, col, wave, count, D, Fe, workers, None, R)
                         boundary(bf, times, batch, layer, phase["gate/up"])
                         for stripe in T.serial(T.ceildiv(valid, plan.slab_e)):
                             row0 = T.min(stripe * plan.slab_e, tb - plan.slab_e)
@@ -869,7 +872,7 @@ def make_prefill(
                             if rows > 0:
                                 quantize_down(
                                     be, row0, rows, plan.slab_e, parts_e, fq_e, workers,
-                                    lambda i, at=at, row0=row0: rt.tw[_clamp(at + row0 + i, tb * top_k - 1)],
+                                    lambda i, at=at, row0=row0: rt.tw[_clamp(at + row0 + i, tb * top_k - 1)], R,
                                 )  # fmt: skip
                             boundary(bf, times, batch, layer, phase["hidden quantize"])
                             if rows > 0:
