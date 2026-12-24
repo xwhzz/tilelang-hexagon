@@ -17,8 +17,9 @@ dense FFN of the first layers are that kernel's, on its macros. A MoE
 layer's FFN groups the batch's rows by expert:
 
 - the FFN-norm pass normalizes each row, computes its router logits in fp32
-  from the layer's router in VTCM, routes it with the decode's macro
-  (common/moe.py), and quantizes it, the codes to DDR (``codes``);
+  from the layer's router in VTCM and routes it, eight rows at a time, with
+  the decode's macros (common/moe.py), and quantizes it, the codes to DDR
+  (``codes``);
 - one worker builds the routing table, a counting sort of the routes: each
   expert's count and offset, its rows' tokens and weights, and the slot of
   each token's k-th expert;
@@ -43,7 +44,7 @@ from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
 from ...model.config import Config
 from ..common.attention import KEYS
-from ..common.moe import LANES, route
+from ..common.moe import route, router_logits
 from ..common.profile_prefill import (
     BARRIER,
     EPILOGUE,
@@ -72,6 +73,7 @@ SCRATCH = ("batch_x", "hid", "queries", "codes", "expert_out")
 BUFFER_ARGS = (*stage.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "conv_state", *SCRATCH, "tokens")
 GATHER = 8  # expert rows a gather wave: one DMA each
 NORM_BYTES = 108  # a norm pass's workspace, a column: 8-row ring, rows, codes and weight (LFM2's quantize)
+ROUTE_ROWS = 8  # rows a routing step takes: LFM2's norm pass's group
 SLAB = 512  # rows of a w2 pass, whose fp32 sums each worker holds
 COMBINE = 2  # rows a combine wave: each with its top-k expert rows
 # A worker's profile timestamps after the three that profile_prefill.start
@@ -111,8 +113,6 @@ def schedule(c: Config, shapes: dict, layers: range, tb: int) -> Plan:
         raise ValueError("the LFM2-MoE prefill needs 64-wide heads and whole 64-column panels")
     dense = sum(not c.is_moe_layer(i) for i in layers)
     _, parts_e, rows_e, fq_e = shapes["moe.w2"]
-    if m.experts % ROUTER_CHAINS:
-        raise ValueError(f"the LFM2-MoE prefill routes {ROUTER_CHAINS} experts at a time, not a part of {m.experts}")
     if parts_e * fq_e != m.ff or rows_e != c.dim or parts_e < 2:
         raise ValueError(f"the experts' w2 must be [L*E, S, {c.dim}, {m.ff}/S] in at least two K-slices, got {shapes['moe.w2']}")
     slab_e = min(tb, SLAB)
@@ -218,32 +218,10 @@ def _clamp(v, hi):
     return T.max(0, T.min(v, hi))
 
 
-ROUTER_CHAINS = 8  # experts whose lanes a row's router step carries at once
-
-
-@T.macro
-def router_rows(rv, rows, lanes, logit, n: int, E: int, D: int):
-    """logit[r * E + e] = sum_c rv[e, c] rows[r, c] in fp32 for the n rows:
-    each lane j of an expert sums columns j, j + LANES, ... in turn, then the
-    lanes are reduced, as the decode's common/moe.router_logits sums. A row
-    takes ROUTER_CHAINS experts at a time, their lanes in registers: their
-    sums are independent, so each step need not wait for the last add."""
-    G = ROUTER_CHAINS
-    acc = T.alloc_local((G, LANES), "float32")
-    for r in T.serial(n):
-        for eb in T.serial(E // G):
-            # Unrolled while tracing: each chain a statement of its own.
-            for i in list(range(G)):
-                for j in T.vectorized(LANES):
-                    acc[i, j] = T.float32(0)
-            for c in T.serial(D // LANES):
-                for i in list(range(G)):
-                    for j in T.vectorized(LANES):
-                        acc[i, j] = acc[i, j] + rv[eb * G + i, c * LANES + j] * rows[r, c * LANES + j]
-            for i in list(range(G)):
-                for j in T.vectorized(LANES):
-                    lanes[r * E + eb * G + i, j] = acc[i, j]
-    T.reduce_sum(lanes, logit, dim=1)
+def route_bytes(D: int, E: int) -> int:
+    """A routing pass's workspace: LFM2's norm pass's, then the router
+    logits of a group of rows."""
+    return NORM_BYTES * D + ROUTE_ROWS * E * 4
 
 
 @T.macro
@@ -287,7 +265,7 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
     each row normalized, routed (rt.sel, rt.wts) and quantized, its codes to
     bf.codes and its scale to rt.sa. LFM2's quantize normalizes and codes the
     rows alike."""
-    nrows = 8
+    nrows = ROUTE_ROWS
     E = int(rt.rv.shape[0])
     top_k = int(rt.sel.shape[1])
     src = bf.x
@@ -295,9 +273,8 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
     rows = workspace_view(bf.work, (nrows, K), "float32", 8 * nrows * K)
     qrows = workspace_view(bf.work, (nrows, K), "uint8", 12 * nrows * K)
     weight = workspace_view(bf.work, (K,), "float32", 13 * nrows * K)
-    # The router's running sums, behind LFM2's quantize's buffers.
-    lanes = workspace_view(bf.work, (nrows * E, LANES), "float32", NORM_BYTES * K)
-    logit = workspace_view(bf.work, (nrows * E,), "float32", NORM_BYTES * K + nrows * E * LANES * 4)
+    # The router logits, behind LFM2's quantize's buffers.
+    logit = workspace_view(bf.work, (nrows, E), "float32", NORM_BYTES * K)
     T.copy(norm[layer, :], weight)
     stats = T.alloc_shared((nrows,), "float32")
     den = T.alloc_shared((32,), "float32")
@@ -329,12 +306,12 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
             rows[i, k] = ring[slot, i, k] * rec[i] * weight[k]
         finish(bf, 0, QUANTIZE)
         start(bf, 0)
-        router_rows(rt.rv, rows, lanes, logit, nrows, E, K)
+        router_logits(rt.rv, rows, logit)
         finish(bf, 0, ROUTER_LOGITS)
         start(bf, 0)
         for r in T.serial(nrows):
             route(
-                lambda j, r=r: logit[r * E + j],
+                lambda j, r=r: logit[r, j],
                 lambda j: bias[mi, j],
                 rt.s,
                 rt.score,
@@ -587,9 +564,7 @@ def make_prefill(
     # anywhere in them between barriers.
     column_rows = max(tb, 2 * min(tb, 512))
     x_pitch = max(n for n in (ATT, 512, tb) if 2 * n <= column_rows)
-    # The routing pass adds the router's sums of eight rows.
-    route_bytes = NORM_BYTES * D + 8 * E * (LANES + 1) * 4 if Lm else 0
-    phase_bytes = max((tb + 2) * B * 4, column_rows * B * 4, NORM_BYTES * D, 12 * R * B, route_bytes)
+    phase_bytes = max((tb + 2) * B * 4, column_rows * B * 4, NORM_BYTES * D, 12 * R * B, route_bytes(D, E) if Lm else 0)
     phase_bytes = -(-phase_bytes // 2048) * 2048
     flash_bytes = group * ATT * B * 4 + (group * ATT * B + 2 * KEYS * B + ATT * KEYS) * 2
     flash_bytes = -(-flash_bytes // 2048) * 2048

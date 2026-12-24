@@ -102,8 +102,10 @@ Each 4-bit tensor has fp16 scales per 64 columns, blocked by 128 rows, in
 decode kernel:
 
 - the router logits are fp32 sums from the normed vector, in the decode
-  kernel's order (`engine/weights/moe.py`, which the simulator tests check
-  against the kernel);
+  kernel's order (`engine/weights/moe.py`). The kernel's HVX dot products
+  keep each lane's sum in qf32 and round it once: in hexagon-sim they give
+  the same bits on v79, and lie within 5e-8 of the logit's sum of absolute
+  products on v73;
 - the sigmoid is computed in fp64 and rounded to fp32. The kernel's, the
   accurate HVX sigmoid, is within 9e-7 of it, so the two route alike except
   where two experts' scores lie within about 2e-6;
@@ -323,11 +325,11 @@ and 1, whose eight w2 K-slices it multiplies 128 rows at a time. A MoE
 layer's FFN groups the batch's rows by expert:
 
 1. **Routing pass.** Eight rows at a time, each worker normalizes its rows
-   and computes their router logits in fp32, from the layer's router, which
-   worker 0 brings into VTCM during `out_proj`. It routes each row with the
-   decode's macro (the accurate HVX sigmoid, the top 4 with ties to the
-   lower expert, the weights divided exactly) and quantizes the rows to
-   int8 codes, which go to DDR, with a scale a row.
+   and computes their router logits with the decode's HVX dot products, from
+   the layer's router, which worker 0 brings into VTCM during `out_proj`. It
+   routes each row with the decode's macro (the accurate HVX sigmoid, the
+   top 4 with ties to the lower expert, the weights divided exactly) and
+   quantizes the rows to int8 codes, which go to DDR, with a scale a row.
 2. **Routing table.** Worker 0 sorts the routes by expert: each expert's
    count and offset, its rows' tokens and weights in token order, and the
    row of each token's k-th expert.
@@ -394,7 +396,8 @@ The prefill's int8 activations cost 0.5 %, as LFM2-1.2B's do (16.3278
 against 16.2385). In hexagon-sim, which has no HMX, the routing pass, the
 routing table, the gathers, the hidden rows with their routing weights,
 the expert rows' stores and the combine match NumPy on v79 and v73: the
-router logits, routes, weights and combined rows bit for bit. On the
+router logits as the decode's do, the routes from their scores, the
+weights and the combined rows bit for bit. On the
 device, the tiny model's state after the prefill is checked against forced
 decode and, a layer at a time, against the host's emulation
 (`test_tilelang_hexagon_llm_lfm2_moe_prefill.py`).

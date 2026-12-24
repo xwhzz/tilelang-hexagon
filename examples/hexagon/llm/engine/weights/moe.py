@@ -47,8 +47,10 @@ def router_logits(hf: np.ndarray, router: np.ndarray) -> np.ndarray:
     lane j of an expert adds the products of columns j, j + 32, ... in turn,
     and then the lanes combine pairwise. Each row is independent.
 
-    Every step rounds to fp32 here. The simulated kernels of both targets
-    match these logits bit for bit.
+    Every step rounds to fp32 here. The kernels' HVX dot products
+    (kernels.common.moe.router_logits) keep each lane's sum in qf32 and
+    round it once: in hexagon-sim the same bits on v79, within 5e-8 of the
+    sum of absolute products on v73, so routes may part at near ties.
     """
     hf, router = np.asarray(hf, np.float32), np.asarray(router, np.float32)
     E, D = router.shape

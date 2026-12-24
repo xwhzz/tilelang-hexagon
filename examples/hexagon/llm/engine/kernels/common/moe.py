@@ -5,14 +5,13 @@ from the same data, so they exchange nothing:
 
 - the fp32 logits of the E experts, from the fp32 FFN-normed vector and the
   layer's router, which the workers bring into VTCM they share, E / NW rows
-  each, while the operator phase streams (``Experts.load_router``). Each
-  expert keeps 32 running lanes over the columns and reduces them once: in
-  hexagon-sim that takes 14.3k cycles on v79 and 17.6k on v73 at D = 2048,
-  against 24.5k or more for a reduction per 128 columns on either;
+  each, while the operator phase streams (``Experts.load_router``): HVX dot
+  products (``router_logits``), whose qf32 lanes round once. They differ
+  from weights.moe.router_logits, which rounds every step, in the last bits;
 - the sigmoid of each logit, the accurate HVX one, then the expert's fp32
   bias. In hexagon-sim it is within 9e-7 of weights.moe.sigmoid, fp64
-  rounded to fp32, so a host reference using that routes as the device does
-  except where two scores lie within about twice that;
+  rounded to fp32. With the logits', a host reference routes as the device
+  does except at near ties;
 - the top k by repeated maxima, the lowest expert first among equal scores;
 - the weights, each selected sigmoid over their sum plus 1e-6.
 
@@ -43,7 +42,6 @@ from ...weights.q4_layout import BLOCK, GROUP
 from .q4 import DEPTH
 from .stream import Phase, Projection, Stream, gemv_block, quantize
 
-LANES = 32  # fp32 lanes of an HVX register: the router's columns a step
 # The accurate HVX sigmoid, called by name: tl.enable_fast_math turns
 # T.sigmoid into the fast one.
 _SIGMOID = tvm.ir.Op.get("tl.hexagon_sigmoid")
@@ -52,15 +50,15 @@ _NOT_BEST = 3.0e38  # above every expert index
 
 
 @T.macro
-def router_logits(rv, hf, lanes, logit, E: int, D: int):
-    """logit[e] = sum_c rv[e, c] hf[0, c] in fp32 for the E rows of rv [E, D]:
-    lane j of `lanes` [E, LANES] sums columns j, j + LANES, ..., then the lanes
-    are reduced. weights.moe.router_logits sums in the same order."""
-    T.clear(lanes)
-    for c in T.serial(D // LANES):
-        for e, j in T.Parallel(E, LANES):
-            lanes[e, j] = lanes[e, j] + rv[e, c * LANES + j] * hf[0, c * LANES + j]
-    T.reduce_sum(lanes, logit, dim=1)
+def router_logits(rv, rows, logit):
+    """logit[r, e] = sum_c rows[r, c] rv[e, c] for the rows [M, D] of a
+    decode's token or a prefill's group and the router rv [E, D], all fp32
+    and row-major: the HVX GEMM's dot products (hvx_gemm.h). Lane j of an
+    expert adds the products of columns j, j + 32, ... in qf32, which rounds
+    to fp32 once; then the lanes add pairwise. That is weights.moe's order,
+    without its rounding at every step, and 2 HVX operations a multiply-add,
+    not the 4 that IEEE fp32 rounding costs on v79."""
+    T.gemm(rows, rv, logit, transpose_B=True, clear_accum=True)
 
 
 def _sum(values):
@@ -163,15 +161,14 @@ class Experts:
             )
         if s13 != 1 or cols13 != D or rows2 != D or S * cols2 != F:
             raise ValueError(f"w13 must be [L*E, 1, 2F, {D}] and w2 [L*E, S, {D}, F/S]; got {w13.shape} and {w2.shape}")
-        if F % BLOCK or D % BLOCK or cols2 % GROUP or D % LANES or not 1 <= top_k <= E:
+        if F % BLOCK or D % BLOCK or cols2 % GROUP or not 1 <= top_k <= E:
             raise ValueError(f"unsupported MoE shapes: D={D}, F={F}, {S} w2 slices, E={E}, top_k={top_k}")
         self.p13, self.p2 = Projection(w13, w13_s), Projection(w2, w2_s)
         self.router, self.bias = router, bias
         self.E, self.D, self.F, self.top_k = E, D, F, top_k
         # The layer's router, in VTCM all the workers share.
         self.rv = T.alloc_global((E, D), "float32", scope="global.vtcm")
-        self.lanes = T.alloc_fragment((E, LANES), "float32")
-        self.logit = T.alloc_fragment((E,), "float32")
+        self.logit = T.alloc_fragment((1, E), "float32")
         self.s = T.alloc_fragment((1, E), "float32")
         self.score = T.alloc_fragment((1, E), "float32")
         self.idx = T.alloc_fragment((1, E), "float32")
@@ -230,10 +227,10 @@ class Experts:
     def route(self, layer: int, hf):
         """The routes of hf [1, D], the fp32 FFN-normed vector, by layer
         `layer`'s router (``load_router``): sel and wts."""
-        router_logits(self.rv, hf, self.lanes, self.logit, self.E, self.D)
+        router_logits(self.rv, hf, self.logit)
         logit, bias = self.logit, self.bias
         route(
-            lambda j: logit[j],
+            lambda j: logit[0, j],
             lambda j: bias[layer, j],
             self.s,
             self.score,

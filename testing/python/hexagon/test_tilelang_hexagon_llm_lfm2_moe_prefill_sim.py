@@ -23,14 +23,14 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from test_tilelang_hexagon_llm_qwen3_decode_sim import _simulate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
-from engine.kernels.common.moe import route  # noqa: E402
+from engine.kernels.common.moe import route, router_logits  # noqa: E402
 from engine.kernels.lfm import prefill_moe_w8a8 as pk  # noqa: E402
 from engine.kernels.common.w8a8 import ATT, R  # noqa: E402
 from engine.kernels.lfm.prefill_w8a8 import DOWN_ROWS, GATE_ROWS, gate_scales, quantize_down, write_gate_chunk  # noqa: E402
 from engine.weights import moe  # noqa: E402
 from engine.weights.evaluate import BundleModel  # noqa: E402
 from engine.weights.w8a8 import quantize_rows  # noqa: E402
-from llm_test_utils import ROUTE_TIE, SIGMOID_ERROR, near_tie_routes  # noqa: E402
+from llm_test_utils import LOGIT_ERROR, ROUTE_TIE, SIGMOID_ERROR, logit_error, near_tie_routes  # noqa: E402
 
 pytestmark = [
     pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator"),
@@ -56,8 +56,10 @@ def _ties(router, bias):
 
 
 def test_router_rows_and_routes(arch, tmp_path):
-    """Eight rows at a time: the router logits bit for bit as the decode's
-    (weights.moe.router_logits), and the decode's routing macro on them."""
+    """Eight rows at a time: the decode's router logits (HVX dot products in
+    qf32) within LOGIT_ERROR of weights.moe.router_logits, and the decode's
+    routing macro on them: from the device's own scores the model's routes
+    bit for bit, from the model's logits the same but for near ties."""
     rows = 64
 
     @T.prim_func
@@ -73,18 +75,17 @@ def test_router_rows_and_routes(arch, tmp_path):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(1):
             rt = pk.routing_state(rows, E, D, K)
-            group = T.alloc_shared((8, D), "float32")
-            lanes = T.alloc_shared((8 * E, pk.LANES), "float32")
-            logit = T.alloc_shared((8 * E,), "float32")
+            group = T.alloc_shared((pk.ROUTE_ROWS, D), "float32")
+            logit = T.alloc_shared((pk.ROUTE_ROWS, E), "float32")
             T.copy(router, rt.rv)
             for g in T.serial(rows // 8):
                 T.copy(X[g * 8 : g * 8 + 8, :], group)
-                pk.router_rows(rt.rv, group, lanes, logit, 8, E, D)
+                router_logits(rt.rv, group, logit)
                 for r in T.serial(8):
                     for e in T.Parallel(E):
-                        logits[g * 8 + r, e] = logit[r * E + e]
+                        logits[g * 8 + r, e] = logit[r, e]
                     route(
-                        lambda j, r=r: logit[r * E + j],
+                        lambda j, r=r: logit[r, j],
                         lambda j: bias[0, j],
                         rt.s,
                         rt.score,
@@ -114,15 +115,17 @@ def test_router_rows_and_routes(arch, tmp_path):
     args += [torch.zeros(rows, E), torch.zeros(rows, E), torch.zeros(rows, K, dtype=torch.int32), torch.zeros(rows, K)]
     ((logits, scores, sel, wts),) = _simulate(tmp_path, arch, kernel, [args], 4)
     want = moe.router_logits(x, router)
-    assert np.array_equal(logits.numpy().view(np.int32), want.view(np.int32))
+    error = logit_error(logits.numpy(), want, x, router)
+    assert error <= LOGIT_ERROR, error
     s = scores.numpy()
-    assert np.abs(s - moe.sigmoid(want)).max() <= SIGMOID_ERROR
+    assert np.abs(s - moe.sigmoid(logits.numpy())).max() <= SIGMOID_ERROR
     own_sel, own_wts, _ = moe.route(s, bias, K)
     assert np.array_equal(sel.numpy(), own_sel) and np.array_equal(wts.numpy().view(np.int32), own_wts.view(np.int32))
+    # Equal router rows give equal logits: the tie goes to the lower expert.
     assert (sel.numpy()[:, :3] == [3, 7, 19]).all()
     ref_sel, _, ref_score = moe.route(moe.sigmoid(want), bias, K)
     ties = near_tie_routes(sel.numpy(), ref_sel, ref_score, ROUTE_TIE)
-    print(f"\n{arch}: {rows} rows routed, {ties} near ties")
+    print(f"\n{arch}: {rows} rows routed, logits within {error:.2e} of the model's, {ties} near ties")
 
 
 def _norm_route_kernel(valid_rows):
@@ -141,7 +144,7 @@ def _norm_route_kernel(valid_rows):
         with T.Kernel(1):
             T.annotate_dma_only(X, codes)
             rt = pk.routing_state(TB, E, D, K)
-            work = T.alloc_shared((pk.NORM_BYTES * D + 8 * E * (pk.LANES + 1) * 4,), "uint8", align=2048)
+            work = T.alloc_shared((pk.route_bytes(D, E),), "uint8", align=2048)
             T.copy(router[0, :, :], rt.rv)
             for w in list(range(WORKERS)):
                 bf = SimpleNamespace(worker=w, profile=False, work=work, x=X, codes=codes, eps=EPS)

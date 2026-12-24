@@ -26,7 +26,7 @@ from engine.kernels.common.q4 import DEPTH  # noqa: E402
 from engine.kernels.common.stream import Phase, Projection, Stream, gemv_block, quantize  # noqa: E402
 from engine.weights import moe as model  # noqa: E402
 from engine.weights.q4_layout import BLOCK, GROUP, Q4Layout, scale_shape  # noqa: E402
-from llm_test_utils import SIGMOID_ERROR, near_tie_routes  # noqa: E402
+from llm_test_utils import LOGIT_ERROR, SIGMOID_ERROR, logit_error, near_tie_routes  # noqa: E402
 
 SIMULATOR = pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator")
 EPS = 1e-5  # the FFN norm's
@@ -153,7 +153,7 @@ def _moe_kernel(D, F, E, top_k, stack, layers, nw, slices=2):
                     for j in T.Parallel(D):
                         hfs[i, j] = hf[0, j]
                     for e in T.Parallel(E):
-                        logits[i, e] = moe.logit[e]
+                        logits[i, e] = moe.logit[0, e]
                         scores[i, e] = moe.s[0, e]
                     for k in T.unroll(top_k):
                         routes[i, 0, k] = T.Cast("float32", moe.sel[k])
@@ -391,7 +391,7 @@ def check_moe_phase(arch, tmp_path, seed=11, calls=3):
 
     dense_w = _weights(levelsd[0], scalesd[0])
     selections = set()
-    stats = dict(forced=0.0, residual=0.0, flips=0, ties=0)
+    stats = dict(forced=0.0, residual=0.0, logits=0.0, flips=0, ties=0)
     for (x, g, router, bias), (dense, hfs, logits, scores, routes, hq, sh, y) in zip(data, out):
         # The dense phases around the experts read their prefetched blocks.
         want = model.linear(dense_w, *model.quantize(x[0]))
@@ -401,14 +401,17 @@ def check_moe_phase(arch, tmp_path, seed=11, calls=3):
             hf = hfs[i].numpy()
             np.testing.assert_allclose(hf, _rms_norm(residual, g[layer]), rtol=0, atol=2e-6 * np.abs(hf).max())
             # From here on, teacher-forced with the device's normed vector:
-            # the model sums the router in the device's order.
-            assert np.array_equal(logits[i].numpy().view(np.int32), model.router_logits(hf, router[layer]).view(np.int32))
+            # the model sums the router in the device's order, rounding each
+            # step where the device's qf32 lanes round once.
+            error = logit_error(logits[i].numpy(), model.router_logits(hf, router[layer]), hf, router[layer])
+            assert error <= LOGIT_ERROR, error
+            stats["logits"] = max(stats["logits"], error)
             s, ref_s = scores[i].numpy(), model.sigmoid(logits[i].numpy())
             assert np.abs(s.astype(np.float64) - ref_s).max() <= SIGMOID_ERROR
             sel, wts = routes[i, 0].numpy().astype(int), routes[i, 1].numpy()
             own_sel, own_wts, _ = model.route(s, bias[layer], top_k)
             assert np.array_equal(sel, own_sel) and np.array_equal(wts.view(np.int32), own_wts.view(np.int32))
-            ref_sel, _, ref_score = model.route(ref_s, bias[layer], top_k)
+            ref_sel, _, ref_score = model.route(model.sigmoid(model.router_logits(hf, router[layer])), bias[layer], top_k)
             stats["ties"] += near_tie_routes(sel, ref_sel, ref_score)
             # The model alone, routed as the device: its own weights of the
             # device's experts.

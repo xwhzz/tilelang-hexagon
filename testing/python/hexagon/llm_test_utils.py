@@ -132,6 +132,22 @@ SIGMOID_ERROR = 1e-6
 ROUTE_TIE = 4e-6
 
 
+# The decode's and the prefill's router logits (kernels.common.moe's HVX dot
+# products, whose qf32 lanes round once) against weights.moe.router_logits,
+# which rounds every step, over a logit's sum of absolute products
+# sum_c |x_c r_c| (logit_error): in hexagon-sim 0 on v79 and up to 5.0e-8 on
+# v73. That moves a score by far less than ROUTE_TIE.
+LOGIT_ERROR = 2e-7
+
+
+def logit_error(logits, want, x, router) -> float:
+    """The largest difference of the device's router logits [..., E] from the
+    model's `want`, each over its sum of absolute products of x [..., D] and
+    router [E, D]."""
+    scale = np.abs(np.asarray(x, np.float64)) @ np.abs(np.asarray(router, np.float64)).T
+    return float((np.abs(np.asarray(logits, np.float64) - want) / scale).max())
+
+
 def near_tie_routes(sel, ref_sel, ref_score, tie=ROUTE_TIE) -> int:
     """The number of routes sel [..., k] that differ from the model's
     ref_sel, all at near ties: each expert the device took scores, by the
