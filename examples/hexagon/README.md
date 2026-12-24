@@ -81,7 +81,7 @@ For the SA8650 Linux probes, select one case at a time in
 
 | Selector | Cases | Also requires `TL_HEXAGON_HEAVY_TEST=1` |
 |---|---|---|
-| `TL_HEXAGON_GANG_CASE` | `smoke`, `latency`, `exchange_one`, `exchange`, `primed`, `stream`, `ring`, `sweep` | `sweep` |
+| `TL_HEXAGON_GANG_CASE` | `smoke`, `latency`, `exchange_one`, `exchange`, `primed`, `stream`, `pairs`, `ring`, `sweep` | `sweep` |
 | `TL_HEXAGON_IOVA_CASE` | `tiny`, `gang`, `model` | `model` |
 | `TL_HEXAGON_IOVA_PROBE` | `1` for the registration probe, `cost` for the size sweep | Both |
 

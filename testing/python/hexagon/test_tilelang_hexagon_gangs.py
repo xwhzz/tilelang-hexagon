@@ -214,6 +214,26 @@ def consume(ring: T.Tensor((2, N), "int32"), output: T.Tensor((STEPS, N), "int32
         T.dma_wait()
 
 
+@T.prim_func
+def halves(control: T.Tensor((1024,), "int32"), x: T.Tensor((N,), "int32"), rank: T.int32, add: T.int32):
+    """Read all of x, meet the peer, then replace this rank's half."""
+    with T.Kernel(WORKERS, num_workers=WORKERS, cooperative=True) as w:
+        T.annotate_dma_only(x)
+        whole = T.alloc_shared((N,), "int32")
+        out = T.alloc_shared((STRIPE // 2,), "int32")
+        T.dma_copy(x, whole)
+        T.dma_wait()
+        T.sync_grid()
+        if w == 0:
+            T.evaluate(T.call_extern("int32", "tl_gang_barrier", control.access_ptr("rw")))
+        T.sync_grid()
+        at = T.max(0, T.min(rank, 1)) * (N // 2) + w * (STRIPE // 2)
+        for i in T.Parallel(STRIPE // 2):
+            out[i] = whole[at + i] * 3 + add
+        T.dma_copy(out, x[at : at + STRIPE // 2])
+        T.dma_wait()
+
+
 def _kernels(case):
     if case == "smoke":
         return [(_latency(1), [1])]
@@ -225,13 +245,15 @@ def _kernels(case):
         return [(stream, [2])]
     if case == "sweep":
         return [(seed_weights, [0])] + [(_sweep_kernel(w), [2, 3]) for w in SWEEP_WORKERS]
+    if case == "pairs":
+        return [(halves, [1])]
     if case == "ring":
         return [(produce, [0]), (consume, [1])]
     raise ValueError(f"unknown gang case {case}")
 
 
 @pytest.mark.skipif(os.environ.get("HEXAGON_DSP_ARCH") != "v73" or hlos() != "linux", reason="requires the v73 Linux SDK")
-@pytest.mark.parametrize("case", ["smoke", "latency", "exchange", "stream", "ring", pytest.param("sweep", marks=HEAVY)])
+@pytest.mark.parametrize("case", ["smoke", "latency", "exchange", "stream", "pairs", "ring", pytest.param("sweep", marks=HEAVY)])
 def test_gangs_offline(tmp_path, case):
     lowered = session.lower_kernels(_kernels(case))
     if case == "exchange":
@@ -370,6 +392,29 @@ def _sweep(s, page):
                 )
 
 
+def _pairs(s):
+    """Two gangs in turn, on one process pair and then on two. A wrong order, a
+    stale read of the residual or a lost epoch changes the final values."""
+    page = s.buffer(s.control_bytes(2))
+    x = s.buffer(N * 4)
+    init = np.arange(N, dtype="<i4")
+    steps = 500
+    want = init.astype(np.uint32)
+    for _ in range(steps):
+        for add in (1, 2):
+            want = want * np.uint32(3) + np.uint32(add)
+    for pairs in (1, 2):
+        plan = [[(s.kernels[0], 2 * (g % pairs) + r, [page, x, r, g + 1]) for r in range(2)] for g in range(2)]
+
+        def check():
+            np.testing.assert_array_equal(_ints(x), want.astype("<i4"))
+            x.write(init.tobytes())
+
+        x.write(init.tobytes())
+        seconds = _measure(s, plan, steps, page, check)
+        print(f"pairs={pairs} stages=2 {seconds * 1e6 / steps:.2f} us/step")
+
+
 def _ring(s, page):
     ring = s.buffer(2 * N * 4)
     output = s.buffer(STEPS * N * 4, [1])
@@ -397,7 +442,8 @@ def test_gangs_device(monkeypatch):
     assert hlos() == "linux" and os.environ.get("HEXAGON_DSP_ARCH") == "v73"
     monkeypatch.setattr(session, "CALL_TIMEOUT", 45.0)
     print(f"{case} lowering and opening", flush=True)
-    with session.Session(_kernels(case), processes=2, domains=[3, 4]) as s:
+    pairs = 2 if case == "pairs" else 1
+    with session.Session(_kernels(case), processes=2 * pairs, domains=[3, 4] * pairs) as s:
         page = s.buffer(s.control_bytes(2))
         print(f"{case} starting on {s.domains}", flush=True)
         if case in ("smoke", "latency"):
@@ -408,6 +454,8 @@ def test_gangs_device(monkeypatch):
             _weights(s, page)
         elif case == "sweep":
             _sweep(s, page)
+        elif case == "pairs":
+            _pairs(s)
         else:
             _ring(s, page)
     print(f"{case} verified and closed", flush=True)

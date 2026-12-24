@@ -947,6 +947,12 @@ agent resets the counters each call. Without an in-kernel barrier, omit
 `control=` to allocate and free a temporary page automatically.
 Gang and ring schedules support up to 1024 stages.
 
+A step can run several gangs in turn, on the same two PDs or on others.
+For example, `s.pipeline([[m0, m1], [m2, m3]], ...)` with processes 0 to 3
+on domains 3, 4, 3, 4 runs `m2` and `m3` after both `m0` and `m1` finish. Size the
+control page for every stage and map it on all participants. The LLM examples
+use at most two such pairs. Four processes on each cDSP hung both in a probe.
+
 The Session includes `tl_templates/hexagon/gang.h`. A cooperative kernel
 declares the page as e.g. `control: T.Tensor((1024,), "int32")`. Use
 `T.annotate_dma_only` on the **payload** and complete the DMA writes. Call
