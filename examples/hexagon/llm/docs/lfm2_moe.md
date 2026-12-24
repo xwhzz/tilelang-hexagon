@@ -354,6 +354,20 @@ both ranks. The bundle's format does not change.
   count are rejected.
 - `--streamed`, `--overlap` and `--profile-decode` cannot be combined with it.
 
+On the board it did not decode faster than the layer split. LFM2-8B-A1B at
+4096 positions, tg128 in tokens/s, two sessions each in alternation:
+
+| Placement | First | Second |
+|---|---:|---:|
+| Layer split, `--domains 3,4` | 44.6 | 45.5 |
+| Tensor parallel, one pair | 46.8 | 45.2 |
+| Tensor parallel, two pairs | 44.6 | 45.9 |
+
+In this boot of the board, a GEMV weight stream read about 40 GB/s on one
+cDSP and 48 GB/s on both together. Earlier boots reached 63 to 77 GB/s on
+both. At least a third of a tensor-parallel token's time is spent waiting for
+weights, so its speed follows that rate.
+
 ## Prefill kernel
 
 [`engine/kernels/lfm/prefill_moe_w8a8.py`](../engine/kernels/lfm/prefill_moe_w8a8.py)
