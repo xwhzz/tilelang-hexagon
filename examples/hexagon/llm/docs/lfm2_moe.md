@@ -506,7 +506,19 @@ At 4096 positions, on four v73 workers:
 | 0–12, of two pairs | 1024 | 6.06 MiB | 32 | 29 s | 62 s |
 | 13–23, of two pairs | 1024 | 6.00 MiB | 32 | 22 s | 34 s |
 
+LFM2-8B-A1B prefill in tokens/s, two sessions each, in the
+[fast and slow memory](#tensor-parallel-decode) of the board:
+
+| Placement | Memory | pp512 | pp1024 |
+|---|---|---:|---:|
+| Layer split, `--domains 3,4` | mostly fast | 1775, 1771 | 2411, 2411 |
+| Layer split, `--domains 3,4` | mostly slow | 1759, 1744 | 2399, 2368 |
+| Tensor parallel, one pair | mostly fast | 2492, 2524 | 3448, 3528 |
+| Tensor parallel, one pair | mostly slow | 2416, 2390 | 3367, 3344 |
+
 In hexagon-sim, with a stand-in for the HMX GEMMs, the tiny model's whole
 batches on one and two pairs leave the layer split's KV, conv state,
 residual and tokens bit for bit, and each gang barrier separates accesses
 that nothing else orders (`test_tilelang_hexagon_llm_lfm2_moe_gang_sim.py`).
+On the board, both match the layer split bit for bit, with the tiny model
+(`test_tilelang_hexagon_llm_lfm2_moe_prefill.py`) and with LFM2-8B-A1B.
