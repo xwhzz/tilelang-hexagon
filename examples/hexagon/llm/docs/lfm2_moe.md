@@ -243,34 +243,24 @@ Set `H` and `MODEL` as above and `D` to the bundle's path on the board.
 
 ## Measurements
 
-These measurements use the RTN bundle at 4096 positions. Each `ppN` and `tg128` figure is one `bench.py` run.
+These measurements use the RTN bundle at 4096 positions. Each figure is the mean of two `bench.py` runs, alternated with the previous version. A run gives the median of 5.
 
-| Placement | Device | tg128 (t/s) |
-|---|---|---:|
-| Layer split, two processes on cDSP 3 | v79 phone | 64.8 |
-| Streamed weights, one process | v79 phone | 64.0 |
-| Layer split over cDSP 3 and 4 (`--domains 3,4`) | v73 board | 49.3 |
-| llama.cpp, official Q4_0 GGUF, two virtual sessions | v79 phone | 47.05 |
-| llama.cpp, official Q4_0 GGUF, one windowed session | v79 phone | 46.56 |
+| Placement | Device | pp512 (t/s) | pp1024 (t/s) | tg128 (t/s) |
+|---|---|---:|---:|---:|
+| Layer split, two processes on cDSP 3 | v79 phone | 2862 | 4087 | 64.1 |
+| Layer split over cDSP 3 and 4 (`--domains 3,4`) | v73 board | 1771 | 2419 | 50.4 |
+| llama.cpp, official Q4_0 GGUF, two virtual sessions | v79 phone | 2071 | 2709 | 47.05 |
+| llama.cpp, official Q4_0 GGUF, one windowed session | v79 phone | 2118 | 2783 | 46.56 |
 
-- **Weight bandwidth.** A token reads 896 MB of weights, so the phone's layer split streams about 58 GB/s and the board's about 44 GB/s.
-- **llama.cpp** is build `15fcfc7`, measured with `llama-bench -n 128 -r 5`, using its integer HMX matmuls (`GGML_HEXAGON_MM_SELECT=3`). Its runs read `LiquidAI/LFM2-8B-A1B-GGUF`'s `LFM2-8B-A1B-Q4_0.gguf`.
-- **Greedy decode.** For the prompt above, through forced decode, the 32 reply tokens on the phone (layer split) and on the board equal the host's `StreamedBundleModel` greedy tokens. They match at every step when the host is teacher-forced with the device's tokens.
-- **Perplexity.** On 4 WikiText-2 windows through forced decode, the phone scores 16.2159 and the board 16.2278, against 16.2308 for the host's decode arithmetic.
-
-Prefill with the W8A8 kernel: `pp512` runs one 512-row batch, and `pp1024` one 1024-row batch.
-
-| Placement | Device | pp512 (t/s) | pp1024 (t/s) |
-|---|---|---:|---:|
-| Layer split, two processes on cDSP 3 | v79 phone | 2425 | 3482 |
-| Streamed weights, one process | v79 phone | 2458 | 3497 |
-| Layer split over cDSP 3 and 4 (`--domains 3,4`) | v73 board | 1480 | 2091 |
-| llama.cpp, official Q4_0 GGUF, two virtual sessions | v79 phone | 2071 | 2709 |
-| llama.cpp, official Q4_0 GGUF, one windowed session | v79 phone | 2118 | 2783 |
-
-- **Greedy decode after the prefill.** For the prompt above, the 32 reply tokens equal the host's on the phone (layer split) and on the board. The host runs the prefill's emulation for the prompt and the decode reference after it.
-- **Perplexity.** The prefill's host emulation scores 16.3176 on the same 4 windows, 0.5 % above the decode arithmetic. LFM2-1.2B's W8A8 prefill shows the same cost.
-- **Where the time goes.** This first version grids about 131 barriers per MoE layer at 512 rows, and routes in a long HVX pass. Both run below the expert GEMMs' rate.
+- **Prefill and decode.** `pp512` runs one 512-row batch through the W8A8 prefill, and `pp1024` one 1024-row batch.
+- **Weight bandwidth.** A decode token reads 896 MB of weights, so the phone streams about 57 GB/s and the board about 45 GB/s.
+- **Streamed weights in one process** ran within 1–2 % of the layer split in decode and prefill when last measured.
+- **llama.cpp** is build `15fcfc7`, measured with `llama-bench -p 512,1024 -n 128 -r 5`, using its integer HMX matmuls (`GGML_HEXAGON_MM_SELECT=3`). Its runs read `LiquidAI/LFM2-8B-A1B-GGUF`'s `LFM2-8B-A1B-Q4_0.gguf`.
+- **Greedy decode.** For the prompt above, the 32 reply tokens equal the host's on the phone and on the board, through the prefill and through forced decode alike. The host runs the prefill's emulation and the decode reference, and is teacher-forced with the device's tokens.
+- **Perplexity.**
+  - On 4 WikiText-2 windows through forced decode, the phone scores 16.2159 and the board 16.2278, against 16.2308 for the host's decode arithmetic.
+  - The prefill's host emulation scores 16.3176 on the same windows, 0.5 % above. LFM2-1.2B's W8A8 prefill shows the same cost.
+- **Where the prefill's time goes.** `--profile-prefill` reports cycles per phase, layer and worker. At 512 rows on the phone, the experts' gate/up and down take most of the batch, and their Q4-to-int8 weight conversion is about a third of it. Every expert is converted once a batch, however few rows it has, so longer batches amortize it.
 
 ## Decode kernel
 
