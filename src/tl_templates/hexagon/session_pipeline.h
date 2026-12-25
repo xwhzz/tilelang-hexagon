@@ -12,7 +12,10 @@ struct tl_stream_buffer {
   // HAP_munmap can leave clean lines in the DSP cache. Coalesce host
   // modifications while unmapped, then invalidate once at the next VA.
   uint32_t begin, end;
-  bool retained = false;
+  // No default initializers: an isolated Session declares the table inline,
+  // and dynamic initialization would import the C++ guard functions the DSP
+  // does not have.
+  bool retained;
 
   AEEResult host_write(uint32_t offset, uint32_t bytes) {
     if (base || offset > size || bytes > size - offset)
@@ -54,8 +57,8 @@ static AEEResult tl_stream_register(int fd, uint32_t size, int writable) {
       tl_stream_count >= TL_SESSION_MAPS)
     return AEE_EBADPARM;
   // The agent zeros the whole allocation, possibly on recycled pages.
-  tl_stream_buffers[tl_stream_count++] = {fd,      size, writable != 0,
-                                          nullptr, 0,    size};
+  tl_stream_buffers[tl_stream_count++] = {fd, size, writable != 0, nullptr,
+                                          0,  size, false};
   return AEE_SUCCESS;
 }
 

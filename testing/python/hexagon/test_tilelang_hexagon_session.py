@@ -665,8 +665,9 @@ def test_session_imported_static_state_scope(isolated, expected):
         assert [active.kernels[i](0.5).item() for i in (0, 1, 0, 1)] == expected
 
 
+@pytest.mark.parametrize("separate", [False, True])
 @pytest.mark.parametrize("arch", ["v73", "v79"])
-def test_raw_session_skel_compiles_without_kernel_template_includes(tmp_path, arch):
+def test_raw_session_skel_compiles_without_kernel_template_includes(tmp_path, arch, separate):
     from tilelang.hexagon.runtime.env import HexagonSDK, HexagonEnvError
 
     sdk = HexagonSDK()
@@ -679,7 +680,7 @@ def test_raw_session_skel_compiles_without_kernel_template_includes(tmp_path, ar
         pytest.skip(f"the Hexagon SDK must include the {arch} toolchain and QuRT headers")
     # of_lowered also accepts raw kernels with no codegen headers or USES markers.
     # The wrapper itself owns the common.h status ABI dependency.
-    source = session.gen_dsp("tl_raw", [("raw", "int32_t raw() { return 0; }", [])])
+    source = session.gen_dsp("tl_raw", [("raw", "int32_t raw() { return 0; }", [])], {0: "\n"} if separate else None)
     (tmp_path / "raw.cc").write_text(source)
     (tmp_path / "tl_raw.h").write_text("#include <remote.h>\n")
     includes = [
@@ -710,6 +711,9 @@ def test_raw_session_skel_compiles_without_kernel_template_includes(tmp_path, ar
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    # The DSP has no C++ runtime to guard a dynamic initializer: importing these
+    # symbols makes the library fail to load.
+    assert b"__cxa_guard" not in (tmp_path / "raw.o").read_bytes()
 
 
 def test_ordinary_run_uses_default_resource_policy():
