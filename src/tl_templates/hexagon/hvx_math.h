@@ -5,8 +5,8 @@
 // tl_hvx_<fn> functions here, for scalars and for the codegen's vectors
 // (vec_type, common.h), and a float vector division as tl_hvx_div. Each
 // transcendental is one 32-lane fp32 register kernel (tl_hvx_<fn>_vsf) built
-// from exp2, recip and rsqrt; fp16 computes in fp32 and rounds once. The row
-// reductions of the reduce tile op are in hvx_reduce.h.
+// from exp2, recip and rsqrt; standard fp16 computes in fp32 and rounds once.
+// The row reductions of the reduce tile op are in hvx_reduce.h.
 //
 // Pulled in on demand by runtime/fastrpc.py when a kernel references `tl_hvx`.
 #include <hexagon_types.h> // HVX_Vector / HVX_VectorPair + Q6_* intrinsics (needs -mhvx)
@@ -519,7 +519,7 @@ TL_DEVICE HVX_Vector tl_hvx_erf_fast_vsf(HVX_Vector x) {
 }
 
 // ---------------------------------------------------------------------------
-// Fast variants on 64 fp16 lanes, in qf16: exp, exp2 and sigmoid, which the
+// Fast variants on 64 fp16 lanes: exp, exp2 and sigmoid, which the
 // fp16 fast functions take (the others compute in fp32). About 1.5 fp16 ulps
 // relative for exp and exp2 and 2 ulps absolute for sigmoid, at a third to a
 // half of the cycles of two fp32 registers.
@@ -531,10 +531,56 @@ TL_DEVICE HVX_Vector tl_hvx_splat_hf(float c) {
   return Q6_Vh_vsplat_R(bits);
 }
 
-#if __HVX_ARCH__ >= 79
-// Older HVX qfloat arithmetic does not meet these functions' error bounds.
-// Those targets use the fp32 register kernels with one final fp16 rounding.
+#if __HVX_ARCH__ == 73
+// 64 independent exp2s. In an fp16 encoding, adding 1024 multiplies a
+// normal value by two. Thus for x = k + r and t = r mod 1 the code is
+//   1024 * (15 + k + r + d(t)),  d(t) = 2^t - 1 - t.
+// Truncation gives an exact half residual of either sign. For r < 0 the
+// negative Q15 residual supplies the borrow into the exponent, and its low
+// 15 bits index the same periodic correction as for r >= 0.
+TL_HEXAGON_IEEE_ARITHMETIC static inline HVX_Vector
+tl_hvx_exp2_fast_vhf(HVX_Vector x) {
+  x = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(x, tl_hvx_splat_hf(-25.0f)),
+                         tl_hvx_splat_hf(16.0f));
+  HVX_Vector k = Q6_Vh_equals_Vhf(x);
+  HVX_Vector r = Q6_Vhf_vsub_VhfVhf(x, Q6_Vhf_equals_Vh(k));
+  HVX_Vector q =
+      Q6_Vh_equals_Vhf(Q6_Vhf_vmpy_VhfVhf(r, tl_hvx_splat_hf(32768.0f)));
 
+  // Q15 samples at t = j/32 in the even slots of vlut16. Include rounding
+  // to Q10 (15.5) and subtract the mean interpolation error from curvature:
+  // round(32768 * (d(t) - 2^t * ln(2)^2 / (12 * 32^2)) + 15.5).
+  alignas(128) static constexpr int16_t table[64] = {
+      14,    0, -292,  0, -583,  0, -858,  0, -1116, 0, -1358, 0, -1582, 0,
+      -1789, 0, -1978, 0, -2149, 0, -2301, 0, -2434, 0, -2547, 0, -2641, 0,
+      -2714, 0, -2766, 0, -2797, 0, -2807, 0, -2794, 0, -2758, 0, -2699, 0,
+      -2617, 0, -2510, 0, -2378, 0, -2222, 0, -2039, 0, -1830, 0, -1594, 0,
+      -1330, 0, -1038, 0, -717,  0, -367,  0};
+  HVX_Vector bin = Q6_Vuh_vlsr_VuhR(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(32767)), 10);
+  HVX_Vector indices =
+      Q6_Vh_vadd_VhVh(Q6_Vb_vshuffe_VbVb(bin, bin), Q6_Vh_vsplat_R(256));
+  // Look up j and j+1 together. The last endpoint wraps to the first.
+  indices = Q6_V_vand_VV(indices, Q6_Vh_vsplat_R(0x1f1f));
+  HVX_Vector lut = *reinterpret_cast<const HVX_Vector *>(table);
+  HVX_VectorPair pair = Q6_Wh_vlut16_VbVhR(indices, lut, 0);
+  pair = Q6_Wh_vlut16or_WhVbVhR(pair, indices, lut, 1);
+  HVX_Vector f =
+      Q6_Vh_vmpyi_VhRb(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(1023)), 0x20202020);
+  HVX_Vector diff = Q6_Vh_vsub_VhVh(Q6_V_hi_W(pair), Q6_V_lo_W(pair));
+  HVX_Vector corr =
+      Q6_Vh_vadd_VhVh(Q6_V_lo_W(pair), Q6_Vh_vmpy_VhVh_s1_rnd_sat(f, diff));
+  HVX_Vector m = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh(q, corr), 5);
+  HVX_Vector code = Q6_Vh_vadd_VhVh(
+      m, Q6_Vh_vasl_VhR(Q6_Vh_vadd_VhVh(k, Q6_Vh_vsplat_R(15)), 10));
+  // Form tiny results ten exponents higher, then round to subnormals.
+  // The clamped endpoints -25 and 16 encode +0 and +infinity.
+  HVX_Vector tail =
+      Q6_Vhf_vmpy_VhfVhf(Q6_Vh_vadd_VhVh(code, Q6_Vh_vsplat_R(10 << 10)),
+                         tl_hvx_splat_hf(1.0f / 1024));
+  return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R(1024), code), tail,
+                       code);
+}
+#elif __HVX_ARCH__ >= 79
 // 2^x for x clamped to [-14, 15], and 0 below -14 (softmax masks with -inf):
 // k = round(x) from the truncation of x + 16.5, f = x - k in [-0.5, 0.5], 2^f
 // a degree-3 polynomial, and k added to the exponent field.
@@ -793,6 +839,9 @@ TL_HVX_MATH(erf, tl_hvx_erf_vsf)
 
 #if __HVX_ARCH__ >= 79
 TL_HVX_MATH_HF(exp_fast, tl_hvx_exp_fast_vsf, tl_hvx_exp_fast_vhf)
+TL_HVX_MATH_HF(exp2_fast, tl_hvx_exp2_fast_vsf, tl_hvx_exp2_fast_vhf)
+#elif __HVX_ARCH__ == 73
+TL_HVX_MATH(exp_fast, tl_hvx_exp_fast_vsf)
 TL_HVX_MATH_HF(exp2_fast, tl_hvx_exp2_fast_vsf, tl_hvx_exp2_fast_vhf)
 #else
 TL_HVX_MATH(exp_fast, tl_hvx_exp_fast_vsf)
