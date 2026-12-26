@@ -20,8 +20,9 @@ planes. A fused column-bias and shift map takes two planes into int16 rows
 when the shifts allow it.
 
 In a worker pool, whose workers share HMX (``LowerKernelLaunch`` marks such
-calls), each output tile is a critical section of its own instead, and its
-epilogue runs outside it, while another worker multiplies.
+calls), workers normally release HMX between output tiles to overlap vector
+epilogues. A bounded direct product has no such epilogue and can hold HMX
+across all its tiles.
 
 M, N and K need not be multiples of 32. A and B then fill the tiles that
 cover them, their buffers padded (``PadHMXOperands``); the call stops HMX at the
@@ -169,6 +170,16 @@ class GemmHMX(GemmBase):
         workers = self.gemm_node.annotations.get(_NUM_WORKERS, None)
         return workers is not None and int(workers) > 1
 
+    def _whole_call_lock(self) -> bool:
+        """Bound a worker's time on HMX when a direct store has no vector epilogue."""
+        if self.gemm_node.annotations.get(_ROWS, None) is not None or not _whole(self.M, self.N, self.K):
+            return False
+        m, n, k = int(self.M), int(self.N), int(self.K)
+        # Amortize lock and conversion setup across a wide panel. Cap both
+        # conversions and MACs so a deep reduction cannot monopolize HMX.
+        tiles = m * n // TILE_ELEMS
+        return n >= 512 and 32 <= tiles <= 64 and m * n * k <= 1 << 24
+
     def _a(self):
         """A's first tile, and the elements between its row tiles: the K
         tiles of a row tile are contiguous, along the buffer's K extent."""
@@ -218,7 +229,7 @@ class GemmHMX(GemmBase):
         b_column_tile = _tiles(B_buf.shape[-1] if self.trans_B else B_buf.shape[-2]) * TILE_ELEMS
         b = T.access_ptr(_first(self.BRegion), "r", (_tiles(self.N) - 1) * b_column_tile + _tiles(self.K) * TILE_ELEMS)
         gemm = tirx.op.Op.get("tl.hexagon_hmx_gemm")
-        shared = _flag(self._shared())
+        shared = _flag(self._shared() and not (direct and self._whole_call_lock()))
         M, N, K = M_c, N_c, self.K
         # The rows HMX multiplies; the accesses above cover all M.
         rows = M if self.gemm_node.annotations.get(_ROWS, None) is None else self._rows()

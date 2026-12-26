@@ -390,7 +390,12 @@ barrier and does not release resources or drain DMA. See the
 - **The worker pool follows the reported HW/HVX capacity.** Its workers run
   pack/unpack/softmax/copies in parallel within the cached limit described above;
   the one HMX MAC is serialized by a
-  `memw_locked` spinlock around the accumulator sequence. Each HMX-using pool thread
+  `memw_locked` spinlock around the accumulator sequence. Workers normally take
+  turns per output tile to overlap vector epilogues. A direct FP16 `T.gemm`
+  overwriting Crouton tiles can hold the lock once per call, since there is
+  no vector epilogue. This applies to static whole tiles with at least 512
+  output columns, 32 to 64 output tiles and at most 2²⁴ multiply-adds.
+  Run-time row counts retain the per-tile lock. Each HMX-using pool thread
   enables HMX via `HAP_compute_res_hmx_lock2(SHARED)` around its tile programs.
   This is **keyed on thread id** so the execution thread, already enabled by the
   active resource scope, does not double-enable. The pool is
