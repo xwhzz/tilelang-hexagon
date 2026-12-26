@@ -7,6 +7,8 @@ from .batch_map_loads import BatchMapLoads as BatchMapLoads
 from .narrow_lane_compares import NarrowLaneCompares as NarrowLaneCompares
 from .merge_broadcast_strips import MergeBroadcastStrips as MergeBroadcastStrips
 from .stack_scalar_buffers import KeepScalarBuffersOnStack as KeepScalarBuffersOnStack
+from .scalar_loops import BatchScalarActivations as BatchScalarActivations
+from .scalar_loops import SpecializeScalarBounds as SpecializeScalarBounds
 
 
 def LowerKernelLaunch():

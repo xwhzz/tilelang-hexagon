@@ -150,6 +150,7 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # After HoistIfThenElse, which would lift these conditions out of the grid loop.
     mod = tilelang.hexagon.transform.UnswitchInvariantSelects()(mod)
     mod = tilelang.hexagon.transform.SelectGuardedLoads()(mod)
+    mod = tilelang.hexagon.transform.SpecializeScalarBounds()(mod)
     mod = tilelang.hexagon.transform.MaterializeGrid()(mod)
     mod = tilelang.hexagon.transform.PlanDMAQueue()(mod)
 
@@ -180,6 +181,7 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.hexagon.transform.NarrowLaneCompares()(mod)
     mod = tilelang.hexagon.transform.MergeBroadcastStrips()(mod)
     mod = tilelang.hexagon.transform.HoistBroadcastScalars()(mod)
+    mod = tilelang.hexagon.transform.BatchScalarActivations()(mod)
     mod = tilelang.hexagon.transform.InterleaveMaps()(mod)
     mod = tilelang.hexagon.transform.BatchMapLoads(batch_panels=batch_panels)(mod)
     # After the map's own scheduling passes, which expect one store a body.

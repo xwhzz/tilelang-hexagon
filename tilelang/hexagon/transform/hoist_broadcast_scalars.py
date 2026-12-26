@@ -1,4 +1,4 @@
-"""Compute the broadcast scalars of a vector loop once, before the loop.
+"""Hoist invariant broadcast scalars and scalar trigonometry.
 
 A map often broadcasts a scalar that its loop does not change: the row's scale
 of a quantizer, ``(half)rec[i]`` in a loop over the vectors of row i. Printed
@@ -11,11 +11,14 @@ vector on the v79 simulator, and 37 with the scalar bound before the loop.
 The pass binds each broadcast scalar of a serial loop that does not depend on
 the loop and reads only buffers that the loop provably does not write
 (``BufferRegions``) to a variable before the loop. The scalar is evaluated
-once, with the same operations, so the results do not change.
+once, with the same operations, so the results do not change. The same
+proof lets us move scalar sine and cosine calculations over invariant
+loads out of a loop. They are pure calls in TIR, even though the C compiler
+may assume they write errno.
 """
 
 from tvm import tirx
-from tvm.tirx.stmt_functor import post_order_visit
+from tvm.tirx.stmt_functor import post_order_visit, ir_transform
 from tilelang.ir import get_stmt_span, stamp_stmt_spans
 
 from .buffer_regions import BufferRegions
@@ -70,6 +73,16 @@ def uses_any(expr, variables):
     return bool(found)
 
 
+def _trig(op):
+    return (
+        isinstance(op, tirx.Call)
+        and op.dtype == "float32"
+        and getattr(op.op, "name", "") == "tirx.call_pure_extern"
+        and len(op.args) == 2
+        and getattr(op.args[0], "value", None) in ("sinf", "cosf")
+    )
+
+
 @tirx.functor.mutator
 class _Hoister(tirx.PyStmtExprMutator):
     def __init__(self, regions):
@@ -105,15 +118,24 @@ class _Hoister(tirx.PyStmtExprMutator):
             conditional = isinstance(n, tirx.IfThenElse) or (isinstance(n, tirx.Call) and getattr(n.op, "name", "") == "tirx.if_then_else")
             maybe_empty = isinstance(n, tirx.For) and not (isinstance(n.extent, tirx.IntImm) and n.extent.value > 0)
             if conditional or maybe_empty:
-                post_order_visit(n, lambda m: guarded.append(m) if isinstance(m, tirx.Broadcast) else None)
+                post_order_visit(n, lambda m: guarded.append(m) if isinstance(m, tirx.Broadcast) or _trig(m) else None)
+            elif isinstance(n, (tirx.While, tirx.And, tirx.Or, tirx.Select)) or (
+                isinstance(n, tirx.AttrStmt) and n.attr_key in ("volatile_scope", "pragma_volatile")
+            ):
+                post_order_visit(n, lambda m: guarded.append(m) if _trig(m) else None)
 
         post_order_visit(loop.body, mark)
         found = []
 
         def visit(n):
-            if not isinstance(n, tirx.Broadcast) or n.value.dtype.lanes != 1 or any(n.same_as(g) for g in guarded):
+            if isinstance(n, tirx.Broadcast) and n.value.dtype.lanes == 1:
+                value = n.value
+            elif _trig(n):
+                value = n
+            else:
                 return
-            value = n.value
+            if any(n.same_as(g) for g in guarded):
+                return
             if isinstance(value, (tirx.Var, tirx.IntImm, tirx.FloatImm, tirx.StringImm)):
                 return
             if uses_any(value, inner):
@@ -146,28 +168,33 @@ class _Hoister(tirx.PyStmtExprMutator):
         if not values:
             return loop
         variables = [tirx.Var("scalar", v.dtype) for v in values]
-        body = _Replace(values, variables).visit_stmt(loop.body)
+        body = ir_transform(loop.body, _replace(values, variables), None, ["tirx.Call", "tirx.Broadcast"])
         result = tirx.For(loop.loop_var, loop.min, loop.extent, loop.kind, body, loop.thread_binding, loop.annotations, loop.step)
         stamp_stmt_spans(result, get_stmt_span(loop))
         binds = [tirx.Bind(var, value) for var, value in zip(variables, values)]
         return tirx.SeqStmt([*binds, result])
 
 
-@tirx.functor.mutator
-class _Replace(tirx.PyStmtExprMutator):
-    def __init__(self, values, variables):
-        super().__init__()
-        self.pairs = list(zip(values, variables))
+def _replace(values, variables):
+    pairs = list(zip(values, variables))
 
-    def visit_broadcast_(self, op):
-        scalar = op.value
-        part = _hoisted_part(scalar)
-        for value, var in self.pairs:
-            if tirx.analysis.expr_deep_equal(scalar, value):
-                return tirx.Broadcast(var, op.lanes)
-            if not part.same_as(scalar) and tirx.analysis.expr_deep_equal(part, value):
-                return tirx.Broadcast(tirx.Cast(scalar.dtype, var), op.lanes)
-        return op
+    def replace(op):
+        if _trig(op):
+            for value, var in pairs:
+                if tirx.analysis.expr_deep_equal(op, value):
+                    return var
+        if isinstance(op, tirx.Broadcast):
+            scalar = op.value
+            part = _hoisted_part(scalar)
+            for value, var in pairs:
+                if tirx.analysis.expr_deep_equal(scalar, value):
+                    return tirx.Broadcast(var, op.lanes)
+                if not part.same_as(scalar) and tirx.analysis.expr_deep_equal(part, value):
+                    return tirx.Broadcast(tirx.Cast(scalar.dtype, var), op.lanes)
+            return op
+        return None
+
+    return replace
 
 
 def _hoisted_part(value):
