@@ -505,6 +505,13 @@ retrieve from the cache.
   to that unit. Public symbols follow C++ linkage, and the kernels share
   the Session's DSP resources. `Session.of_lowered` accepts the same option
   with sources from `lower_kernels`.
+- **FastRPC latency.** Pass `rpc_pm_qos=True` to `Session` or
+  `Session.of_lowered` to request a 100 µs CPU wake-up latency target
+  on each handle. The agent releases these requests at shutdown. This
+  can reduce delays returning from a DSP call by limiting CPU sleep
+  states. It can increase power consumption. It does not poll the CPU
+  or guarantee a return time. The default leaves the driver policy
+  untouched. An unavailable or rejected request fails Session startup.
 
 #### Domains and process indices
 

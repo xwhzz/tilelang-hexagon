@@ -41,6 +41,10 @@ typedef uint64_t remote_handle64;
 typedef struct { char *domain_name, *session_name; int domain_name_len, session_name_len, session_id, effective_domain_id; } remote_rpc_reserve_new_session_t;
 typedef struct { char *domain_name, *module_uri, *uri; int domain_name_len, module_uri_len, uri_len, session_id; } remote_rpc_get_uri_t;
 int remote_session_control(int, void*, unsigned int);
+enum { RPC_DISABLE_QOS, RPC_PM_QOS };
+enum { DSPRPC_CONTROL_LATENCY = 1 };
+struct remote_rpc_control_latency { uint32_t enable, latency; };
+int remote_handle64_control(remote_handle64, uint32_t, void*, uint32_t);
 """,
         "rpcmem.h": """#include <stdint.h>
 #define RPCMEM_HEAP_ID_SYSTEM 0

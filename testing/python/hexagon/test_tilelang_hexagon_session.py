@@ -1127,12 +1127,13 @@ class _LocalAgent:
         pass
 
 
-def _start(monkeypatch, agent, domain=3):
+def _start(monkeypatch, agent, domain=3, *, rpc_pm_qos=False):
     sock = SimpleNamespace(setsockopt=lambda *args: None, settimeout=lambda timeout: None)
     monkeypatch.setattr(session, "socket", SimpleNamespace(create_connection=lambda *args, **kwargs: sock, IPPROTO_TCP=0, TCP_NODELAY=0))
     s = session.Session.__new__(session.Session)
     s._conn, s._closed, s._holds_device = _LocalAgent(agent), False, False
     s._device_dir = "/tmp/session"
+    s._rpc_pm_qos = rpc_pm_qos
     s._domains = (domain,) if isinstance(domain, int) else domain
     s.processes = len(s.domains)
     s._multiple_domains = len(set(s.domains)) > 1
@@ -1143,6 +1144,79 @@ def _start(monkeypatch, agent, domain=3):
         s.close()
         raise
     return s
+
+
+def test_session_pm_qos_is_opt_in(monkeypatch):
+    with pytest.raises(ValueError, match="rpc_pm_qos must be a bool"):
+        session.Session.of_lowered([], rpc_pm_qos=1)
+    s = _start(monkeypatch, "echo 'AGENT_READY port=1'; exec sleep 30", (3, 4), rpc_pm_qos=True)
+    try:
+        assert s._conn.args == ["0", "2", "3,4", "5000", "pm"]
+    finally:
+        s._proc.kill()
+        s._broken = True
+        s.close()
+
+
+def test_session_agent_pm_qos_lifetime(tmp_path):
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("a host C compiler is required")
+    agent = session.gen_agent("tl_session_x")
+    # Exercise the generated startup and teardown with two mock handles.
+    helper = agent[agent.index("#pragma weak remote_handle64_control") : agent.index("static int serve_session(")]
+    start = agent[agent.index("  int opened = 0, voted") : agent.index("  for (int i = 0; i < MAX_BUFFERS; ++i)\n    if (free_buffer(i))")]
+    start = start.replace("  stop_callers();\n", "")
+    stop = agent[agent.index("  int close_status = 0;") : agent.index("  for (int p = 0; p < opened;")]
+    source = tmp_path / "votes.c"
+    source.write_text(
+        """
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+enum { RPC_DISABLE_QOS, RPC_PM_QOS, DSPRPC_CONTROL_LATENCY };
+struct remote_rpc_control_latency { unsigned enable, latency; };
+static int g_handles[] = { 31, 47 }, g_processes = 2, g_multiple_domains = 1, fail;
+static int open_process(int p) { return 0; }
+static int open_turn(void) { return 0; }
+static int serve_session(int port, int timeout) { puts("serve"); return 0; }
+int remote_handle64_control(int h, int what, struct remote_rpc_control_latency *r, unsigned size) {
+  assert(what == DSPRPC_CONTROL_LATENCY && size == sizeof(*r));
+  assert(r->enable == RPC_PM_QOS || r->enable == RPC_DISABLE_QOS);
+  assert(r->latency == (r->enable ? 100 : 0));
+  printf("%d %u\\n", h, r->enable);
+  return fail && h == 47 && r->enable;
+}
+"""
+        + helper
+        + """
+int main(int argc, char **argv) {
+  int port = 0, connect_timeout_ms = 1;
+  fail = argc > 6;
+"""
+        + start
+        + stop
+        + "return result; }"
+    )
+    exe = tmp_path / "votes"
+    subprocess.run([compiler, "-std=c11", str(source), "-o", str(exe)], check=True)
+    args = [str(exe), "0", "2", "3,4", "5000"]
+    assert subprocess.check_output(args).splitlines() == [b"serve"]
+    assert subprocess.check_output([*args, "pm"]).splitlines() == [b"31 1", b"47 1", b"serve", b"31 0", b"47 0"]
+    failed = subprocess.run([*args, "pm", "reject"], capture_output=True)
+    assert failed.returncode == 1 and b"process 1 PM QoS enable failed" in failed.stderr
+    assert failed.stdout.splitlines() == [b"31 1", b"47 1", b"31 0"]
+
+
+@DEVICE
+@pytest.mark.skipif(os.environ.get("TL_HEXAGON_PM_QOS_TEST") != "1", reason="requires FastRPC PM QoS support")
+def test_device_pm_qos():
+    with session.Session([(dma_step, [1])], rpc_pm_qos=True) as s:
+        a, b = s.buffer(N * 4), s.buffer(N * 4)
+        data = torch.arange(N, dtype=torch.float32)
+        a.write(data)
+        s.kernels[0](a, b)
+        torch.testing.assert_close(_f32(b), data + 1, rtol=0, atol=0)
 
 
 def test_a_session_reports_what_its_agent_printed_when_it_exits(monkeypatch):

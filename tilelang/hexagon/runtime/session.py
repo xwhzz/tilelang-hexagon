@@ -1518,6 +1518,19 @@ static int serve(int cli, unsigned char op, int* running) {{
   return 1;
 }}
 
+// Keep default sessions usable without the optional per-handle control.
+#pragma weak remote_handle64_control
+static int set_pm_qos(int p, int enable) {{
+  struct remote_rpc_control_latency request = {{enable ? RPC_PM_QOS : RPC_DISABLE_QOS, enable ? 100u : 0u}};
+  if (!remote_handle64_control) {{
+    fprintf(stderr, "FastRPC PM QoS needs remote_handle64_control\\n");
+    return -1;
+  }}
+  int status = remote_handle64_control(g_handles[p], DSPRPC_CONTROL_LATENCY, &request, sizeof(request));
+  if (status) fprintf(stderr, "process %d PM QoS %s failed: 0x%x\\n", p, enable ? "enable" : "disable", status);
+  return status;
+}}
+
 static int serve_session(int port, int connect_timeout_ms) {{
   int srv = socket(AF_INET, SOCK_STREAM, 0);
   int opt = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -1555,9 +1568,13 @@ int main(int argc, char** argv) {{
   int connect_timeout_ms = argc > 4 ? atoi(argv[4]) : 30000;
   if (connect_timeout_ms <= 0 || configure_processes(argc > 2 ? atoi(argv[2]) : 1, argc > 3 ? argv[3] : 0))
     return 1;
-  int opened = 0, result = 1;
+  int opened = 0, voted = 0, result = 1;
+  int pm_qos = argc > 5 && !strcmp(argv[5], "pm");
   while (opened < g_processes && !open_process(opened)) ++opened;
-  if (opened == g_processes && (g_processes == 1 || g_multiple_domains || open_turn() == 0))
+  if (pm_qos && opened == g_processes)
+    while (voted < opened && !set_pm_qos(voted, 1)) ++voted;
+  if (opened == g_processes && (!pm_qos || voted == opened) &&
+      (g_processes == 1 || g_multiple_domains || open_turn() == 0))
     result = serve_session(port, connect_timeout_ms);
   stop_callers();
   for (int i = 0; i < MAX_BUFFERS; ++i)
@@ -1573,6 +1590,8 @@ int main(int argc, char** argv) {{
     else rpcmem_free(g_turn);
   }}
   int close_status = 0;
+  for (int p = 0; p < voted; ++p)
+    if (set_pm_qos(p, 0)) result = 1;
   for (int p = 0; p < opened; ++p) {{
     int status = {iface}_close(g_handles[p]);
     if (status) {{
@@ -1958,6 +1977,7 @@ class Session:
     prefetch = True
     _multiple_domains = False
     _schedule_id: int | None = None
+    _rpc_pm_qos = False
 
     # This limit applies independently to each FastRPC domain.
     MAX_PROCESSES = _PROCESSES_PER_DOMAIN
@@ -2009,6 +2029,7 @@ class Session:
         streamed_budget: int = _DEFAULT_STREAMED_BUDGET,
         prefetch: bool = True,
         iova_budget: int = _DEFAULT_IOVA_BUDGET,
+        rpc_pm_qos: bool = False,
     ):
         """``kernels``: (prim_func, out_idx) pairs, compiled into one skel for
         the DSP the target names, which ``processes`` DSP processes load.
@@ -2020,7 +2041,10 @@ class Session:
         process (default 512 MiB), excluding resident buffers. ``prefetch``
         lets a QuRT helper map one local stage ahead. On v73 Linux,
         ``iova_budget`` caps streamed IOVA per domain (default 3 GiB).
-        Leave separate headroom for resident buffers and runtime use."""
+        Leave separate headroom for resident buffers and runtime use.
+        ``rpc_pm_qos=True`` requests a 100 µs FastRPC CPU wake-up latency
+        target on each handle. It can increase power use. Opening fails
+        if the host library rejects the request."""
         from tilelang.backend.target import determine_target
         from tilelang.hexagon.target import hexagon_arch
 
@@ -2038,6 +2062,7 @@ class Session:
             streamed_budget,
             prefetch,
             iova_budget,
+            rpc_pm_qos,
         )
 
     @classmethod
@@ -2057,6 +2082,7 @@ class Session:
         streamed_budget: int = _DEFAULT_STREAMED_BUDGET,
         prefetch: bool = True,
         iova_budget: int = _DEFAULT_IOVA_BUDGET,
+        rpc_pm_qos: bool = False,
     ) -> Session:
         """A session of kernels lowered already, (name, source, params,
         out_idx) each as :func:`lower_kernels` gives them: a compiled kernel
@@ -2064,7 +2090,18 @@ class Session:
         session = cls.__new__(cls)
         placement = cls._placement(processes, domain, domains)
         session._open(
-            lowered, sdk, dsp_arch, serial, verbose, ready_timeout, placement, isolate_imports, streamed_budget, prefetch, iova_budget
+            lowered,
+            sdk,
+            dsp_arch,
+            serial,
+            verbose,
+            ready_timeout,
+            placement,
+            isolate_imports,
+            streamed_budget,
+            prefetch,
+            iova_budget,
+            rpc_pm_qos,
         )
         return session
 
@@ -2081,6 +2118,7 @@ class Session:
         streamed_budget: int = _DEFAULT_STREAMED_BUDGET,
         prefetch: bool = True,
         iova_budget: int = _DEFAULT_IOVA_BUDGET,
+        rpc_pm_qos: bool = False,
     ) -> None:
         from .build import build_cmake_fastrpc
         from .config import device_serial, hlos, remote_dir
@@ -2100,6 +2138,9 @@ class Session:
             raise ValueError("prefetch must be a bool")
         if type(iova_budget) is not int or not 0 < iova_budget < 1 << 32:
             raise ValueError("iova_budget must be an integer from 1 to 2**32 - 1 bytes per domain")
+        if not isinstance(rpc_pm_qos, bool):
+            raise ValueError("rpc_pm_qos must be a bool")
+        self._rpc_pm_qos = rpc_pm_qos
         self.iova_budget = iova_budget
         self.streamed_budget = streamed_budget
         self.prefetch = prefetch
@@ -2186,7 +2227,10 @@ class Session:
         # Only the launcher needs physical placement. All buffer masks and
         # execution requests continue to use logical process numbers.
         placement = ",".join(map(str, self.domains)) if self._multiple_domains else str(self.domain)
-        self._proc = self._conn.start_host_binary(exe, ["0", str(self.processes), placement, str(math.ceil(ready_timeout * 1000))])
+        args = ["0", str(self.processes), placement, str(math.ceil(ready_timeout * 1000))]
+        if self._rpc_pm_qos:
+            args.append("pm")
+        self._proc = self._conn.start_host_binary(exe, args)
         # select() keeps a silent agent from blocking past the deadline, and
         # the reads take what the pipe holds, unbuffered: a buffered readline
         # could leave AGENT_READY where select() does not see it. What the
