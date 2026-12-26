@@ -670,17 +670,22 @@ TL_DEVICE vec_type<float, N> tl_hvx_apply(const vec_type<float, N> &x) {
   return out;
 }
 
+// Within an FP32 map a half temporary occupies only the low 32
+// lanes. Define the padding for the math instruction and copy back only
+// the live bytes. All wider maps use complete registers.
 template <HVX_Vector (*F)(HVX_Vector), int N>
 TL_DEVICE vec_type<half, N> tl_hvx_apply(const vec_type<half, N> &x) {
-  static_assert(N % TL_HVX_F16_LANES == 0, "HVX math needs whole registers");
+  static_assert(N == 32 || N % TL_HVX_F16_LANES == 0,
+                "expected 32 half lanes or whole registers");
+  constexpr int bytes = N == 32 ? 64 : 128;
   vec_type<half, N> out;
 #pragma clang loop unroll(full)
-  for (int i = 0; i < N / TL_HVX_F16_LANES; ++i) {
-    HVX_Vector v, lo, hi;
-    __builtin_memcpy(&v, (const char *)&x.v + 128 * i, 128);
+  for (int i = 0; i < (N == 32 ? 1 : N / TL_HVX_F16_LANES); ++i) {
+    HVX_Vector v{}, lo, hi;
+    __builtin_memcpy(&v, (const char *)&x.v + 128 * i, bytes);
     tl_hvx_widen_hf(v, &lo, &hi);
     v = tl_hvx_narrow_hf(F(lo), F(hi));
-    __builtin_memcpy((char *)&out.v + 128 * i, &v, 128);
+    __builtin_memcpy((char *)&out.v + 128 * i, &v, bytes);
   }
   return out;
 }
@@ -732,14 +737,16 @@ TL_DEVICE float tl_hvx_apply(const half &x) {
 // splat of an fp16 scalar, so that a scalar's result is a lane's.
 template <HVX_Vector (*F)(HVX_Vector), int N>
 TL_DEVICE vec_type<half, N> tl_hvx_apply_hf(const vec_type<half, N> &x) {
-  static_assert(N % TL_HVX_F16_LANES == 0, "HVX math needs whole registers");
+  static_assert(N == 32 || N % TL_HVX_F16_LANES == 0,
+                "expected 32 half lanes or whole registers");
+  constexpr int bytes = N == 32 ? 64 : 128;
   vec_type<half, N> out;
 #pragma clang loop unroll(full)
-  for (int i = 0; i < N / TL_HVX_F16_LANES; ++i) {
-    HVX_Vector v;
-    __builtin_memcpy(&v, (const char *)&x.v + 128 * i, 128);
+  for (int i = 0; i < (N == 32 ? 1 : N / TL_HVX_F16_LANES); ++i) {
+    HVX_Vector v{};
+    __builtin_memcpy(&v, (const char *)&x.v + 128 * i, bytes);
     v = F(v);
-    __builtin_memcpy((char *)&out.v + 128 * i, &v, 128);
+    __builtin_memcpy((char *)&out.v + 128 * i, &v, bytes);
   }
   return out;
 }
@@ -1008,18 +1015,20 @@ TL_DEVICE bool tl_hvx_try_div_map(float *dst, const float *a, const float *b,
 template <int N>
 TL_DEVICE vec_type<half, N> tl_hvx_div(const vec_type<half, N> &a,
                                        const vec_type<half, N> &b) {
-  static_assert(N % TL_HVX_F16_LANES == 0, "tl_hvx_div needs whole registers");
+  static_assert(N == 32 || N % TL_HVX_F16_LANES == 0,
+                "expected 32 half lanes or whole registers");
+  constexpr int bytes = N == 32 ? 64 : 128;
   vec_type<half, N> out;
 #pragma clang loop unroll(full)
-  for (int i = 0; i < N / TL_HVX_F16_LANES; ++i) {
-    HVX_Vector x, y, xlo, xhi, ylo, yhi;
-    __builtin_memcpy(&x, (const char *)&a.v + 128 * i, 128);
-    __builtin_memcpy(&y, (const char *)&b.v + 128 * i, 128);
+  for (int i = 0; i < (N == 32 ? 1 : N / TL_HVX_F16_LANES); ++i) {
+    HVX_Vector x{}, y{}, xlo, xhi, ylo, yhi;
+    __builtin_memcpy(&x, (const char *)&a.v + 128 * i, bytes);
+    __builtin_memcpy(&y, (const char *)&b.v + 128 * i, bytes);
     tl_hvx_widen_hf(x, &xlo, &xhi);
     tl_hvx_widen_hf(y, &ylo, &yhi);
     HVX_Vector q = tl_hvx_narrow_hf(tl_hvx_mul_sf(xlo, tl_hvx_recip_vsf(ylo)),
                                     tl_hvx_mul_sf(xhi, tl_hvx_recip_vsf(yhi)));
-    __builtin_memcpy((char *)&out.v + 128 * i, &q, 128);
+    __builtin_memcpy((char *)&out.v + 128 * i, &q, bytes);
   }
   return out;
 }
@@ -1050,18 +1059,20 @@ TL_DEVICE vec_type<float, N> tl_hvx_div_fast(const vec_type<float, N> &a,
 template <int N>
 TL_DEVICE vec_type<half, N> tl_hvx_div_fast(const vec_type<half, N> &a,
                                             const vec_type<half, N> &b) {
-  static_assert(N % TL_HVX_F16_LANES == 0, "HVX math needs whole registers");
+  static_assert(N == 32 || N % TL_HVX_F16_LANES == 0,
+                "expected 32 half lanes or whole registers");
+  constexpr int bytes = N == 32 ? 64 : 128;
   vec_type<half, N> out;
 #pragma clang loop unroll(full)
-  for (int i = 0; i < N / TL_HVX_F16_LANES; ++i) {
-    HVX_Vector x, y, xlo, xhi, ylo, yhi;
-    __builtin_memcpy(&x, (const char *)&a.v + 128 * i, 128);
-    __builtin_memcpy(&y, (const char *)&b.v + 128 * i, 128);
+  for (int i = 0; i < (N == 32 ? 1 : N / TL_HVX_F16_LANES); ++i) {
+    HVX_Vector x{}, y{}, xlo, xhi, ylo, yhi;
+    __builtin_memcpy(&x, (const char *)&a.v + 128 * i, bytes);
+    __builtin_memcpy(&y, (const char *)&b.v + 128 * i, bytes);
     tl_hvx_widen_hf(x, &xlo, &xhi);
     tl_hvx_widen_hf(y, &ylo, &yhi);
     HVX_Vector q = tl_hvx_narrow_hf(tl_hvx_div_fast_vsf(xlo, ylo),
                                     tl_hvx_div_fast_vsf(xhi, yhi));
-    __builtin_memcpy((char *)&out.v + 128 * i, &q, 128);
+    __builtin_memcpy((char *)&out.v + 128 * i, &q, bytes);
   }
   return out;
 }

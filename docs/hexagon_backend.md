@@ -265,6 +265,17 @@ barrier and does not release resources or drain DMA. See the
   compiler workaround enabled; v75 has simulator coverage, not device
   qualification.
 
+- **Mixed precision in a 32-lane map.** An FP16 temporary between FP32
+  operations fills only half an HVX register. On v79, Hexagon Clang 19 can
+  fold a widening cast into a following multiply and select the unused
+  half of the shuffled product. A map such as
+  `T.exp(T.Cast("float32", T.Cast("float16", x)) * T.float32(0.125))`
+  can then produce a constant across distinct lanes. The `vec_type`
+  conversion in `common.h` places the 32 live halfwords in even lanes
+  and widens them before the multiply. Full-register casts keep their
+  existing lowering. When a map applies vector math to the FP16
+  temporary directly, the math wrapper pads it to a full register and
+  returns only its 32 live lanes on both targets.
 - **Crouton conversions and arithmetic.** On v73/v75, unscaled half-to-float
   copies, reduction inputs, and unscaled float epilogues use exact widening.
   Scoped native IEEE conversion helpers also pack float-to-half activations

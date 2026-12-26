@@ -54,7 +54,7 @@ using half = __fp16;
 #define TL_HEXAGON_VECTOR_INLINE
 #endif
 
-#if defined(__HVX__) && __HVX_ARCH__ >= 73 && __HVX_ARCH__ < 79 &&             \
+#if defined(__HVX__) && __HVX_ARCH__ >= 73 && __HVX_ARCH__ <= 79 &&            \
     __HVX_LENGTH__ == 128
 #include <tl_templates/hexagon/hvx_convert.h>
 #endif
@@ -277,6 +277,18 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
       // Smaller vectors use exact scalar casts. HVX qfloat casts need the
       // integer IEEE conversion even when native IEEE arithmetic is enabled.
       tl_hvx_convert_vector<T, U, N>(&v, &o.v);
+#elif defined(__HVX__) && __HVX_ARCH__ == 79 && __HVX_LENGTH__ == 128
+    } else if constexpr (N == 32 && std::is_same_v<T, float> &&
+                         std::is_same_v<U, half>) {
+      // A half register has only 32 live lanes here. Clang 19 can fold the
+      // widening into a following multiply and select the unused half of
+      // the shuffled product. Put the live lanes in the even positions and
+      // convert before any arithmetic on the result.
+      HVX_Vector h{};
+      __builtin_memcpy(&h, &o.v, sizeof(o.v));
+      HVX_Vector even = Q6_Vh_vshuff_Vh(h);
+      HVX_Vector result = Q6_V_lo_W(tl_hvx_convert_hf_to_sf(even));
+      __builtin_memcpy(&v, &result, sizeof(v));
 #endif
     } else {
       v = __builtin_convertvector(o.v, nat_t);
