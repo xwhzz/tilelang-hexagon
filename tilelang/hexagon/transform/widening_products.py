@@ -28,6 +28,10 @@ def WideningProducts():
         def visit(node):
             if isinstance(node, tirx.AttrStmt) and node.attr_key in ("volatile_scope", "pragma_volatile"):
                 return node
+            # A product that is narrowed again at once is a plain half
+            # multiply, which has its own loop schedule.
+            if isinstance(node, tirx.Cast) and node.dtype in ("float16x64", "float16x128") and _wide_pair(node.value):
+                return node
             return None
 
         def post(expr):
@@ -35,6 +39,6 @@ def WideningProducts():
                 return tirx.call_pure_extern(expr.dtype, "tl_hvx_half_product", expr.a.value, expr.b.value)
             return None
 
-        return func.with_body(ir_transform(func.body, visit, post, ["tirx.Mul", "tirx.AttrStmt"]))
+        return func.with_body(ir_transform(func.body, visit, post, ["tirx.Mul", "tirx.Cast", "tirx.AttrStmt"]))
 
     return tirx.transform.prim_func_pass(transform, opt_level=0, name="tl.hexagon.WideningProducts")
