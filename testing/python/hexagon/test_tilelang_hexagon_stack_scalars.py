@@ -107,7 +107,9 @@ def test_a_buffer_read_only_as_vectors_stays_in_vtcm():
     assert _in_arena(source, "scale") and not _on_stack(source, "scale"), source
 
 
-def _scalar_reader(size, dma=False, view=False):
+def _scalar_reader(size, dma=False, view=False, stride=5):
+    # Strides two through four become vector field loads. Keep a
+    # genuinely scalar reader for the size, DMA and alias checks.
     @T.prim_func
     def kernel(A: T.Tensor((size,), "float32"), B: T.Tensor((R,), "float32")):
         with T.Kernel(1):
@@ -121,12 +123,18 @@ def _scalar_reader(size, dma=False, view=False):
                 alias = T.make_tensor_from_addr(T.address_of(buf[0]), (size,), "float32", storage_scope="shared.dyn")
                 # Read as scalars directly too: only the view keeps it in VTCM.
                 for i in T.serial(R):
-                    B[i] = alias[i * 3] + buf[i * 3 + 1]
+                    B[i] = alias[i * stride] + buf[i * stride + 1]
             else:
                 for i in T.serial(R):
-                    B[i] = buf[i * 3]
+                    B[i] = buf[i * stride]
 
     return kernel
+
+
+def test_a_stride_three_vector_read_stays_in_vtcm():
+    source = _source(_scalar_reader(64, stride=3))
+    assert "tl_hvx_load_lanes" in source and "__builtin_shufflevector" in source, source
+    assert _in_arena(source, "buf") and not _on_stack(source, "buf"), source
 
 
 def test_a_small_scalar_read_buffer_moves():
