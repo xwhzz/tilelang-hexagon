@@ -265,6 +265,17 @@ barrier and does not release resources or drain DMA. See the
   compiler workaround enabled; v75 has simulator coverage, not device
   qualification.
 
+- **Interleaved FP16 and FP32 fields.** A fixed zero-based serial or
+  unrolled loop can read fields with a stride of 2, 3 or 4 and write
+  contiguous arrays, or write all fields of an interleaved destination
+  in order. For example, `y[2*i] = x[2*i+1]` and `y[2*i+1] = x[2*i]`
+  exchange each pair. On 128-byte HVX, `InterleavedGroups` lowers these
+  loops to register loads, lane permutations and stores. Only the live
+  prefix of the last register is written. A loop needs at least eight
+  iterations. Sources and destinations must be independent. Aliasing,
+  indirect addressing, conditional stores and incomplete destination
+  groups keep their previous lowering.
+
 - **Crouton conversions and arithmetic.** On v73/v75, unscaled half-to-float
   copies, reduction inputs, and unscaled float epilogues use exact widening.
   Scoped native IEEE conversion helpers also pack float-to-half activations
