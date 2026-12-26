@@ -324,6 +324,51 @@ class GemmHMXInt(GemmHMX):
         a = T.access_ptr(_first(self.ARegion), "r", (M // 64 - 1) * a_row_tile + 64 * K)
         b = T.access_ptr(_first(self.BRegion), "r", (N // width - 1) * panel_bytes + width * K)
         shared, paired = _flag(self._shared()), _flag(b_layout.paired)
+        byte = self.gemm_node.annotations.get("hexagon.requant_byte", None)
+        if byte is not None:
+            dst, column, bias, shift, gain, packed = byte
+            ldc = 0 if int(packed) else _strides(dst.buffer, compact=dst.buffer in layout_map)[-2]
+            c8 = T.access_ptr(dst, "w", M * N if int(packed) else (M - 1) * ldc + N)
+            requant = tirx.op.Op.get("tl.hexagon_hmx_gemm_int_requant")
+            analyzer = arith.Analyzer()
+
+            def at(expr, j):
+                return analyzer.simplify(tirx.stmt_functor.substitute(expr, {column: j}))
+
+            @T.prim_func
+            def _gemm_hmx_byte() -> None:
+                config = T.alloc_shared((4 * CONFIG_WORDS,), "uint32", align=256)
+                stage = T.alloc_shared((tile_bytes,), "uint8", align=2048)
+                biases = T.alloc_shared((N,), "int32")
+                scales = T.alloc_shared((N,), "int32")
+                for group in T.serial(N // 32):
+                    for lane in T.vectorized(32):
+                        biases[group * 32 + lane] = at(bias, group * 32 + lane)
+                        scales[group * 32 + lane] = ((24 - at(shift, group * 32 + lane)) << 10) + at(gain, group * 32 + lane) - 1024
+                T.evaluate(
+                    tirx.call_intrin(
+                        "void",
+                        requant,
+                        shared,
+                        paired,
+                        M,
+                        N,
+                        K,
+                        c8,
+                        ldc,
+                        a,
+                        a_row_tile,
+                        b,
+                        panel_bytes,
+                        T.access_ptr(biases[0], "r", N),
+                        T.access_ptr(scales[0], "r", N),
+                        T.access_ptr(stage[0], "rw", tile_bytes),
+                        T.access_ptr(config[0], "rw", 4 * CONFIG_WORDS),
+                    )
+                )
+
+            return _gemm_hmx_byte
+
         output = self.gemm_node.annotations.get("hexagon.requant_output", None)
         if output is not None:
             dst, bias, shift = output

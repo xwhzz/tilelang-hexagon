@@ -164,6 +164,44 @@ four. Workers reload their banks after acquiring the shared HMX unit and
 join the planes after releasing it. An exclusive caller can join one
 two-byte result while HMX multiplies its next row tile.
 
+## Saturating per-column scales into uint8
+
+An integer scale can be supplied as a normalized multiplier and shift.
+For example, for scales from `2**-18` up to (but excluding) two, choose
+`gain / 1024 * 2**(-shift)` with `gain` in 1024 through 2047 and `shift`
+in 0 through 18. Bias is in accumulator units. This map keeps four
+fractional bits **before** multiplying. Moving that truncation after
+the multiply changes the result.
+
+```python
+acc = T.alloc_shared((M, N), "int32")
+q = T.alloc_shared((M, N), "uint8")
+T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
+for i, j in T.Parallel(M, N):
+    x = T.clamp(acc[i, j] + bias[j], 0, 1 << 26)
+    s = T.clamp(shift[j], 0, 18)
+    g = T.clamp(gain[j], 1024, 2047)
+    fixed = (x << 4) >> s
+    q[i, j] = T.Cast("uint8", T.min(255, (T.min(4096, fixed) * g) >> 14))
+T.copy(q, dst)
+```
+
+The two input caps prevent signed overflow. Even at the smallest scale
+a sum of `2**26` saturates, and even at the smallest gain a fixed-point
+value of 4096 saturates. The int32 addition itself wraps. When a column's
+bias plus the worst possible dot product could overflow, that column band
+takes the four exact byte planes and applies the map in vector registers.
+
+Use aligned int32 column vectors in VTCM, a private accumulator with no
+other reader and a full, contiguous output map. When the sole use of
+`q` is a whole copy to a separate VTCM matrix with
+`make_hmx_activation_layout(dst)`, HMX can store straight into its
+2048-byte aligned tiles. Otherwise it converts through tile scratch.
+The lowering also accepts column expressions with provably equivalent
+ranges, for example a multiplier of `1024 + (fraction[j] & 1023)`.
+It leaves partial maps, wrapping byte casts and row-dependent parameters
+on the ordinary GEMM path.
+
 ## Using it for a quantized prefill
 
 LFM2's prefill GEMMs keep fp16 activations today and dequantize the 4-bit
