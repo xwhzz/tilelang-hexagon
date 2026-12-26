@@ -200,6 +200,11 @@ package has common building blocks and separate LFM and Qwen3 kernels.
 | `T.copy(crouton_shared, matrix)` | one `tl_crouton_copy`: unpack a Crouton region into a strided matrix | `copy.cc`, `crouton.h` |
 | `T.gemm(A,B,C)` on HMX | one `tl_hexagon_hmx_gemm` call over the Crouton operands | `gemm_hmx.py`, `hmx_gemm.h` |
 
+Unsigned right shifts zero-fill each lane. For a constant shift by one on
+whole vectors of bytes, halfwords or words, `vec_type` uses the HVX logical
+shift directly. Hexagon Clang 19 can otherwise combine a wrapping addition
+and shift into a signed average, changing values with the high bit set.
+
 Reading generated C for a tiled matmul now shows the grid loops, one
 `tl_crouton_copy` per matrix at the DDR/Crouton boundary, Crouton VTCM offsets,
 and one `tl_hexagon_hmx_gemm` call per `T.gemm`.

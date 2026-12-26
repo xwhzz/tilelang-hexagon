@@ -318,7 +318,34 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
   TL_VEC_BINOP(|)
   TL_VEC_BINOP(^)
   TL_VEC_BINOP(<<)
-  TL_VEC_BINOP(>>)
+  TL_HEXAGON_VECTOR_INLINE vec_type operator>>(const vec_type &o) const {
+#if defined(__HVX__) && __HVX_LENGTH__ == 128
+    // Hexagon Clang 19 folds (x + y) >> 1 to a signed vavg even for
+    // unsigned lanes. Keep the wrapping add and logical shift separate.
+    if constexpr (std::is_unsigned_v<T> && sizeof(T) <= 4 &&
+                  N * sizeof(T) % 128 == 0) {
+      bool by_one = __builtin_reduce_and(o.v == (nat_t)1);
+      if (__builtin_constant_p(by_one) && by_one) {
+        vec_type out;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < N * sizeof(T) / 128; ++i) {
+          HVX_Vector x;
+          __builtin_memcpy(&x, reinterpret_cast<const char *>(&v) + i * 128,
+                           128);
+          if constexpr (sizeof(T) == 1)
+            x = Q6_Vub_vlsr_VubR(x, 1);
+          else if constexpr (sizeof(T) == 2)
+            x = Q6_Vuh_vlsr_VuhR(x, 1);
+          else
+            x = Q6_Vuw_vlsr_VuwR(x, 1);
+          __builtin_memcpy(reinterpret_cast<char *>(&out.v) + i * 128, &x, 128);
+        }
+        return out;
+      }
+    }
+#endif
+    return vec_type(v >> o.v);
+  }
 #undef TL_VEC_BINOP
   TL_HEXAGON_VECTOR_INLINE vec_type operator-() const { return vec_type(-v); }
   TL_HEXAGON_VECTOR_INLINE vec_type operator~() const { return vec_type(~v); }
