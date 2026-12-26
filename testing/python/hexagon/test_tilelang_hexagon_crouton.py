@@ -216,6 +216,87 @@ def test_region_round_trips_match_torch(kind, dtype, endpoint, region):
         kernel.adapter.close()
 
 
+def _column_pack(dtype, column_tiles):
+    copy = f"tl_crouton_copy<true, {str(column_tiles).lower()}>"
+
+    @T.prim_func
+    def pack(
+        x: T.Tensor((128 * 160,), dtype),
+        y: T.Tensor((160 * 128,), "float16"),
+        r: T.int32,
+        c: T.int32,
+        rows: T.int32,
+        cols: T.int32,
+        offset: T.int32,
+        stride: T.int32,
+    ):
+        with T.Kernel(1, num_workers=1):
+            T.import_source("#include <tl_templates/hexagon/crouton.h>\n")
+            tiles = T.alloc_shared((160 * 128,), "float16")
+            T.fill(tiles, -1)
+            T.evaluate(T.call_extern("void", copy, tiles.access_ptr("w"), 5, 4, r, c, rows, cols, T.address_of(x[offset]), 1, stride))
+            T.copy(tiles, y)
+
+    return pack
+
+
+def test_transposed_single_tile_row_uses_column_pack():
+    @T.prim_func
+    def kernel(x: T.Tensor((128, 32), "float16"), y: T.Tensor((128, 32), "float16")):
+        with T.Kernel(1):
+            tiles = T.alloc_shared((128, 32), "float16")
+            T.annotate_layout({tiles: make_hmx_weight_layout(tiles, transposed=True)})
+            T.copy(x, tiles)
+            T.copy(tiles, y)
+
+    source = _source(kernel)
+    assert "tl_crouton_copy<true, true>((&(tiles[0])), 1, 4, 0, 0, 32, 128, (&(x[0])), 1, 32);" in source
+
+
+@DEVICE
+def test_column_pack_bits_and_boundaries():
+    import numpy as np
+
+    from tilelang.hexagon.runtime.session import Session
+
+    cases = [(0, 0, 32, 128, 0, 32), (32, 32, 96, 96, 0, 96), (0, 0, 128, 128, 0, 128)]
+    for n in range(129):
+        cases.append((0, 0, n, 65, 3, 131))
+        cases.append((n % 32, (7 * n) % 32, n, n % 97, n % 8, 137))
+    kinds = [(dtype, column) for dtype in ("float16", "float32") for column in (False, True)]
+    rng = np.random.default_rng(23)
+    with Session([(_column_pack(*k), [1]) for k in kinds]) as session:
+        for fn, (dtype, column) in zip(session.kernels, kinds, strict=True):
+            if dtype == "float16":
+                x = rng.integers(0, 65536, 160 * 128, dtype=np.uint16).view(np.float16)
+            else:
+                x = rng.standard_normal(160 * 128, dtype=np.float32)
+            source, result = session.buffer(x.nbytes), session.buffer(160 * 128 * 2)
+            source.write(x)
+            # Cover every residue of both destination offsets, including
+            # odd starts, and compare the entire allocation for stray writes.
+            for r, c, rows, cols, offset, stride in cases:
+                fn(source, result, r, c, rows, cols, offset, stride)
+                shape = (4, 5) if column else (5, 4)
+                got = np.frombuffer(result.read(), np.uint16).reshape(*shape, 16, 32, 2)
+                if column:
+                    got = got.swapaxes(0, 1)
+                got = got.transpose(0, 2, 4, 1, 3).reshape(160, 128)
+                expected = np.full((160, 128), -1, np.float16)
+                expected[r : r + rows, c : c + cols] = x[offset + np.arange(rows)[:, None] + stride * np.arange(cols)]
+                np.testing.assert_array_equal(got, expected.view(np.uint16), err_msg=str((dtype, column, r, c, rows, cols, offset, stride)))
+            if dtype == "float32":
+                # The single tile used to narrow with scalar casts, which
+                # preserve signed zeros and quiet NaNs with their payloads.
+                x.view(np.uint32)[:5] = [0x80000000, 0x7F800000, 0xFF800000, 0x7FC12000, 0xFF802000]
+                source.write(x)
+                fn(source, result, 0, 0, 32, 32, 0, 32)
+                packed = np.frombuffer(result.read(), np.uint16)
+                np.testing.assert_array_equal(packed[[0, 1, 64, 65, 128]], [0x8000, 0x7C00, 0xFC00, 0x7E09, 0xFE01])
+            source.free()
+            result.free()
+
+
 def _gemm(transpose_a, transpose_b, a_dtype):
     """C = A @ B through Crouton copies and HMX, A from fp16 or fp32."""
     a_shape = (128, 64) if transpose_a else (64, 128)

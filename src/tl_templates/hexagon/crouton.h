@@ -239,6 +239,20 @@ TL_DEVICE void tl_crouton_transpose_stage(HVX_Vector (&v)[32]) {
   }
 }
 
+TL_DEVICE void tl_crouton_transpose(HVX_Vector (&v)[32]) {
+  tl_crouton_transpose_stage<1>(v);
+  tl_crouton_transpose_stage<2>(v);
+  tl_crouton_transpose_stage<4>(v);
+  tl_crouton_transpose_stage<8>(v);
+  tl_crouton_transpose_stage<16>(v);
+}
+
+// The butterfly leaves row pair p in register bitreverse5(p).
+TL_DEVICE int tl_crouton_pair_register(int p) {
+  return ((p & 1) << 4) | ((p & 2) << 2) | (p & 4) | ((p & 8) >> 2) |
+         ((p & 16) >> 4);
+}
+
 // 64 rows of a matrix column that is contiguous, as the 64 fp16 halves of a
 // register in row order. fp32 rows deal into the even rows and the odd rows,
 // which the conversion to fp16 interleaves back.
@@ -265,16 +279,10 @@ TL_DEVICE void tl_crouton_pack_transposed_block(half *tile, int second,
 #pragma clang loop unroll(full)
   for (int c = 0; c < 32; ++c)
     v[c] = tl_crouton_load_column<Aligned>(m + c * cs);
-  tl_crouton_transpose_stage<1>(v);
-  tl_crouton_transpose_stage<2>(v);
-  tl_crouton_transpose_stage<4>(v);
-  tl_crouton_transpose_stage<8>(v);
-  tl_crouton_transpose_stage<16>(v);
+  tl_crouton_transpose(v);
 #pragma clang loop unroll(full)
   for (int p = 0; p < 32; ++p) {
-    // The butterfly leaves row pair p in register bitreverse5(p).
-    int at = ((p & 1) << 4) | ((p & 2) << 2) | (p & 4) | ((p & 8) >> 2) |
-             ((p & 16) >> 4);
+    int at = tl_crouton_pair_register(p);
     *reinterpret_cast<HVX_Vector *>(tile + (p >> 4) * second + (p & 15) * 64) =
         v[at];
   }
@@ -301,6 +309,69 @@ tl_crouton_pack_transposed(half *crouton, int row_tiles, int col_tiles, int r0,
     }
 }
 
+// Transpose complete row pairs inside one tile. A column of at most
+// 32 rows fits in the low half of a register after narrowing. The unused
+// columns and upper words never reach the destination.
+template <typename M>
+TL_DEVICE void tl_crouton_pack_transposed_tile(half *dst, int rows, int cols,
+                                               const M *m, int cs) {
+  HVX_Vector v[32] = {};
+  for (int j = 0; j < cols; ++j) {
+    HVX_Vector x = tl_hvx_load_bytes(m + j * cs, rows * sizeof(M));
+    if constexpr (std::is_same_v<M, half>) {
+      v[j] = x;
+    } else {
+      // Match the scalar casts this path replaces, including signed zero
+      // and NaN payloads, also on targets whose native vcvt changes them.
+      HVX_Vector h =
+          tl_hvx_as_vector(tl_hvx_narrow_float_bits(tl_hvx_as_u32(x)));
+      v[j] = Q6_Vh_vpacke_VwVw(h, h);
+    }
+  }
+  tl_crouton_transpose(v);
+#pragma clang loop unroll(full)
+  for (int p = 0; p < 16; ++p) {
+    if (2 * p < rows) {
+      HVX_Vector pair = v[tl_crouton_pair_register(p)];
+      if (cols == 32)
+        *reinterpret_cast<HVX_Vector *>(dst + p * 64) = pair;
+      else
+        tl_hvx_store_bytes(dst + p * 64, pair, 4 * cols);
+    }
+  }
+}
+
+template <bool ColumnTiles, typename M>
+TL_DEVICE void tl_crouton_pack_transposed_edges(half *crouton, int row_tiles,
+                                                int col_tiles, int r0, int c0,
+                                                int rows, int cols, M *m,
+                                                int cs) {
+  if (!rows || !cols)
+    return;
+  int first = r0 & 1;
+  int last = first + ((rows - first) & ~1);
+  tl_crouton_copy_elements<true, ColumnTiles>(crouton, row_tiles, col_tiles, r0,
+                                              c0, 0, first, cols, m, 1, cs);
+  tl_crouton_copy_elements<true, ColumnTiles>(crouton, row_tiles, col_tiles, r0,
+                                              c0, last, rows, cols, m, 1, cs);
+  for (int i = first; i < last;) {
+    int r = r0 + i;
+    int nr = 32 - (r & 31);
+    if (nr > last - i)
+      nr = last - i;
+    for (int j = 0; j < cols;) {
+      int c = c0 + j;
+      int nc = 32 - (c & 31);
+      if (nc > cols - j)
+        nc = cols - j;
+      int at = tl_crouton_offset<ColumnTiles>(r, c, row_tiles, col_tiles);
+      tl_crouton_pack_transposed_tile(crouton + at, nr, nc, m + i + j * cs, cs);
+      j += nc;
+    }
+    i += nr;
+  }
+}
+
 // Copies the region [r0, r0 + rows) x [c0, c0 + cols) between a Crouton
 // matrix and the strided matrix m (see the top of this file).
 template <bool Pack, bool ColumnTiles, typename M>
@@ -313,10 +384,11 @@ TL_DEVICE void tl_crouton_copy(half *crouton, int row_tiles, int col_tiles,
     return;
   }
   if constexpr (Pack) {
-    if (rs == 1 && (r0 & 31) == 0 && (c0 & 31) == 0) {
-      // Whole blocks of 64 rows x 32 columns transpose; the rest is
-      // copied element by element.
-      int block_rows = rows & ~63, block_cols = cols & ~31;
+    if (rs == 1) {
+      // Keep the two-tile path for aligned regions. Split the rest at
+      // tile boundaries so each masked store stays in a single row pair.
+      bool aligned = (r0 & 31) == 0 && (c0 & 31) == 0;
+      int block_rows = aligned ? rows & ~63 : 0, block_cols = cols & ~31;
       if ((reinterpret_cast<uintptr_t>(m) & 127) == 0 &&
           (cs * static_cast<int>(sizeof(M))) % 128 == 0)
         tl_crouton_pack_transposed<ColumnTiles, true>(
@@ -326,12 +398,14 @@ TL_DEVICE void tl_crouton_copy(half *crouton, int row_tiles, int col_tiles,
         tl_crouton_pack_transposed<ColumnTiles, false>(
             crouton, row_tiles, col_tiles, r0, c0, block_rows, block_cols, m,
             cs);
-      tl_crouton_copy_elements<Pack, ColumnTiles>(crouton, row_tiles, col_tiles,
-                                                  r0, c0, block_rows, rows,
-                                                  cols, m, 1, cs);
-      tl_crouton_copy_elements<Pack, ColumnTiles>(
-          crouton, row_tiles, col_tiles, r0, c0 + block_cols, 0, block_rows,
-          cols - block_cols, m + block_cols * cs, 1, cs);
+      if (block_rows < rows)
+        tl_crouton_pack_transposed_edges<ColumnTiles>(
+            crouton, row_tiles, col_tiles, r0 + block_rows, c0,
+            rows - block_rows, cols, m + block_rows, cs);
+      if (block_rows && block_cols < cols)
+        tl_crouton_pack_transposed_edges<ColumnTiles>(
+            crouton, row_tiles, col_tiles, r0, c0 + block_cols, block_rows,
+            cols - block_cols, m + block_cols * cs, cs);
       return;
     }
   }

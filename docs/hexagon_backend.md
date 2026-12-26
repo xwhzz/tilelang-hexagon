@@ -240,9 +240,9 @@ barrier and does not release resources or drain DMA. See the
   operand. A `T.copy` between any region of a Crouton buffer and a strided fp16 or
   fp32 matrix lowers to one `tl_crouton_copy`, which converts on the way. Row pairs
   of a row-contiguous matrix move as whole registers (masked at the region's
-  edges); packing a column-contiguous fp16 matrix (a transposed operand in
-  row-major storage) goes through a 32x32 word transpose in registers; other
-  strides go element by element. DMA remains a
+  edges). Packing a column-contiguous fp16 or fp32 matrix uses a 32x32 word
+  transpose for 64 rows at a time or just the live row pairs of one tile.
+  Unpaired rows and other strides go element by element. DMA remains a
   separate row-major staging operation: the DMA descriptor can move
   contiguous/row-strided rectangles but cannot express the Crouton permutation.
 
