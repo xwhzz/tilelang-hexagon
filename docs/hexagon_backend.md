@@ -265,6 +265,12 @@ barrier and does not release resources or drain DMA. See the
   compiler workaround enabled; v75 has simulator coverage, not device
   qualification.
 
+- **Widening half products on v79.** In a map of 64 or 128 lanes,
+  `T.Cast("float32", a[i]) * T.Cast("float32", b[i])` with half inputs
+  produces a pair of registers in even and odd lane order.
+  `WideningProducts` converts both to IEEE float before interleaving.
+  Shuffling or spilling QFloat first can lose its extended state,
+  turning even a zero product into a nonzero value.
 - **Crouton conversions and arithmetic.** On v73/v75, unscaled half-to-float
   copies, reduction inputs, and unscaled float epilogues use exact widening.
   Scoped native IEEE conversion helpers also pack float-to-half activations

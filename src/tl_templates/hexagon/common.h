@@ -417,3 +417,8 @@ TL_DEVICE vec_type<T, N> tl_vec_max(const vec_type<T, N> &a,
                                     const vec_type<T, N> &b) {
   return __builtin_elementwise_max(a.v, b.v);
 }
+
+// Vector arithmetic generated even in kernels without math or memory helpers.
+#if defined(__HVX__) && __HVX_LENGTH__ == 128
+#include <tl_templates/hexagon/hvx_products.h>
+#endif
