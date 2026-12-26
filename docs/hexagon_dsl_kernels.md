@@ -18,6 +18,13 @@ register.** This one fact drives everything:
   the emitted op (`uint8_t64 & ...`) lowers to a full-register op that **over-reads and
   faults on device**.
 
+A single unguarded map such as
+`y[i] = T.Cast("uint8", x[i] + bias[i // 32 % 2 * 128 + i % 32])`
+can read each group of 32 int32 elements separately. Cast separation
+stages four full word vectors for each 128-byte output vector. The
+groups may be separated in memory. Each group must support a vector
+load and the entire byte store must fit the loop.
+
 The vectorizer enforces this from two target attributes (`src/hexagon/target.cc`):
 `max_vector_bits` = 1024 sets the vector width, and `min_vector_bits` = 1024 requires the
 final vector size to be a multiple of `1024 / min_dtype_bits`
