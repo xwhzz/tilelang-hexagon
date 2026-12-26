@@ -98,6 +98,10 @@ _EDGE_SCHEDULE, _SECOND_DSP = 4, 8  # grouped RPC flags
 _OP_IOVA_STREAM = 16  # record metadata now, register on first DSP use
 _OP_FREE_STREAM, _OP_CLOSE_STREAM = 17, 18  # acknowledged releases, resident frames stay unchanged
 _OP_CANCEL = 19  # one-way, also accepted after a dynamic call
+_OP_BATCH = 20  # static grouped pipelines and cache publication
+_MAX_BATCH_ITEMS, _MAX_BATCH_BYTES = 256, 4 << 20
+_BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH = range(4)
+_BATCH_STAGE_HEADER = struct.Struct("<6I")
 _ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
 _RECYCLE_IOVA = 16  # grouped RPC flag
 _DYNAMIC = 32  # grouped RPC flag, adds a schedule page and a framed reply
@@ -790,12 +794,74 @@ static void* run_stage(void* arg) {{
     uint8_t* page = s->control ? s->control : g_turn;
     __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
   }}
-  if (s->turn >= 0 || s->iova_budget || s->schedule_page) {{
+  // A timed batch also waits for callers without a turn page.
+  if (s->gate->count) {{
     pthread_mutex_lock(&s->gate->mutex);
     if (!--s->gate->remaining) pthread_cond_signal(&s->gate->done);
     pthread_mutex_unlock(&s->gate->mutex);
   }}
   return 0;
+}}
+
+// Multi-domain pipelines can make thousands of short calls per session.
+// FastRPC mirrors each calling thread on the DSP. Reuse one caller per
+// process and retire all callers before unmapping or closing the Session.
+struct resident_caller {{
+  pthread_t thread;
+  struct stage* job;
+  int started;
+}};
+static struct resident_caller callers[MAX_PROCESSES];
+static pthread_mutex_t caller_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t caller_changed = PTHREAD_COND_INITIALIZER;
+static int caller_stop;
+
+static void* serve_caller(void* arg) {{
+  struct resident_caller* c = arg;
+  pthread_mutex_lock(&caller_lock);
+  for (;;) {{
+    while (!c->job && !caller_stop) pthread_cond_wait(&caller_changed, &caller_lock);
+    if (!c->job) break;
+    struct stage* job = c->job;
+    pthread_mutex_unlock(&caller_lock);
+    run_stage(job);
+    pthread_mutex_lock(&caller_lock);
+    c->job = NULL;
+    pthread_cond_broadcast(&caller_changed);
+  }}
+  pthread_mutex_unlock(&caller_lock);
+  return NULL;
+}}
+
+// The launch gate stays locked until every caller is ready, including on a
+// partial launch. The agent submits one pipeline at a time.
+static int submit_caller(struct stage* job) {{
+  struct resident_caller* c = callers + job->process;
+  pthread_mutex_lock(&caller_lock);
+  if (!c->started)
+    c->started = pthread_create(&c->thread, NULL, serve_caller, c) == 0;
+  int ready = c->started && !c->job;
+  if (ready) {{
+    c->job = job;
+    pthread_cond_broadcast(&caller_changed);
+  }}
+  pthread_mutex_unlock(&caller_lock);
+  return ready;
+}}
+
+static void drain_caller(int process) {{
+  pthread_mutex_lock(&caller_lock);
+  while (callers[process].job) pthread_cond_wait(&caller_changed, &caller_lock);
+  pthread_mutex_unlock(&caller_lock);
+}}
+
+static void stop_callers(void) {{
+  pthread_mutex_lock(&caller_lock);
+  caller_stop = 1;
+  pthread_cond_broadcast(&caller_changed);
+  pthread_mutex_unlock(&caller_lock);
+  for (int p = 0; p < g_processes; ++p)
+    if (callers[p].started && pthread_join(callers[p].thread, NULL)) _exit(124);
 }}
 
 // Wait for RPC completion before joining caller threads. Never cancel a
@@ -815,7 +881,8 @@ static void guard_callers(struct stage* st) {{
   struct launch_gate* gate = st->gate;
   if (!wait_callers(gate, gate->start, st->deadline_ms - 6000)) return;
   gate->expired = 1;
-  abort_pipeline(st, gate->count);
+  // Independent lists share no turn page. They must finish on their own.
+  if (st->turn >= 0 || st->schedule_page || st->iova_budget) abort_pipeline(st, gate->count);
   if (wait_callers(gate, gate->start, st->deadline_ms - 1000)) {{
     // Never free a schedule or a buffer underneath a stuck driver.
     fprintf(stderr, "FastRPC did not return after abort, DSP state unknown\\n");
@@ -849,16 +916,26 @@ static int pipeline_reply(int cli, const struct stage* st, int count, uint8_t st
   return reply(cli, 0, final, sizeof(final));  // type 0: final frame
 }}
 
+static int execute_pipeline(int cli, struct stage* st, int count, int ok, int limit_ms);
 static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
+  int status = execute_pipeline(cli, st, count, ok, 0);
+  if (status < 0) return 1;
+  int rc = pipeline_reply(cli, st, count, status);
+  int bounded = st->schedule_page || (st->flags & {_BOUND_TURN_WAIT});
+  return rc || (st->words && (status == {_STREAM_ERROR} || (status == {_TURN_TIMEOUT} && bounded)));
+}}
+
+// Takes ownership of the schedules. A negative result requires EOF without a reply.
+static int execute_pipeline(int cli, struct stage* st, int count, int ok, int limit_ms) {{
   int grouped = st[0].words != 0;
-  int turns = !st[0].control && count > 1;
+  int turns = st->turn >= 0 && !st->control && count > 1;
   if (turns) *(volatile uint32_t*)(g_turn + 128) = 0;
   if (turns) *(volatile uint32_t*)g_turn = 0;
   for (int p = 0; turns && p < g_processes; ++p) {{
     if ({iface}_sync(g_handles[p], g_turn_fd, 0, 256, 0) != AEE_SUCCESS) {{
       // A stage must not wait on a turn whose initialization failed.
       for (int i = 0; i < count; ++i) free(st[i].args);
-      return pipeline_reply(cli, st, count, 255);
+      return limit_ms ? {_STREAM_ERROR} : 255;
     }}
   }}
   struct timespec t0, t1;
@@ -868,10 +945,12 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   int recycle = st[0].iova_budget != 0;
   int dynamic = st->schedule_page != NULL;
   int service_needed = recycle || dynamic;
-  int bounded = dynamic || (st[0].flags & {_BOUND_TURN_WAIT});
+  int bounded = limit_ms || dynamic || (st[0].flags & {_BOUND_TURN_WAIT});
   if (recycle)
     for (int i = 0; i < count; ++i) memset(iova_channel(st[i].process), 0, 384);
-  if (count > 1 || service_needed) {{
+  if (limit_ms || count > 1 || service_needed) {{
+    // guard_callers reserves six seconds for cleanup after the call budget.
+    if (limit_ms) st->deadline_ms = limit_ms + 6000;
     // The original resident and strict grouped frames have no deadline
     // field. Bound the whole call by the existing socket timeout, never
     // impose a per-turn deadline on a long same-domain kernel.
@@ -883,7 +962,7 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     }}
     if (!guarded) ok = 0;
   }}
-  if (ok && count == 1 && !service_needed) {{
+  if (ok && count == 1 && !service_needed && !limit_ms) {{
     // Reuse this caller's FastRPC thread for a single process. Repeatedly
     // creating callers can exhaust the DSP's mirrored thread resources.
     gate.run = 1;
@@ -897,12 +976,15 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     gate.count = count;
     gate.cli = cli;
     int direct = service_needed && count == 1;
+    int resident = (g_multiple_domains || limit_ms) && !direct;
     st[0].gate = &gate;
     int servicing = service_needed && ok && pthread_create(&service, NULL, dynamic ? run_dynamic : run_iova, st) == 0;
     if (service_needed && !servicing) ok = 0;
     for (; ok && started < count; ++started) {{
       st[started].gate = &gate;
-      if (pthread_create(&threads[started], 0, direct ? watch_single : run_stage, &st[started]) != 0) break;
+      if (resident) {{
+        if (!submit_caller(&st[started])) break;
+      }} else if (pthread_create(&threads[started], 0, direct ? watch_single : run_stage, &st[started]) != 0) break;
     }}
     gate.run = ok && started == count;
     gate.remaining = started + servicing;
@@ -911,7 +993,10 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     if (guarded && gate.run && !direct) guard_callers(st);
     pthread_mutex_unlock(&gate.mutex);
     if (direct && gate.run) run_stage(st);
-    for (int i = 0; i < started; ++i) if (pthread_join(threads[i], 0)) _exit(124);
+    for (int i = 0; i < started; ++i) {{
+      if (resident) drain_caller(st[i].process);
+      else if (pthread_join(threads[i], 0)) _exit(124);
+    }}
     if (servicing && pthread_join(service, 0)) _exit(124);
   }}
   if (guarded) pthread_cond_destroy(&gate.done);
@@ -948,12 +1033,10 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   if (gate.expired) {{
     // Only bounded grouped frames reserve the timeout status. Send EOF
     // for older frames to avoid reporting a recoverable kernel error.
-    if (!bounded) return 1;
+    if (!bounded) return -1;
     status = {_TURN_TIMEOUT};
   }}
-  if (gate.disconnected) return 1;
-  int rc = pipeline_reply(cli, st, count, status);
-  return rc || (grouped && (status == {_STREAM_ERROR} || (status == {_TURN_TIMEOUT} && bounded)));
+  return gate.disconnected ? -1 : status;
 }}
 
 // Each process caches its own lines of a buffer: a host access syncs them all.
@@ -1003,50 +1086,83 @@ static int free_buffer(int id) {{
 // argument triples). Count includes an optional trailing guard triple.
 // Validate the merged order before starting any RPC:
 // a missing or duplicate turn could leave every process blocked.
-static int serve_stages(int cli, int edges) {{
+struct stage_reader {{
+  int cli;
+  const uint8_t* data;
+  size_t left;
+}};
+static int read_stage(struct stage_reader* in, void* dest, size_t bytes) {{
+  if (!in->data) return read_full(in->cli, dest, bytes);
+  if (bytes > in->left) return 1;
+  memcpy(dest, in->data, bytes);
+  in->data += bytes;
+  in->left -= bytes;
+  return 0;
+}}
+
+struct stage_plan {{
+  struct stage st[MAX_PROCESSES];
+  int count, control;
+}};
+static void discard_plan(struct stage_plan* plan) {{
+  for (int i = 0; i < plan->count; ++i) free(plan->st[i].args);
+}}
+
+static int reset_control(int control, uint32_t stages) {{
+  uint32_t bytes = (6 + 2 * stages) * {_ALIGN}u;
+  if (sync_buffer(control, 0, bytes, 0) != AEE_SUCCESS) return 1;
+  memset(g_buffers[control].ptr, 0, bytes);
+  return 0;
+}}
+
+// Socket pipelines and bounded, in-memory batch items use the same validator.
+static int read_stages(struct stage_reader* in, int edges, int independent, struct stage_plan* out) {{
   uint32_t h[5]; // processes, steps, stages, VA budget, flags
-  if (read_full(cli, h, sizeof(h)) || !h[0] || h[0] > (unsigned)g_processes ||
+  if (read_stage(in, h, sizeof(h)) || !h[0] || h[0] > (unsigned)g_processes ||
       h[1] > INT32_MAX || !h[2] || h[2] > INT32_MAX || (uint64_t)h[1] * h[2] > UINT32_MAX ||
       !h[3] || (h[4] & ~(1u | {_RECYCLE_IOVA}u | {_DYNAMIC}u | {_DEBUG_WORDS}u)) ||
       ((h[4] & {_DEBUG_WORDS}) && !(h[4] & {_DYNAMIC}))) return 1;
-  struct stage st[MAX_PROCESSES] = {{0}};
+  if (in->data && (h[1] != 1 || h[4] || (independent && (h[0] != 2 || !g_multiple_domains)))) return 1;
+  struct stage* st = out->st;
+  out->count = h[0];
   int used = 0, at[MAX_PROCESSES] = {{0}};
   int32_t control = -1, page = -1, *plan = 0;
   int recycle = !!(h[4] & {_RECYCLE_IOVA});
   uint32_t iova_budget = 0;
-  if ((edges || recycle) && (read_full(cli, &st[0].deadline_ms, 4) || st[0].deadline_ms <= 6000)) return 1;
-  if (recycle && (read_full(cli, &iova_budget, 4) || !iova_budget)) return 1;
+  if (!in->data && (edges || recycle) && (read_stage(in, &st[0].deadline_ms, 4) || st[0].deadline_ms <= 6000)) return 1;
+  if (recycle && (read_stage(in, &iova_budget, 4) || !iova_budget)) return 1;
   int prefix = recycle ? 2 : 0;
   if (h[4] & {_DYNAMIC}) {{
-    if (read_full(cli, &page, 4) || page < 0 || page >= MAX_BUFFERS ||
+    if (read_stage(in, &page, 4) || page < 0 || page >= MAX_BUFFERS ||
         !g_buffers[page].ptr || g_buffers[page].fd < 0 || g_buffers[page].streamed ||
         g_buffers[page].size < {_SchedulePage.BYTES}) return 1;
     prefix += 3;
   }}
   if (edges) {{
     if (!g_multiple_domains || h[0] < 2 || h[2] > {_MAX_EDGE_STAGES} ||
-        read_full(cli, &control, 4) || control < 0 || control >= MAX_BUFFERS ||
+        read_stage(in, &control, 4) || control < 0 || control >= MAX_BUFFERS ||
         control == page || !g_buffers[control].ptr || g_buffers[control].streamed ||
         g_buffers[control].size < (6 + 2 * h[2]) * {_ALIGN}u) return 1;
     // Prefix each PD's local schedule with depths and domain masks. The
     // agent derives the masks from the actual placements and member lists.
     prefix += 2 * (int)h[2];
     plan = (int32_t*)calloc(prefix, sizeof(int32_t));
-    if (!plan || read_full(cli, plan, 4u * h[2])) goto invalid;
+    if (!plan || read_stage(in, plan, 4u * h[2])) goto invalid;
     for (unsigned j = 0; j < h[2]; ++j) {{
-      if (plan[j] < 0 || (j + 1 == h[2] ? plan[j] != 0 : !!plan[j] != !!plan[0])) goto invalid;
+      if (plan[j] < 0 || (in->data && plan[j]) || (j + 1 == h[2] ? plan[j] != 0 : !!plan[j] != !!plan[0])) goto invalid;
     }}
   }}
   for (unsigned i = 0; i < h[0]; ++i) {{
     int32_t group[2];
-    if (read_full(cli, group, sizeof(group))) goto invalid;
+    if (read_stage(in, group, sizeof(group))) goto invalid;
     int p = group[0], n = group[1];
     if (p < 0 || p >= g_processes || (used & (1 << p)) || n < 3 || n > {_MAX_SCHEDULE_WORDS}) goto invalid;
+    if (independent && i && g_placement[p].domain == g_placement[st[0].process].domain) goto invalid;
     used |= 1 << p;
     st[i].process = p; st[i].words = n; st[i].steps = h[1]; st[i].stages = h[2];
     st[i].budget = h[3]; st[i].flags = h[4]; st[i].iova_budget = iova_budget;
     st[i].args = (int32_t*)malloc(4u * (n + prefix));
-    if (!st[i].args || read_full(cli, st[i].args + prefix, 4u * n)) goto invalid;
+    if (!st[i].args || read_stage(in, st[i].args + prefix, 4u * n)) goto invalid;
   }}
   int active = 0;
   for (int index = 0; index < (int)h[2]; ++index) {{
@@ -1088,7 +1204,7 @@ static int serve_stages(int cli, int edges) {{
           if (arg[0] != {_SCALAR} && arg[0] != {_STEP}) goto invalid;
           continue;
         }}
-        if (id >= MAX_BUFFERS || id == (unsigned)page || !g_buffers[id].ptr || !(g_buffers[id].procs >> st[i].process & 1) ||
+        if (id >= MAX_BUFFERS || id == (unsigned)page || !g_buffers[id].ptr || (in->data && g_buffers[id].streamed) || !(g_buffers[id].procs >> st[i].process & 1) ||
             (g_buffers[id].streamed && g_buffers[id].recycle != recycle) ||
             arg[0] != (g_buffers[id].streamed ? {_STREAMED} : {_RESIDENT}) ||
             offset % {_ALIGN} || offset > g_buffers[id].size ||
@@ -1113,15 +1229,12 @@ static int serve_stages(int cli, int edges) {{
       if ({iface}_sync(g_handles[st[i].process], g_buffers[page].fd, 0, {_SchedulePage.BYTES}, 0) != AEE_SUCCESS)
         goto failed;
   }}
-  if (edges) {{
-    uint32_t bytes = (6 + 2 * h[2]) * {_ALIGN}u;
-    if (sync_buffer(control, 0, bytes, 0) != AEE_SUCCESS) goto failed;
-    memset(g_buffers[control].ptr, 0, bytes);
-  }}
-  if ((recycle || (!edges && h[0] > 1)) && !g_turn && open_turn()) goto failed;
+  out->control = control;
+  if (edges && !in->data && reset_control(control, h[2])) goto failed;
+  if ((recycle || (!edges && !independent && h[0] > 1)) && !g_turn && open_turn()) goto failed;
   for (unsigned i = 0; i < h[0]; ++i) {{
-    st[i].turn = h[0] == 1 ? -1 : g_turn_fd;
-    if (recycle || (g_multiple_domains && h[0] > 1)) st[i].flags |= {_BOUND_TURN_WAIT};
+    st[i].turn = independent || h[0] == 1 ? -1 : g_turn_fd;
+    if (recycle || (!independent && g_multiple_domains && h[0] > 1)) st[i].flags |= {_BOUND_TURN_WAIT};
     st[i].words += prefix;
     int32_t* dst = st[i].args;
     if (recycle) {{
@@ -1142,13 +1255,92 @@ static int serve_stages(int cli, int edges) {{
     }}
   }}
   free(plan);
-  return launch_pipeline(cli, st, h[0], 1);
+  return 0;
 failed:
-  pipeline_reply(cli, st, h[0], {_STREAM_ERROR});
+  free(plan);
+  return {_STREAM_ERROR};
 invalid:
   free(plan);
-  for (unsigned i = 0; i < h[0]; ++i) free(st[i].args);
   return 1;
+}}
+
+static int serve_stages(int cli, int edges) {{
+  struct stage_reader reader = {{.cli = cli}};
+  struct stage_plan plan = {{0}};
+  int error = read_stages(&reader, edges, 0, &plan);
+  if (!error) return launch_pipeline(cli, plan.st, plan.count, 1);
+  if (error == {_STREAM_ERROR}) pipeline_reply(cli, plan.st, plan.count, error);
+  discard_plan(&plan);
+  return 1;
+}}
+
+struct batch_item {{
+  struct stage_plan plan;
+  uint32_t publish[3]; // allocation id, offset, size when there is no schedule
+}};
+
+static int read_batch_item(struct stage_reader* in, struct batch_item* item) {{
+  uint32_t kind;
+  if (read_stage(in, &kind, 4) || kind > {_BATCH_PUBLISH}) return 1;
+  if (kind != {_BATCH_PUBLISH})
+    return read_stages(in, kind == {_BATCH_GANG}, kind == {_BATCH_INDEPENDENT}, &item->plan);
+  uint32_t* v = item->publish;
+  if (read_stage(in, v, sizeof(item->publish)) || v[0] >= MAX_BUFFERS) return 1;
+  const struct session_buffer* b = &g_buffers[v[0]];
+  return !b->ptr || b->streamed || !v[2] || v[1] > b->size || v[2] > b->size - v[1];
+}}
+
+static int run_batch_item(int cli, struct batch_item* item, int limit_ms) {{
+  struct stage_plan* plan = &item->plan;
+  if (!plan->count) {{
+    uint32_t* v = item->publish;
+    // Flush every possible writer before dropping any process's stale lines.
+    if (sync_buffer(v[0], v[1], v[2], 1) || sync_buffer(v[0], v[1], v[2], 0)) return {_STREAM_ERROR};
+    return 0;
+  }}
+  if (plan->control >= 0 && reset_control(plan->control, plan->st->stages)) return {_STREAM_ERROR};
+  int count = plan->count;
+  plan->count = 0; // execute_pipeline takes ownership, even on failure
+  return execute_pipeline(cli, plan->st, count, 1, limit_ms);
+}}
+
+static int serve_batch(int cli) {{
+  uint32_t header[3];
+  if (read_full(cli, header, sizeof(header))) return 1;
+  uint32_t count = header[0], bytes = header[1], limit = header[2];
+  if (!count || count > {_MAX_BATCH_ITEMS} || !bytes || bytes > {_MAX_BATCH_BYTES} ||
+      !limit || limit > INT32_MAX - 6000) return 1;
+  uint8_t* payload = (uint8_t*)malloc(bytes);
+  struct batch_item* items = (struct batch_item*)calloc(count, sizeof(*items));
+  // Status, one-based failed item (zero on success), wall time, item times.
+  int64_t times[3 + {_MAX_BATCH_ITEMS}] = {{0}};
+  struct stage_reader reader = {{.data = payload, .left = bytes}};
+  int rc = 1;
+  if (!items || !payload || read_full(cli, payload, bytes)) goto done;
+  for (unsigned i = 0; i < count; ++i)
+    if (read_batch_item(&reader, &items[i])) goto done;
+  if (reader.left) goto done;
+  int64_t start = tl_seq_now();
+  for (unsigned i = 0; i < count; ++i) {{
+    int64_t t = tl_seq_now();
+    int status = run_batch_item(cli, &items[i], limit);
+    times[3+i] = tl_seq_now() - t;
+    if (status < 0) goto done;
+    if (times[3+i] >= (int64_t)limit * 1000000) status = {_TURN_TIMEOUT};
+    if (status) {{
+      times[0] = status;
+      times[1] = i + 1;
+      break;
+    }}
+  }}
+  times[2] = tl_seq_now() - start;
+  rc = write_full(cli, times, (count + 3) * sizeof(int64_t)) ||
+       times[0] == {_STREAM_ERROR} || times[0] == {_TURN_TIMEOUT};
+done:
+  if (items) for (unsigned i = 0; i < count; ++i) discard_plan(&items[i].plan);
+  free(items);
+  free(payload);
+  return rc;
 }}
 
 // One operation of the host; nonzero ends the connection.
@@ -1163,6 +1355,7 @@ static int serve(int cli, unsigned char op, int* running) {{
     reply(cli, failed, 0, 0);
     return 1;
   }}
+  if (op == {_OP_BATCH}) return serve_batch(cli);
   if (op == {sequence.OP_SEQUENCE}) return tl_serve_sequence(cli);
   if (op == {_OP_RUN}) {{
     int32_t head[4];  // kernel, number of args, inline output bytes, process
@@ -1366,6 +1559,7 @@ int main(int argc, char** argv) {{
   while (opened < g_processes && !open_process(opened)) ++opened;
   if (opened == g_processes && (g_processes == 1 || g_multiple_domains || open_turn() == 0))
     result = serve_session(port, connect_timeout_ms);
+  stop_callers();
   for (int i = 0; i < MAX_BUFFERS; ++i)
     if (free_buffer(i)) result = 1;
   if (g_inputs) rpcmem_free(g_inputs);
@@ -1672,6 +1866,13 @@ class PipelineEvent(NamedTuple):
     stage: int
     tag: int
     value: int
+
+
+class PipelineBatchResult(NamedTuple):
+    """Device monotonic nanoseconds per joined item and across the entire batch."""
+
+    item_ns: tuple[int, ...]
+    board_wall_ns: int
 
 
 class PipelineResult(NamedTuple):
@@ -2288,6 +2489,133 @@ class Session:
         if any(depths) and (not self._multiple_domains or len({self.domains[p] for p in groups}) < 2):
             raise ValueError("overlapped steps require both cDSPs")
         return records, groups, depths
+
+    @dataclass(frozen=True)
+    class Independent:
+        """Two nonempty lists of stage triples, one process per list on distinct cDSPs."""
+
+        left: Sequence
+        right: Sequence
+
+    @dataclass(frozen=True)
+    class Publish:
+        """Write back and invalidate a resident view across all its mapped processes."""
+
+        buffer: DeviceBuffer
+
+    def _batch_item(self, item):
+        if isinstance(item, Session.Publish):
+            buf = item.buffer
+            if not isinstance(buf, DeviceBuffer) or buf.session is not self or buf.streamed or not buf.nbytes:
+                raise ValueError("Publish needs a nonempty resident view of this session")
+            return struct.pack("<4I", _BATCH_PUBLISH, buf.id, buf.offset, buf.nbytes), 0, set()
+
+        independent = isinstance(item, Session.Independent)
+        if independent:
+            if not item.left or not item.right:
+                raise ValueError("each independent list needs at least one stage")
+            stages = [*item.left, *item.right]
+        else:
+            stages = item
+        if not stages:
+            raise ValueError("a pipeline batch item needs at least one stage")
+        records, groups, depths = self._pipeline_plan(stages)
+        if any(depths) or any(r.streamed or r.word_ids for r in records):
+            raise ValueError("a pipeline batch requires static resident stages without guards or rings")
+        edges = len(records) != len(stages)
+        kind = _BATCH_GANG if edges else _BATCH_STAGES
+        if independent:
+            split = len(item.left)
+            sides = records[:split], records[split:]
+            if edges or len(groups) != 2 or any(len({r.process for r in side}) != 1 for side in sides):
+                raise ValueError("an independent list must contain triples for a single process")
+            if len({self.domains[p] for p in groups}) != 2:
+                raise ValueError("independent lists require distinct cDSPs")
+            kind = _BATCH_INDEPENDENT
+        size = self.control_bytes(len(stages)) if edges else 0
+        wire = bytearray(_BATCH_STAGE_HEADER.pack(kind, len(groups), 1, len(stages), self.streamed_budget, 0))
+        if edges:
+            # Patch the control id once the largest gang schedule is known.
+            wire += bytes(4 * (1 + len(stages)))
+        for process, local in groups.items():
+            wire += _stage_schedule(process, local, 1, self.streamed_budget)
+        return wire, size, set(groups) if edges else set()
+
+    def pipeline_batch(self, items: Sequence, *, call_limit_ms: int, control: DeviceBuffer | None = None) -> PipelineBatchResult:
+        """Submit static pipelines together, joining each item before starting the next.
+
+        Each item is one iteration of ordinary :meth:`pipeline` stages (including
+        gangs), an :class:`Independent` pair, or a :class:`Publish` operation.
+        Only resident buffers and direct scalars are supported. Independent
+        lists have no intermediate turns or cache handoffs. Keep writers on
+        disjoint cache lines and publish cached results before changing readers.
+
+        Supply a reusable control buffer for gangs, or one is allocated for
+        this batch. The time limit applies to each whole item in milliseconds.
+        It cannot preempt a running DSP kernel. Split long lists beforehand.
+        An overrun or unsafe RPC failure retires the Session. No item is retried.
+        Elapsed device times include publication and dispatch, excluding request
+        transfer, initial validation and the reply.
+        """
+        if not 1 <= len(items) <= _MAX_BATCH_ITEMS:
+            raise ValueError(f"a pipeline batch needs 1 to {_MAX_BATCH_ITEMS} items")
+        if type(call_limit_ms) is not int or not 1 <= call_limit_ms <= (1 << 31) - 6001:
+            raise ValueError("call_limit_ms must be a positive integer with room for cleanup")
+        wire = bytearray()
+        patches = []
+        processes = set()
+        required = 0
+        for item in items:
+            data, size, mapped = self._batch_item(item)
+            if size:
+                required = max(required, size)
+                processes.update(mapped)
+                patches.append(len(wire) + _BATCH_STAGE_HEADER.size)
+            wire += data
+            if len(wire) > _MAX_BATCH_BYTES:
+                raise ValueError("pipeline batch exceeds 4 MiB")
+        temporary = None
+        if control is not None:
+            if not required:
+                raise ValueError("control requires gang stages in the batch")
+            if (
+                not isinstance(control, DeviceBuffer)
+                or control.session is not self
+                or control.streamed
+                or control.offset
+                or control.nbytes < required
+                or not processes.issubset(control.processes)
+            ):
+                raise ValueError(f"control must be a shared resident buffer of at least {required} bytes at offset zero")
+        elif required:
+            temporary = control = self.buffer(required, processes=sorted(processes))
+        try:
+            for offset in patches:
+                struct.pack_into("<I", wire, offset, control.id)
+            count = len(items)
+            with self._exchange():
+                self._sock.sendall(struct.pack("<BIII", _OP_BATCH, count, len(wire), call_limit_ms) + wire)
+                status, failed, wall, *times = struct.unpack(f"<{count + 3}q", self._recv(8 * (count + 3)))
+                if (
+                    not 0 <= status <= 255
+                    or not 0 <= failed <= count
+                    or bool(status) != bool(failed)
+                    or min(times) < 0
+                    or wall < sum(times)
+                    or (failed and any(times[failed:]))
+                    or any(ns >= call_limit_ms * 1_000_000 for ns in times[: failed - 1 if failed else count])
+                ):
+                    raise RuntimeError("invalid Hexagon pipeline batch reply")
+                if status == _TURN_TIMEOUT:
+                    raise TimeoutError(f"pipeline batch item {failed - 1} timed out, closing the session")
+                if status == _STREAM_ERROR:
+                    raise RuntimeError(f"pipeline batch item {failed - 1} RPC or cache sync failed, closing the session")
+                if status:
+                    self._status(f"pipeline batch item {failed - 1}", grouped=True, status=status)
+                return PipelineBatchResult(tuple(times), wall)
+        finally:
+            if temporary is not None and not self._closed:
+                temporary.free()
 
     def pipeline(
         self,

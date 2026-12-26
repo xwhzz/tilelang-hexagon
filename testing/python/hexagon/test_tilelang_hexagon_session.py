@@ -1031,7 +1031,7 @@ def pipeline_agent(tmp_path_factory):
     )
     launch = agent[agent.index("struct launch_gate {") : agent.index("static int sync_buffer(")]
     metadata = agent[agent.index("#define TL_SEQ_KERNELS") : agent.index("struct tl_seq_op {")]
-    groups = agent[agent.index("static int serve_stages(") : agent.index("// One operation of the host")]
+    groups = agent[agent.index("struct stage_reader {") : agent.index("struct batch_item {")]
     start = agent.index(f"  if (op == {session._OP_PIPELINE}) {{")
     handler = agent[start : agent.index(f"  if (op == {session._OP_ALLOC} ||", start)]
     harness = Path(__file__).with_name("session_pipeline_host.c").read_text()

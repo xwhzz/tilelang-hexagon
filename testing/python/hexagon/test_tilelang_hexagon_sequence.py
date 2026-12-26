@@ -1120,3 +1120,178 @@ def test_dynamic_socket_eof_cancels_active_caller(agent):
     with pytest.raises(RuntimeError, match="DSP state unknown"):
         agent.pipeline([(agent.kernels[0], 0, [buf, -1])], 4, on_event=disconnect)
     assert agent._closed
+
+
+@pytest.mark.parametrize("agent", [([3, 4], 2)], indirect=True)
+def test_multi_domain_pipeline_reuses_callers(agent):
+    # A third pthread_create would fail. Closing the native stub also checks
+    # that every caller has joined before the first process handle closes.
+    buf = agent.buffer(128)
+    stages = [(agent.kernels[0], p, (buf, 1)) for p in (0, 1)]
+    for _ in range(128):
+        agent.pipeline([stages], 0)
+    stats = agent.buffer(128)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [256, 2, 0]
+
+
+@pytest.mark.parametrize("agent", [([3, 4], 1)], indirect=True)
+def test_multi_domain_partial_launch_starts_no_rpc_and_recovers(agent):
+    buf = agent.buffer(128)
+    stages = [(agent.kernels[0], p, (buf, 1)) for p in (0, 1)]
+    with pytest.raises(RuntimeError, match="FastRPC call failed"):
+        agent.pipeline([stages], 1)
+    stats = agent.buffer(128)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [0, 1, 0]
+    agent.pipeline([stages], 0)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [2, 2, 0]
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace[-2:] == ["close 0", "close 1"]
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "BATCH")], indirect=True)
+def test_batch_unequal_lists_join_and_publish(agent):
+    x = agent.buffer(256)
+    left, right = x.at(0, 128), x.at(128, 128)
+    add, _, meet, _ = agent.kernels
+    pair = agent.Independent(
+        [(meet, 0, (left, 0)), (add, 0, (left, 3)), (add, 0, (left, 5))],
+        [(meet, 1, (right, 0)), (add, 1, (right, 11))],
+    )
+    # Both primed lines must be invalidated before readers switch sides.
+    prime = [(add, 1, (left, 0)), (add, 0, (right, 0))]
+    finish = [(add, 1, (left, 7)), (add, 0, (right, 13))]
+    items = [[prime], pair, agent.Publish(right), agent.Publish(left), [finish]]
+    result = agent.pipeline_batch(items, call_limit_ms=500)
+    assert len(result.item_ns) == len(items) and result.board_wall_ns >= sum(result.item_ns) > 0
+    assert _ints(x)[::32] == [15, 24]
+    assert len(agent._allocations) == 1
+    # Reuse both resident callers for short and unequal schedules.
+    for _ in range(8):
+        agent.pipeline_batch([agent.Independent([finish[0]], [finish[1]]), [finish[0]]], call_limit_ms=500)
+    stats = agent.buffer(128)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [30, 2, 0]
+    assert _ints(x)[::32] == [127, 128]
+
+
+@pytest.mark.parametrize("agent", [([4, 3], "BATCH")], indirect=True)
+@pytest.mark.parametrize("failing", [0, 1])
+def test_batch_kernel_error_drains_peer_before_reuse(agent, failing):
+    x = agent.buffer(128)
+    add, fail = agent.kernels[:2]
+    work = (add, 1 - failing, (x, -17))
+    lists = [[(fail, failing, (x, 0x1003))], [work]]
+    with pytest.raises(RuntimeError, match="batch item 1 failed"):
+        agent.pipeline_batch([[work], agent.Independent(*lists[:: 1 if failing == 0 else -1]), [work]], call_limit_ms=500)
+    assert _ints(x)[0] == 34
+    agent.pipeline_batch([[(add, 1 - failing, (x, 1))]], call_limit_ms=500)
+    assert _ints(x)[0] == 35
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "BATCH")], indirect=True)
+@pytest.mark.parametrize("failure", ["transport", "late", "single"])
+def test_batch_unsafe_failure_retires_after_join(agent, failure):
+    x = agent.buffer(128)
+    add, fail = agent.kernels[:2]
+    slow = (add, 1, (x, -1))
+    if failure == "transport":
+        step = agent.Independent([(fail, 0, (x, 14))], [slow])
+    elif failure == "late":
+        step = agent.Independent([(add, 0, (x, 0))], [slow])
+    else:
+        step = [slow]
+    limit = 500 if failure == "transport" else 10
+    with pytest.raises(RuntimeError if failure == "transport" else TimeoutError, match="batch item 0"):
+        agent.pipeline_batch([step, [(add, 1, (x, 99))]], call_limit_ms=limit)
+    assert agent._closed and not x._allocation.alive
+    trace = agent._proc.stderr.read().decode()
+    assert "drained 1" in trace and " 99\n" not in trace
+
+
+@pytest.mark.parametrize("agent", [([3, 4], 1)], indirect=True)
+def test_batch_partial_launch_starts_neither_side(agent):
+    x = agent.buffer(128)
+    step = agent.Independent(*[[(agent.kernels[0], p, (x, 0))] for p in range(2)])
+    with pytest.raises(RuntimeError, match="batch item 0 failed"):
+        agent.pipeline_batch([step], call_limit_ms=500)
+    stats = agent.buffer(128)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3] == 0
+    agent.pipeline_batch([step], call_limit_ms=500)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [2, 2, 0]
+
+
+@pytest.mark.parametrize("agent", [[3, 4, 3]], indirect=True)
+def test_batch_validates_all_items_before_launch(agent):
+    x = agent.buffer(128)
+    a, b, c = [(agent.kernels[0], p, [x, 1]) for p in range(3)]
+    for bad in (
+        [],
+        agent.Independent([], [b]),
+        agent.Independent([a, b], [b]),
+        agent.Independent([a], [c]),
+        agent.Independent([[a, b]], [b]),
+        [agent.Stage(a, when=agent.Word(x, 0))],
+        [agent.Stage(a, ring_depth=2), b],
+        agent.Publish(agent.buffer(128, streamed=True)),
+        agent.Publish(x.at(128, 0)),
+        [(agent.kernels[0], 1, [agent.buffer(128, processes=[0]), 1])],
+    ):
+        with pytest.raises(ValueError):
+            agent.pipeline_batch([[a], bad], call_limit_ms=20)
+    for limit in (0, -1, True, 3.5, 2**31):
+        with pytest.raises(ValueError, match="call_limit_ms"):
+            agent.pipeline_batch([[a]], call_limit_ms=limit)
+    with pytest.raises(ValueError, match="control"):
+        agent.pipeline_batch([[[a, b]]], control=x, call_limit_ms=20)
+    x.free()
+    with pytest.raises(ValueError, match="live"):
+        agent.pipeline_batch([agent.Publish(x)], call_limit_ms=20)
+    stats = agent.buffer(128)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3] == 0
+
+
+@pytest.mark.parametrize("agent", [([3, 4, 3], "BATCH")], indirect=True)
+@pytest.mark.parametrize("damage", ["domain", "extra", "short", "offset", "depth", "dynamic"])
+def test_batch_native_validation_precedes_first_call(agent, damage):
+    x = agent.buffer(128)
+    a, b = [(agent.kernels[0], p, [x, 1]) for p in range(2)]
+    data = agent._batch_item([a])[0] + agent._batch_item(agent.Independent([a], [b]))[0]
+    if damage == "extra":
+        data += bytes(1)
+    elif damage == "short":
+        data.pop()
+    else:
+        # Last item has a 6-word header and two 11-word schedules.
+        pos, value = {"domain": (-11, 2), "offset": (-4, 128), "depth": (-26, 2), "dynamic": (-23, 32)}[damage]
+        struct.pack_into("<I", data, len(data) + 4 * pos, value)
+    agent._sock.sendall(struct.pack("<BIII", session._OP_BATCH, 2, len(data), 500) + data)
+    assert agent._sock.recv(1) == b""
+    agent._broken = True
+    agent.close()
+    assert "batch " not in agent._proc.stderr.read().decode()
+
+
+@pytest.mark.parametrize("bad", [(0, 1, 1, 1), (0, 0, 1, 2), (1, 2, 1, 1), (0, 0, 1, -1), (0, 0, 50000000, 50000000)])
+def test_batch_inconsistent_timings_close_session(agent, bad, monkeypatch):
+    x = agent.buffer(128)
+    monkeypatch.setattr(agent, "_recv", lambda n: struct.pack("<4q", *bad))
+    with pytest.raises(RuntimeError, match="batch reply"):
+        agent.pipeline_batch([[(agent.kernels[0], 0, (x, 1))]], call_limit_ms=40)
+    assert agent._closed
+
+
+@pytest.mark.parametrize("agent", [[3, 4]], indirect=True)
+@pytest.mark.parametrize("failed_sync", [1, 4])
+def test_batch_publication_failure_retires_session(agent, failed_sync):
+    x = agent.buffer(128)
+    agent.kernels[2](x, failed_sync)
+    with pytest.raises(RuntimeError, match="batch item 0 RPC or cache sync failed"):
+        agent.pipeline_batch([agent.Publish(x)], call_limit_ms=500)
+    assert agent._closed and not x._allocation.alive

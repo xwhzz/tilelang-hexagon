@@ -482,6 +482,7 @@ int main(int argc, char **argv) {
   run_case(3, -1, 0, 0, 0, 0);
   check_dynamic();
   check_words();
+  stop_callers();
   puts("generated pipeline cases passed");
   return 0;
 }

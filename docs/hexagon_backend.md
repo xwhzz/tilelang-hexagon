@@ -884,6 +884,66 @@ fragmentation in the same context bank. These checks cannot guarantee
 a driver mapping will succeed. On this BSP releasing 512 MiB took about
 41 ms, so the cost of recycling can dominate a streamed pipeline.
 
+#### Batches of static pipelines
+
+Use `s.pipeline_batch(items, call_limit_ms=40)` to submit several short
+resident pipelines in one request. The agent validates all items first,
+executes them in order and joins every participant before starting the
+next item. For example, on a Session with `domains=[3, 4]` and kernels
+taking resident buffers, two branches can have different lengths.
+
+```python
+first, second, other, combine = s.kernels[:4]
+left = [(first, 0, [x, tmp]), (second, 0, [tmp, a])]
+right = [(other, 1, [y, b])]
+result = s.pipeline_batch(
+    [
+        s.Independent(left, right),
+        s.Publish(b),
+        [(combine, 0, [a, b, out])],
+    ],
+    call_limit_ms=40,
+)
+print(result.item_ns, result.board_wall_ns)
+```
+
+Each ordinary item is a list of stages for one pipeline step. It keeps
+strict turns and supports gang stages. For gangs the batch uses a single
+control buffer sized for the largest gang schedule. Supply a dedicated
+`control=` buffer to reuse it across batches. The agent resets it before
+each such item. A single-process Session can submit ordinary items too.
+
+`Independent` takes two nonempty lists of triples. Each list runs on one
+process, and the processes must be on different cDSPs. Each gets one
+FastRPC on its persistent caller. There are **no turns between the lists**.
+Never put a cross-list dependency or a gang barrier in these kernels.
+Concurrent writes must own disjoint cache lines. A join alone does not
+publish cached data. `Publish` writes back the resident view across all
+mappings, then invalidates those lines on all processes before proceeding.
+This includes any cache lines partly covered by the view. Follow the usual
+DMA-only rules for uncached handoffs.
+
+A batch has at most 256 items and 4 MiB of encoded payload. Each local
+schedule retains the pipeline's 1 MiB limit. Use resident buffers and
+direct scalars. `s.STEP` has the value zero before its optional offset.
+Use `pipeline` for streamed mappings, rings, guards and dynamic events.
+
+`PipelineBatchResult.item_ns` contains one ARM monotonic interval per
+item, including setup and join. `board_wall_ns` spans the start of the
+first item to the end of the last, including cache work and dispatch gaps.
+Both exclude transport, request validation and the reply.
+
+Choose a positive integer `call_limit_ms` for each complete item. The
+agent watches each pipeline launch and checks elapsed time after each
+item, including cache operations. This does not preempt a running kernel
+or driver. Split work to fit the device budget in advance. On failure the
+agent skips all later items. It drains the peer even if the other list
+failed. A kernel error with a complete reply leaves the Session usable,
+but both sides may already have written data. There is no rollback or
+automatic replay. On a deadline, RPC failure, cache failure or lost reply,
+the Session is retired. The same cleanup rule as for ordinary pipelines
+applies to a stuck caller.
+
 #### Resident sequences
 
 `Session.run_sequence` accepts an explicit, finite list
