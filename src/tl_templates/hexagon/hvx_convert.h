@@ -175,20 +175,25 @@ TL_DEVICE void tl_hvx_convert_vector(void *dst, const void *src) {
 }
 #endif
 
+#if __HVX_ARCH__ == 79
+// QFloat extended state cannot be spilled or shuffled. Keep the pair
+// inside one asm block until both halves hold ordinary IEEE values.
+TL_DEVICE HVX_VectorPair tl_hvx_multiply_hf_to_sf(HVX_Vector x, HVX_Vector y) {
+  HVX_Vector even, odd;
+  asm("v31:30.qf32 = vmpy(%2.hf, %3.hf)\n\t"
+      "{ %0.sf = v30.qf32; %1.sf = v31.qf32 }"
+      : "=v"(even), "=v"(odd)
+      : "v"(x), "v"(y)
+      : "v30", "v31");
+  return Q6_W_vcombine_VV(odd, even);
+}
+#endif
+
 TL_DEVICE HVX_VectorPair tl_hvx_convert_hf_to_sf(HVX_Vector h) {
 #if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
   return tl_hvx_widen_half_ieee(h);
 #elif __HVX_ARCH__ == 79
-  // Keep Qfloat extended state inside the conversion: plain spills lose it.
-  // This is the SDK's hf-to-sf sequence, with only IEEE outputs visible to RA.
-  HVX_Vector even, odd;
-  const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
-  asm("v31:30.qf32 = vmpy(%2.hf, %3.hf)\n\t"
-      "{ %0.sf = v30.qf32; %1.sf = v31.qf32 }"
-      : "=v"(even), "=v"(odd)
-      : "v"(h), "v"(one)
-      : "v30", "v31");
-  return Q6_W_vcombine_VV(odd, even);
+  return tl_hvx_multiply_hf_to_sf(h, Q6_Vh_vsplat_R(0x3c00));
 #elif __HVX_ARCH__ > 79
   return Q6_Wsf_vcvt_Vhf(h);
 #else
