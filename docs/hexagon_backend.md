@@ -301,7 +301,10 @@ barrier and does not release resources or drain DMA. See the
   up to eight such terms and an optional initial value in even and odd
   lanes until the final shuffle. Signed and unsigned bytes can mix.
   Halfword sums wrap at 16 bits. Word sums accumulate directly in 32
-  bits. Wider coefficients need a provable byte range.
+  bits. Wider coefficients need a provable byte range. Without a seed,
+  a uint16 sum starting with an unsigned byte product can use a plain
+  widening multiply. For uint16 lanes, `(x >> 1) + (x & 1)` rounds a
+  half up without wrapping at 65535. It uses a rounded average with zero.
   If two FP16 windows each repeat a value for the same 8, 16, 32 or 64
   consecutive lanes of a 64- or 128-lane map, the product can be
   computed on the short windows and then expanded with one lookup.

@@ -1,7 +1,9 @@
 """Select HVX widening products after contiguous loop vectorization."""
 
 from tvm import arith, ir, tirx
-from tvm.tirx.stmt_functor import ir_transform
+from tvm.tirx.stmt_functor import ir_transform, post_order_visit
+
+from .hoist_broadcast_scalars import call_effect
 
 _BYTE = ("uint8x128", "int8x128")
 _SUM = ("uint16x128", "int16x128", "int32x128", "uint32x128")
@@ -53,9 +55,32 @@ def _byte_sum(expr, analyzer):
 
     if not collect(expr, 0) or not products:
         return None
+    if seed is None and expr.dtype == "uint16x128" and products[0].dtype == "uint8x128" and products[1].dtype == "uint8":
+        return tirx.call_pure_extern(expr.dtype, "tl_hvx_byte_sum", *products)
     if seed is None:
         seed = tirx.Broadcast(tirx.IntImm(str(expr.dtype).split("x")[0], 0), 128)
     return tirx.call_pure_extern(expr.dtype, "tl_hvx_byte_sum", seed, *products)
+
+
+def _ceil_half(expr):
+    """Select unsigned rounded average with zero, without an overflowing add."""
+
+    def by_one(term, op):
+        if not isinstance(term, tirx.Call) or getattr(term.op, "name", "") != op:
+            return False
+        one = term.args[1]
+        return isinstance(one, tirx.Broadcast) and isinstance(one.value, tirx.IntImm) and one.value.value == 1
+
+    for shift, bit in ((expr.a, expr.b), (expr.b, expr.a)):
+        if by_one(shift, "tirx.shift_right") and by_one(bit, "tirx.bitwise_and") and ir.structural_equal(shift.args[0], bit.args[0]):
+            # Evaluating an opaque call only once could drop a side effect.
+            effects = []
+            post_order_visit(
+                shift.args[0], lambda n, effects=effects: effects.append(n) if isinstance(n, tirx.Call) and call_effect(n) > 1 else None
+            )
+            if not effects:
+                return tirx.call_pure_extern(expr.dtype, "tl_hvx_ceil_half", shift.args[0])
+    return None
 
 
 def _repeat_product(expr):
@@ -124,6 +149,8 @@ def WideningProducts():
             return None
 
         def post(expr):
+            if isinstance(expr, tirx.Add) and expr.dtype in ("uint16x64", "uint16x128"):
+                return _ceil_half(expr)
             if isinstance(expr, tirx.Mul) and expr.dtype in ("float16x64", "float16x128"):
                 return _repeat_product(expr)
             if isinstance(expr, tirx.AttrStmt) or expr.dtype not in ("float32x64", "float32x128"):
