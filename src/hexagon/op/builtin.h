@@ -183,6 +183,11 @@ TVM_DLL const Op &hexagon_panel_sum_accumulate();
 // ptr[(l % 2) * stride + l / 2], two runs interleaved; aligned: both runs.
 TVM_DLL const Op &hexagon_load_interleave();
 
+// tl_crouton_window_max(dst, src, first_row, rows, col_tiles, stride,
+// left, right, extra): maximum of consecutive byte rows in Crouton order.
+// extra counts valid input rows beyond rows * stride.
+TVM_DLL const Op &hexagon_crouton_window_max();
+
 // tl_crouton_copy<pack, column_tiles>(crouton, row_tiles, col_tiles, r0, c0,
 // rows, cols, matrix, rs, cs) (crouton.h): copies the region [r0, r0 + rows) x
 // [c0, c0 + cols) of a Crouton matrix to (pack: from) the strided matrix whose

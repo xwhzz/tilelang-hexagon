@@ -432,6 +432,68 @@ TL_DEVICE void tl_crouton_pack_four_rows(Byte *group, const Byte *row, int rs,
   }
 }
 
+// A byte Crouton word holds four rows of one column. Shift across word
+// boundaries using the adjacent groups in that column. For an unsigned
+// maximum, zeros outside the matrix act like a repeated endpoint.
+TL_DEVICE HVX_Vector tl_crouton_window4(HVX_Vector prev, HVX_Vector x,
+                                        HVX_Vector next, int stride, int left,
+                                        int right) {
+  HVX_Vector result = x;
+  if (right) {
+    HVX_Vector v = Q6_Vuw_vlsr_VuwR(x, 8);
+    // At stride two lane three is discarded by the even-lane pack.
+    if (stride == 1)
+      v = Q6_V_vor_VV(v, Q6_Vw_vasl_VwR(next, 24));
+    result = Q6_Vub_vmax_VubVub(result, v);
+  }
+  if (left) {
+    HVX_Vector v =
+        Q6_V_vor_VV(Q6_Vw_vasl_VwR(x, 8), Q6_Vuw_vlsr_VuwR(prev, 24));
+    result = Q6_Vub_vmax_VubVub(result, v);
+  }
+  if (right == 2) {
+    HVX_Vector v =
+        Q6_V_vor_VV(Q6_Vuw_vlsr_VuwR(x, 16), Q6_Vw_vasl_VwR(next, 16));
+    result = Q6_Vub_vmax_VubVub(result, v);
+  }
+  return result;
+}
+
+TL_DEVICE void tl_crouton_window_max(uint8_t *dst, const uint8_t *src, int r0,
+                                     int rows, int col_tiles, int stride,
+                                     int left, int right, int extra) {
+  for (int j = 0; j < col_tiles; ++j) {
+    auto offset = [=](int group) {
+      return ((group / 16) * col_tiles + j) * 2048 + (group % 16) * 128;
+    };
+    HVX_Vector prev = Q6_V_vzero();
+    for (int q = 0; q < rows / 4; ++q) {
+      int i = q * stride;
+      HVX_Vector a = tl_hvx_loadu(src + offset(i));
+      HVX_Vector next = Q6_V_vzero();
+      // At stride two only even lanes survive, so a one-row lookahead
+      // stays in the current register. Never read a missing final group.
+      if (right >= stride && (q + 1 < rows / 4 || extra)) {
+        next = tl_hvx_loadu(src + offset(i + stride));
+        if (stride == 1 && right == 2 && extra == 1 && q + 1 == rows / 4)
+          next = Q6_V_vand_VV(next, Q6_V_vsplat_R(255));
+      }
+      HVX_Vector result;
+      if (stride == 1) {
+        result = tl_crouton_window4(prev, a, next, stride, left, right);
+        prev = a;
+      } else {
+        HVX_Vector b = tl_hvx_loadu(src + offset(i + 1));
+        HVX_Vector first = tl_crouton_window4(prev, a, b, stride, left, right);
+        HVX_Vector last = tl_crouton_window4(a, b, next, stride, left, right);
+        result = Q6_Vh_vshuff_Vh(Q6_Vb_vpacke_VhVh(last, first));
+        prev = b;
+      }
+      tl_hvx_storeu(dst + offset(r0 / 4 + q), result);
+    }
+  }
+}
+
 // Four byte rows per register. Split each row at tile boundaries so the
 // masked stores also preserve columns outside a copied region.
 template <bool Pack, bool ColumnTiles, typename Byte,

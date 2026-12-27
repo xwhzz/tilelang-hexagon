@@ -154,6 +154,11 @@ TIR_DEFINE_TL_BUILTIN(hexagon_load_interleave)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kReadState));
 
+TIR_DEFINE_TL_BUILTIN(hexagon_crouton_window_max)
+    .set_num_inputs(9)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
 TIR_DEFINE_TL_BUILTIN(hexagon_crouton_copy)
     .set_num_inputs(12)
     .set_attr<TCallEffectKind>("TCallEffectKind",

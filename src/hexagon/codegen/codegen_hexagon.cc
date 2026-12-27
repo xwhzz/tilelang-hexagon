@@ -123,6 +123,8 @@ const std::vector<HexagonBuiltin> &HexagonBuiltins() {
        false, false, -1, 3},
       {tl::hexagon_load_interleave(), "tl_hvx_load_interleave", "hvx_lanes.h",
        false, false, false, -1, 3},
+      {tl::hexagon_crouton_window_max(), "tl_crouton_window_max", "crouton.h",
+       false},
       {tl::hexagon_crouton_copy(), "tl_crouton_copy", "crouton.h", false, false,
        false, -1, 2},
       {tl::hexagon_crouton_move_tiles(), "tl_crouton_move_tiles", "crouton.h",
@@ -260,6 +262,7 @@ private:
         tl::hexagon_dma_commit(),
         tl::hexagon_dma_wait(),
         tl::hexagon_cache_writeback(),
+        tl::hexagon_crouton_window_max(),
         tl::hexagon_crouton_copy(),
         tl::hexagon_crouton_move_tiles(),
         tl::hexagon_crouton_tile_store(),
@@ -438,6 +441,8 @@ bool IsKnownNonDMAOperation(const CallNode *call) {
   } else if (call->op.same_as(tl::hexagon_hmx_gemm_int_requant())) {
     booleans = 2;
     arity = 15;
+  } else if (call->op.same_as(tl::hexagon_crouton_window_max())) {
+    arity = 9;
   } else if (call->op.same_as(tl::hexagon_crouton_copy())) {
     booleans = 2;
     arity = 12;

@@ -210,3 +210,29 @@ quantizes each activation row to uint8 and requantizes each 4-bit weight group
 into int8 per output channel (the group scales do not fit one accumulation).
 Both are lossy; the model-level study and the measured prefill are in the LFM2
 example's documentation.
+
+## Maxima of neighboring rows in byte Crouton layout
+
+Use ordinary loops between two layout copies for the maximum of two or
+three consecutive rows at stride one or two. This example takes three
+rows at stride two. The left edge repeats row zero. With unsigned bytes
+this gives the same maximum as padding with zero.
+
+```python
+# x and y have the HMX activation layout. a and b are private row-major tiles.
+T.copy(x[: 2 * rows, :], a)
+for i in T.serial(rows):
+    for j in T.Parallel(cols):
+        b[i, j] = T.max(a[T.max(2 * i - 1, 0), j], T.max(a[2 * i, j], a[2 * i + 1, j]))
+T.copy(b, y[start : start + rows, :])
+```
+
+For a forward window, use rows `i * stride`, `i * stride + 1` and optionally
+`i * stride + 2`. The window can also start one row earlier as above.
+Include any extra rows in the input copy or clamp taps to its last row.
+The input copy must cover at least `rows * stride` rows.
+
+When `rows` and `start` are multiples of four and `cols` spans whole
+32-column tiles, HVX can compute the selected maxima directly in
+the packed layout. The source and destination must be disjoint. A
+different window or an extra use of a staging buffer keeps the copies.
