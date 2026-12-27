@@ -350,6 +350,15 @@ converts fp32 on the way. Row pairs of a row-contiguous matrix move as HVX regis
 column-contiguous fp16 matrix (a transposed weight in row-major storage) goes through a
 32x32 word transpose in registers; other strides go element by element.
 
+On v73, a vectorized loop that copies a contiguous prefix of fp32 rows from
+global memory and pads the remaining rows with zero can feed this row copier
+directly. The following `T.copy` must pack the entire staging matrix into a
+tile-aligned column range of an fp16 activation buffer. The compiler checks
+that no later read needs the staged values. It clears the padded row pairs
+in the destination before packing the live rows. For an odd prefix length,
+this also clears the companion of the last live row. An empty prefix issues
+no source access.
+
 HVX code works on Crouton buffers directly, so chained gemms and the maps between them
 (the flash attention softmax on `S`, an FFN gate `silu(h1) * h3`) convert no layouts.
 A `T.copy` between two matching Crouton layouts moves tile-aligned FP16

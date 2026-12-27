@@ -20,6 +20,7 @@ from tvm.target import Target
 import tilelang
 from tilelang.hexagon.transform.hmx_requant import fuse_hmx_requant
 from tilelang.hexagon.transform.panel_reduce import forward_panel_reductions, fuse_panel_sums, fuse_panel_sums_into_maps
+from tilelang.hexagon.transform.crouton_pack import forward_padded_packs
 from tilelang.backend.pass_pipeline.pipeline_utils import (
     LayoutVisual,
     allow_vectorize,
@@ -148,6 +149,7 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = s_tir.transform.RenormalizeSplitPattern()(mod)
     mod = tirx.transform.Simplify()(mod)
     mod = tirx.transform.RemoveNoOp()(mod)
+    mod = forward_padded_packs(mod)
     mod = s_tir.transform.HoistIfThenElse()(mod)
     # After HoistIfThenElse, which would lift these conditions out of the grid loop.
     mod = tilelang.hexagon.transform.UnswitchInvariantSelects()(mod)
