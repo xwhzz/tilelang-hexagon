@@ -42,7 +42,7 @@ class _Group:
         self.owned = owned
         self.analyzer = arith.Analyzer()
         self.dtype = stores[0].buffer.dtype
-        self.width = 32 if self.dtype == "float32" else 64
+        self.width = 64 if self.dtype == "float16" else 32
         self.outputs = {store.buffer.data for store in stores}
         self.interleaved = False
         self.loads = []
@@ -65,6 +65,22 @@ class _Group:
         post_order_visit(index, lambda n: forbidden.append(n) if isinstance(n, (tirx.BufferLoad, tirx.Call)) else None)
         _check(not forbidden)
         coeff = arith.detect_linear_equation(index, [self.loop.loop_var])
+        if not len(coeff) and index.dtype == "int64" and self.dtype in ("int32", "uint32"):
+            # Flat buffer addresses can widen a 32-bit induction variable
+            # before the stride multiplication. Treat only this exact cast
+            # as a 64-bit variable and reject any surviving narrow uses.
+            wide = tirx.Var("wide", "int64")
+
+            def widen(node):
+                if node.dtype == "int64" and node.value.same_as(self.loop.loop_var):
+                    return wide
+                return None
+
+            address = ir_transform(tirx.Evaluate(index), widen, None, ["tirx.Cast"]).value
+            narrow = []
+            post_order_visit(address, lambda n: narrow.append(n) if n.same_as(self.loop.loop_var) else None)
+            _check(not narrow)
+            coeff = arith.detect_linear_equation(address, [wide])
         _check(len(coeff) == 2)
         stride, base = coeff
         _check(isinstance(stride, tirx.IntImm) and 0 <= stride.value <= 4)
@@ -156,6 +172,10 @@ class _Group:
         group = len(self.stores)
         extent = self.loop.extent.value
         together = len(self.outputs) == 1 and destinations[0][1] == group
+        words = self.dtype in ("int32", "uint32")
+        if words:
+            _check(together and group >= 2)
+            _check(all(self._linear(s.value)[1] == 1 for s in self.stores))
         if together:
             # LLVM can compose adjacent shuffles, lose a duplicated lane
             # zero in the final permutation, and silently emit a zero.
@@ -200,10 +220,16 @@ class _Group:
                 values.append(self._bind(value))
             _check(self.interleaved and self.cache)
             if together:
+                if words:
+                    # The native shuffle printer accepts FP32 registers.
+                    # Only reinterpret bits across the permutation.
+                    values = [self._bind(tirx.reinterpret("float32x32", v)) for v in values]
                 for j in range(0, count * group, self.width):
                     valid = min(count * group - j, self.width)
                     lanes = [i % group * self.width + i // group for i in range(j, j + valid)]
                     packed = _select(values, lanes + [None] * (self.width - valid))
+                    if words:
+                        packed = tirx.reinterpret(f"{self.dtype}x32", self._bind(packed))
                     self.body.append(self._emit(self.stores[0].buffer, base + offset * group + j, packed, valid))
             else:
                 for i, store in enumerate(self.stores):
@@ -219,7 +245,7 @@ class _Group:
 
 
 def InterleavedGroups():
-    """Pack or split affine FP16 or FP32 fields into 128-byte vectors.
+    """Pack 32-bit words, or pack and split FP16 or FP32 fields in 128-byte vectors.
 
     Run after vectorization and before storage reuse. The loop body must
     contain only direct, independent stores. A destination is either a
@@ -266,7 +292,10 @@ def InterleavedGroups():
             stores = list(loop.body.seq) if isinstance(loop.body, tirx.SeqStmt) else [loop.body]
             if not 1 <= len(stores) <= 4 or not all(isinstance(s, tirx.BufferStore) for s in stores):
                 return None
-            if stores[0].buffer.dtype not in ("float16", "float32"):
+            if stores[0].buffer.dtype in ("int32", "uint32"):
+                if not all(isinstance(s.value, tirx.BufferLoad) for s in stores):
+                    return None
+            elif stores[0].buffer.dtype not in ("float16", "float32"):
                 return None
             if any(s.value.dtype != stores[0].buffer.dtype for s in stores):
                 return None

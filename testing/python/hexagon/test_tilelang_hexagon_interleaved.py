@@ -271,3 +271,56 @@ def test_swap_device():
             np.testing.assert_array_equal(np.frombuffer(bufs[1].read(), dtype), y)
             for b in bufs:
                 b.free()
+
+
+def _words(group, dtype, arithmetic=False):
+    rows = 45
+
+    @T.prim_func
+    def pack_words(src: T.Tensor((4, rows), "int32"), raw: T.Tensor((group * rows + 2,), "int32")):
+        with T.Kernel(1):
+            planes = T.view(src, dtype=dtype)
+            dst = T.view(raw, dtype=dtype)
+            for i in T.serial(rows):
+                base = T.Cast("int64", i) * T.int64(group) + T.int64(1)
+                if arithmetic:
+                    dst[base] = planes[0, i] + planes[1, i]
+                else:
+                    dst[base] = planes[0, i]
+                dst[base + 1] = planes[1, i]
+                if group >= 3:
+                    dst[base + 2] = planes[2, i]
+                if group == 4:
+                    dst[base + 3] = planes[3, i]
+
+    return pack_words
+
+
+@pytest.mark.parametrize("group,dtype", [(2, "uint32"), (3, "int32"), (4, "int32")])
+def test_pack_word_source(group, dtype):
+    [(_, src, *_)] = lower_kernels([(_words(group, dtype), [1])])
+    assert "__builtin_shufflevector" in src and "tl_hvx_store_lanes" in src
+
+
+def test_arithmetic_words_stay_scalar():
+    [(_, src, *_)] = lower_kernels([(_words(2, "int32", arithmetic=True), [1])])
+    assert "__builtin_shufflevector" not in src
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires a device and SDK")
+def test_pack_word_device():
+    cases = [(g, d) for g in (2, 3, 4) for d in ("int32", "uint32")]
+    rng = np.random.default_rng(345)
+    src = rng.integers(0, 2**32, (4, 45), dtype=np.uint32)
+    src[:, :4] = [0x7F800001, 0x80000000, 0xFFFFFFFF, 1]
+    with Session([(_words(g, d), [1]) for g, d in cases]) as s:
+        inp = s.buffer(src.nbytes)
+        inp.write(src)
+        for fn, (g, _) in zip(s.kernels, cases, strict=True):
+            expected = np.full(45 * g + 2, 0xAABBCCDD, dtype=np.uint32)
+            out = s.buffer(expected.nbytes)
+            out.write(expected)
+            fn(inp, out)
+            expected[1:-1] = src[:g].T.ravel()
+            np.testing.assert_array_equal(np.frombuffer(out.read(), "uint32"), expected)
+            out.free()

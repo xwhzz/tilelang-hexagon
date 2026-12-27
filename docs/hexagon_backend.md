@@ -279,7 +279,7 @@ barrier and does not release resources or drain DMA. See the
   `SpecializeScalarBounds` checks up to two invariant bounds once
   before a small pair of nested loops. If either fails, the original
   loop still guards every read and write.
-- **Interleaved FP16 and FP32 fields.** A fixed zero-based serial or
+- **Interleaved fields.** For FP16 and FP32, a fixed zero-based serial or
   unrolled loop can read fields with a stride of 2, 3 or 4 and write
   contiguous arrays, or write all fields of an interleaved destination
   in order. For example, `y[2*i] = x[2*i+1]` and `y[2*i+1] = x[2*i]`
@@ -289,13 +289,31 @@ barrier and does not release resources or drain DMA. See the
   iterations. Sources and destinations must be independent. Aliasing,
   indirect addressing, conditional stores and incomplete destination
   groups keep their previous lowering.
+  A loop that packs two, three or four contiguous int32 or uint32
+  sources directly into an interleaved destination can use the same
+  register permutations. The shuffle preserves every bit. Arithmetic
+  on the words and strided word sources keep their original loops.
 
-- **Widening half products on v79.** In a map of 64 or 128 lanes,
-  `T.Cast("float32", a[i]) * T.Cast("float32", b[i])` with half inputs
-  produces a pair of registers in even and odd lane order.
-  `WideningProducts` converts both to IEEE float before interleaving.
-  Shuffling or spilling QFloat first can lose its extended state,
-  turning even a zero product into a nonzero value.
+- **Widening products.** In a 128-lane map, cast byte loads and a
+  broadcast byte coefficient to the result type before multiplying.
+  For example, write `T.Cast("int32", x[i]) * T.Cast("int32", w[0])`
+  for a term in a sum. After vectorization, `WideningProducts` keeps
+  up to eight such terms and an optional initial value in even and odd
+  lanes until the final shuffle. Signed and unsigned bytes can mix.
+  Halfword sums wrap at 16 bits. Word sums accumulate directly in 32
+  bits. Wider coefficients need a provable byte range.
+  If two FP16 windows each repeat a value for the same 8, 16, 32 or 64
+  consecutive lanes of a 64- or 128-lane map, the product can be
+  computed on the short windows and then expanded with one lookup.
+  Each window whose starting offset is a multiple of its length needs
+  just one register load and a rotation. Other windows keep a check
+  for crossing a register boundary.
+  For 64 or 128 lanes of `T.Cast("float32", a[i]) * T.Cast("float32", b[i])`
+  with half inputs, v73/v75 can accumulate directly into a float sum.
+  A finite half product is exactly representable in float. On v79 the
+  product must first become IEEE float, before reordering the lanes or
+  spilling them. A shuffle of QFloat values can lose the extended
+  state, even for zero products.
 - **Mixed precision in a 32-lane map.** An FP16 temporary between FP32
   operations fills only half an HVX register. On v79, Hexagon Clang 19 can
   fold a widening cast into a following multiply and select the unused

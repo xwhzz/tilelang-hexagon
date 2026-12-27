@@ -1,4 +1,4 @@
-// Wide row-major to byte Crouton copies, including the untouched tile lanes.
+// Byte Crouton copies in both directions, including untouched lanes.
 #include <cstdint>
 #include <cstring>
 #include <tl_templates/hexagon/crouton.h>
@@ -28,11 +28,34 @@ static bool check(int row, int col, int rows, int cols, int row_stride,
           src[i * row_stride + j * col_stride];
     }
   }
-  return std::memcmp(packed, expected, sizeof packed) == 0;
+  if (std::memcmp(packed, expected, sizeof packed) != 0)
+    return false;
+  // Unpack into a different pitch and check untouched columns and rows.
+  alignas(128) static Byte output[height * width + 128];
+  std::memset(output, 0x3c, sizeof output);
+  std::memset(expected, 0x3c, sizeof expected);
+  tl_crouton_copy<false, false>(packed, height / 64, width / 32, row, col, rows,
+                                cols, output + col, width, 1);
+  for (int i = 0; i < rows; ++i)
+    for (int j = 0; j < cols; ++j)
+      expected[i * width + col + j] = src[i * row_stride + j * col_stride];
+  return std::memcmp(output, expected, sizeof output) == 0;
 }
 
 template <typename Byte> static bool cases() {
+  alignas(128) Byte input[384], tile[2048];
+  for (int i = 0; i < 384; ++i)
+    input[i] = static_cast<Byte>((i * 17 + (i >> 4)) & 255);
+  for (int step = 0; step <= 32; ++step) {
+    auto *src = input + 97 + step;
+    tl_crouton_copy<true, false>(tile, 1, 1, 0, 0, 4, 32, src, step, 1);
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 32; ++j)
+        if (tile[4 * j + i] != src[step * i + j])
+          return false;
+  }
   return check<Byte>(0, 0, 64, 384, 389, 1) &&
+         check<Byte>(61, 128, 13, 223, 7, 1) &&
          check<Byte>(61, 32, 14, 287, 303, 1) &&
          check<Byte>(64, 256, 4, 128, 131, 1) &&
          check<Byte>(12, 32, 4, 127, 147, 1) &&

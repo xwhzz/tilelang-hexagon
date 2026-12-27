@@ -520,6 +520,23 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
           tl_crouton_pack_four_rows<false>(group, row, rs, count);
         j = count * 128;
       }
+    } else if (four && rs >= cols && !(c0 & 31) && !(rs & 127) &&
+               !(reinterpret_cast<uintptr_t>(m) & 127)) {
+      // Invert the four-row pack, writing a full vector per row.
+      for (; j + 128 <= cols; j += 128) {
+        auto *src = reinterpret_cast<HVX_Vector *>(
+            tiles + ((r / 64) * col_tiles + (c0 + j) / 32) * 2048 +
+            ((r & 63) / 4) * 128);
+        auto *row = m + i * rs + j;
+        HVX_VectorPair a = Q6_W_vdeal_VVR(src[16], src[0], -2);
+        HVX_VectorPair b = Q6_W_vdeal_VVR(src[48], src[32], -2);
+        HVX_VectorPair lo = Q6_W_vdeal_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -1);
+        HVX_VectorPair hi = Q6_W_vdeal_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -1);
+        *reinterpret_cast<HVX_Vector *>(row) = Q6_V_lo_W(lo);
+        *reinterpret_cast<HVX_Vector *>(row + rs) = Q6_V_hi_W(lo);
+        *reinterpret_cast<HVX_Vector *>(row + 2 * rs) = Q6_V_lo_W(hi);
+        *reinterpret_cast<HVX_Vector *>(row + 3 * rs) = Q6_V_hi_W(hi);
+      }
     }
     for (; j < cols;) {
       int c = c0 + j;
@@ -538,6 +555,18 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
             row[k * cs] = p[k * 4 + (r & 3)];
         }
       } else if constexpr (Pack) {
+        // Adjacent rows can overlap. If all four fit in a single register,
+        // make the pairs (0, 2) and (1, 3) from one window and interleave.
+        if (rs >= 0 && rs < 32 && n == 32) {
+          HVX_Vector x = tl_hvx_load_bytes(row, 32 + 3 * rs);
+          HVX_Vector pair =
+              Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(x, 2 * rs), x, -1));
+          HVX_Vector v =
+              Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(pair, 2 * rs), pair, -1));
+          *reinterpret_cast<HVX_Vector *>(group) = v;
+          j += n;
+          continue;
+        }
         HVX_Vector v01 = Q6_V_lo_W(Q6_W_vshuff_VVR(
             tl_hvx_load_bytes(row + rs, n), tl_hvx_load_bytes(row, n), -1));
         HVX_Vector v23 =
@@ -612,6 +641,44 @@ TL_DEVICE void tl_crouton_rows_of(HVX_Vector pair, tl_hvx_reg<A> *even,
   *even = tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_lo_W(w)));
   *odd = tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_hi_W(w)));
 }
+
+#if __HVX_ARCH__ == 73
+// A map that also sums its stored values keeps the even and odd rows
+// in a pair of fp32 registers. Multiplication by fp16 one (0x3c00) is
+// exact, so this widens and adds in the same order as the row tree below.
+TL_HEXAGON_IEEE_ARITHMETIC static inline vec_type<float, 64>
+tl_crouton_sum_accumulate(const vec_type<float, 64> &sum,
+                          const vec_type<half, 64> &input) {
+  HVX_VectorPair w = tl_hvx_bitcast<HVX_VectorPair>(sum.v);
+  HVX_Vector v = tl_hvx_bitcast<HVX_Vector>(input.v);
+  w = Q6_Wsf_vmpyacc_WsfVhfVhf(w, v, Q6_Vh_vsplat_R(0x3c00));
+  vec_type<float, 64> out;
+  out.v = tl_hvx_bitcast<decltype(out.v)>(w);
+  return out;
+}
+
+TL_DEVICE vec_type<float, 32>
+tl_crouton_sum_pair(const vec_type<float, 64> &sum) {
+  HVX_VectorPair w = tl_hvx_bitcast<HVX_VectorPair>(sum.v);
+  vec_type<float, 32> out;
+  out.v = tl_reduce_merge<TL_REDUCE_SUM, float>(
+      tl_hvx_bitcast<tl_hvx_reg<float>>(Q6_V_lo_W(w)),
+      tl_hvx_bitcast<tl_hvx_reg<float>>(Q6_V_hi_W(w)));
+  return out;
+}
+
+// The first level of the tree has already merged each pair. Combine
+// adjacent registers in the same tree order, reusing the local scratch.
+TL_DEVICE void tl_crouton_sum_finish(float *dst, float *pairs) {
+  auto *parts = reinterpret_cast<tl_hvx_reg<float> *>(pairs);
+#pragma clang loop unroll(full)
+  for (int n = 8; n > 0; n /= 2)
+    for (int i = 0; i < n; ++i)
+      parts[i] =
+          tl_reduce_merge<TL_REDUCE_SUM, float>(parts[2 * i], parts[2 * i + 1]);
+  tl_reduce_store<TL_REDUCE_SUM, float>(dst, 1, parts[0], 32, true);
+}
+#endif
 
 // Rows [2 q0, 2 q0 + 2N) of row tile r, every column tile combined, as one
 // register of A in the transpose tree's form: rows in runs of lanes, in order.

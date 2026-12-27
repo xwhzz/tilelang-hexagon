@@ -336,10 +336,25 @@ class GemmHMXInt(GemmHMX):
         b = T.access_ptr(_first(self.BRegion), "r", (N // width - 1) * panel_bytes + width * K)
         shared, paired = _flag(self._shared()), _flag(b_layout.paired)
         byte = self.gemm_node.annotations.get("hexagon.requant_byte", None)
-        if byte is not None:
-            dst, column, bias, shift, gain, packed = byte
+        summed = self.gemm_node.annotations.get("hexagon.requant_sum", None)
+        if byte is not None or summed is not None:
+            has_addend = summed is not None
+            if has_addend:
+                dst, column, bias, shift, gain, factor, tile = summed
+                packed = 1
+                other = T.access_ptr(tile, "r", M * N)
+            else:
+                dst, column, bias, shift, gain, packed = byte
+                other = factor = None
             ldc = 0 if int(packed) else _strides(dst.buffer, compact=dst.buffer in layout_map)[-2]
             c8 = T.access_ptr(dst, "w", M * N if int(packed) else (M - 1) * ldc + N)
+            # Keep at most four panels in flight. The residual runs on
+            # HVX after releasing HMX, even for wide products.
+            groups = min(4, int(N) // width) if has_addend else 1
+            scratch_bytes = groups * tile_bytes
+            words = (4 if has_addend else 1) * N
+            size = N * (2 if has_addend else 1)
+            pitch_or_tile = other if has_addend else ldc
             requant = tirx.op.Op.get("tl.hexagon_hmx_gemm_int_requant")
             analyzer = arith.Analyzer()
 
@@ -349,13 +364,23 @@ class GemmHMXInt(GemmHMX):
             @T.prim_func
             def _gemm_hmx_byte() -> None:
                 config = T.alloc_shared((4 * CONFIG_WORDS,), "uint32", align=256)
-                stage = T.alloc_shared((tile_bytes,), "uint8", align=2048)
-                biases = T.alloc_shared((N,), "int32")
-                scales = T.alloc_shared((N,), "int32")
+                stage = T.alloc_shared((scratch_bytes,), "uint8", align=2048)
+                biases = T.alloc_shared((words,), "int32", align=256 if has_addend else 128)
+                scales = T.alloc_shared((size,), "int32")
                 for group in T.serial(N // 32):
                     for lane in T.vectorized(32):
-                        biases[group * 32 + lane] = at(bias, group * 32 + lane)
-                        scales[group * 32 + lane] = ((24 - at(shift, group * 32 + lane)) << 10) + at(gain, group * 32 + lane) - 1024
+                        if has_addend:
+                            s = at(shift, group * 32 + lane)
+                            v = at(bias, group * 32 + lane)
+                            biases[group * 128 + lane] = (24 - s) << 10
+                            biases[group * 128 + 32 + lane] = v
+                            biases[group * 128 + 64 + lane] = (16 - s) << 10
+                            biases[group * 128 + 96 + lane] = v
+                            scales[group * 32 + lane] = at(gain, group * 32 + lane) * 65537
+                            scales[N + group * 32 + lane] = at(factor, group * 32 + lane) * 65537
+                        else:
+                            biases[group * 32 + lane] = at(bias, group * 32 + lane)
+                            scales[group * 32 + lane] = ((24 - at(shift, group * 32 + lane)) << 10) + at(gain, group * 32 + lane) - 1024
                 T.evaluate(
                     tirx.call_intrin(
                         "void",
@@ -366,14 +391,14 @@ class GemmHMXInt(GemmHMX):
                         N,
                         K,
                         c8,
-                        ldc,
+                        pitch_or_tile,
                         a,
                         a_row_tile,
                         b,
                         panel_bytes,
-                        T.access_ptr(biases[0], "r", N),
-                        T.access_ptr(scales[0], "r", N),
-                        T.access_ptr(stage[0], "rw", tile_bytes),
+                        T.access_ptr(biases[0], "r", words),
+                        T.access_ptr(scales[0], "r", size),
+                        T.access_ptr(stage[0], "rw", scratch_bytes),
                         T.access_ptr(config[0], "rw", 4 * CONFIG_WORDS),
                     )
                 )

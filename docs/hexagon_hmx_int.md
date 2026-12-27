@@ -90,6 +90,14 @@ columns per weight load. An explicit ordinary panel layout keeps the
 or a region starting halfway through a pair, uses ordinary panels. A buffer
 annotated as paired must be used on whole pairs.
 
+A byte `T.copy` can also pack overlapping matrix rows. For instance, a
+32-column view with strides `(8, 1)` advances eight bytes per row. The
+four rows that share a register span only 56 input bytes. For a complete
+32-column group and a row stride below 32, one load of that span supplies
+all four rows. In the other direction, unpacking to aligned rows with a
+pitch divisible by 128 writes complete groups of 128 columns with four
+vector stores. Partial groups still preserve surrounding columns.
+
 For DDR weights, annotate B with `make_hvx_panel_layout(B, paired=True)`
 and pass `pack_panel(weights, 8, paired=True)` at the call site, viewed as
 `torch.int8` (`.view(torch.int8)`) for a signed `int8` B. Use the
@@ -201,6 +209,34 @@ The lowering also accepts column expressions with provably equivalent
 ranges, for example a multiplier of `1024 + (fraction[j] & 1023)`.
 It leaves partial maps, wrapping byte casts and row-dependent parameters
 on the ordinary GEMM path.
+
+### A second byte input
+
+A residual sum can keep five fractional bits until the final addition.
+Use two whole, row-ordered Crouton tiles or matrices for `skip` and
+`dst`. They can be the same buffer. Use private row-major temporaries
+`other` and `q` for the two layout copies. The product has a wrapping
+low byte and a saturating high byte. Subtracting 32768 recenters that
+pair of bytes into the signed halfword range.
+
+```python
+T.copy(skip, other)
+T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
+for i, j in T.Parallel(M, N):
+    v = (acc[i, j] + bias[j]) >> T.clamp(shift[j], 0, 12)
+    x = (v & 255) + (T.clamp(v >> 8, 0, 255) << 8) - 32768
+    g = T.clamp(gain[j], 0, 32767)
+    f = T.clamp(factor[j], 0, 32767)
+    first = (x * g + 16384) >> 15
+    second = (T.Cast("int32", other[i, j]) * f + 128) >> 8
+    q[i, j] = T.Cast("uint8", T.clamp((first + second + 16) >> 5, 0, 255))
+T.copy(q, dst)
+```
+
+The factors are int32 column vectors. A single `factor[0]` can also
+scale the entire second input. The lowering keeps the two rounding
+steps independent. It leaves the copies in place if either row-major
+temporary is observable elsewhere or if the bounds cannot be proved.
 
 ## Using it for a quantized prefill
 
