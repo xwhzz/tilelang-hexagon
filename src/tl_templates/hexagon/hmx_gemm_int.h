@@ -305,6 +305,17 @@ TL_HMX_GEMM void tl_hexagon_hmx_gemm_int_requant(
   join_pending();
 }
 
+TL_HMX_INLINE bool tl_hmx_bias_may_wrap(int K, HVX_Vector bound) {
+  int limit = K > INT32_MAX / (255 * 128) ? -1 : INT32_MAX - 255 * 128 * K;
+  auto outside = Q6_Q_vcmp_gt_VwVw(bound, Q6_V_vsplat_R(limit));
+  return Q6_R_vextract_VR(Q6_Vw_prefixsum_Q(outside), 124) != 0;
+}
+
+TL_HMX_INLINE HVX_Vector tl_hmx_pack_bytes(const HVX_Vector (&rows)[4]) {
+  return Q6_Vb_vshuffe_VbVb(Q6_Vh_vshuffe_VhVh(rows[3], rows[1]),
+                            Q6_Vh_vshuffe_VhVh(rows[2], rows[0]));
+}
+
 // The saturating converter does not wrap a biased sum at int32 overflow.
 // When the column bound permits overflow, add to the four exact bytes in
 // HVX instead. Replace each group of four planes by a single byte plane.
@@ -327,8 +338,7 @@ TL_HMX_GEMM void tl_hmx_byte_exact(HVX_Vector *out, const HVX_Vector *planes,
       x = Q6_Vw_vasr_VwR(Q6_Vw_vmpyie_VwVuh(x, gain), 14);
       rows[i] = Q6_Vw_vmin_VwVw(x, Q6_V_vsplat_R(255));
     }
-    out[q] = Q6_Vb_vshuffe_VbVb(Q6_Vh_vshuffe_VhVh(rows[3], rows[1]),
-                                Q6_Vh_vshuffe_VhVh(rows[2], rows[0]));
+    out[q] = tl_hmx_pack_bytes(rows);
   }
 }
 
@@ -352,9 +362,7 @@ TL_HMX_INLINE void tl_hexagon_hmx_gemm_int_requant(
       banks[2 * g + 1] = tl_hvx_loadu(bias + col);
       bound = Q6_Vw_vmax_VwVw(bound, Q6_Vw_vabs_Vw_sat(banks[2 * g + 1]));
     }
-    int limit = K > INT32_MAX / (255 * 128) ? -1 : INT32_MAX - 255 * 128 * K;
-    auto outside = Q6_Q_vcmp_gt_VwVw(bound, Q6_V_vsplat_R(limit));
-    bool exact = Q6_R_vextract_VR(Q6_Vw_prefixsum_Q(outside), 124) != 0;
+    bool exact = tl_hmx_bias_may_wrap(K, bound);
     if (exact)
       tl_hmx_int_exact_config(banks);
     for (int mt = 0; mt < M / 64; ++mt) {
@@ -392,6 +400,126 @@ TL_HMX_INLINE void tl_hexagon_hmx_gemm_int_requant(
                                       c + mt * 64 * ldc + nt * width, ldc, 1);
       else if (!direct)
         memcpy(dst, tile, width * 64);
+    }
+  }
+  if constexpr (!Shared)
+    tl_hmx_unit_release();
+}
+
+// Restore the wrapping low byte and saturated high byte in place when
+// the addition can overflow before the shift.
+TL_HMX_GEMM void tl_hmx_sum_exact(HVX_Vector *planes, HVX_Vector bias,
+                                  HVX_Vector shift) {
+  for (int q = 0; q < 16; ++q) {
+    HVX_Vector lo[4], hi[4];
+    tl_hmx_int_rows(planes + q, lo);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      lo[i] = Q6_Vw_vasr_VwVw(Q6_Vw_vadd_VwVw(lo[i], bias), shift);
+      HVX_Vector h = Q6_Vw_vmax_VwVw(Q6_Vw_vasr_VwR(lo[i], 8), Q6_V_vzero());
+      hi[i] = Q6_Vw_vmin_VwVw(h, Q6_V_vsplat_R(255));
+    }
+    planes[q] = tl_hmx_pack_bytes(lo);
+    planes[q + 16] = tl_hmx_pack_bytes(hi);
+  }
+}
+
+TL_HMX_INLINE HVX_Vector tl_hmx_sum_half(HVX_Vector term, HVX_Vector gain,
+                                         HVX_Vector byte, HVX_Vector factor) {
+  HVX_Vector addend =
+      Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_Vh_vasl_VhR(byte, 7), factor);
+  // Rounding with five fractional bits and saturating to uint8 makes
+  // saturation of the intermediate sum to int16 unobservable.
+  return Q6_Vh_vadd_VhVh_sat(Q6_Vh_vmpy_VhVh_s1_rnd_sat(term, gain), addend);
+}
+
+template <bool Aligned>
+TL_HMX_INLINE void tl_hmx_sum_store(uint8_t *dst, const uint8_t *add,
+                                    const HVX_Vector *tile, HVX_Vector gain,
+                                    HVX_Vector factor) {
+  for (int q = 0; q < 16; ++q) {
+    HVX_Vector bytes = tl_hvx_load<Aligned>(add + q * 128);
+    HVX_Vector lo = tile[q];
+    HVX_Vector hi = Q6_V_vxor_VV(tile[q + 16], Q6_Vb_vsplat_R(128));
+    HVX_Vector even =
+        tl_hmx_sum_half(Q6_Vb_vshuffe_VbVb(hi, lo), gain,
+                        Q6_V_vand_VV(bytes, Q6_Vh_vsplat_R(255)), factor);
+    HVX_Vector odd = tl_hmx_sum_half(Q6_Vb_vshuffo_VbVb(hi, lo), gain,
+                                     Q6_Vuh_vlsr_VuhR(bytes, 8), factor);
+    tl_hvx_store<Aligned>(dst + q * 128,
+                          Q6_Vub_vasr_VhVhR_rnd_sat(odd, even, 5));
+  }
+}
+
+// Both inputs of the sum use four-row tiles. Hold HMX for a short band,
+// then release it before applying the two rounded multiplies on HVX.
+template <bool Shared, bool Paired>
+TL_HMX_INLINE void tl_hexagon_hmx_gemm_int_requant(
+    int M, int N, int K, uint8_t *c, const uint8_t *other, const uint8_t *a,
+    int a_row_tile_bytes, const int8_t *b, int panel_bytes, const int32_t *bias,
+    const int32_t *params, uint8_t *stage, uint32_t *config) {
+  constexpr int groups = Paired ? 2 : 1, width = groups * 32;
+  const auto *settings = reinterpret_cast<const HVX_Vector *>(bias);
+  auto *banks = reinterpret_cast<HVX_Vector *>(config);
+  auto *planes = reinterpret_cast<HVX_Vector *>(stage);
+  bool aligned =
+      !((reinterpret_cast<uintptr_t>(other) | reinterpret_cast<uintptr_t>(c)) &
+        127);
+  if constexpr (!Shared)
+    tl_hmx_unit_acquire();
+  for (int nt = 0; nt < N / width; nt += 4) {
+    int count = N / width - nt;
+    if (count > 4)
+      count = 4;
+    const auto *first = settings + nt * groups * 4;
+    HVX_Vector bound = Q6_V_vzero();
+    for (int g = 0; g < count * groups; ++g)
+      bound = Q6_Vw_vmax_VwVw(bound, Q6_Vw_vabs_Vw_sat(first[g * 4 + 1]));
+    bool exact = tl_hmx_bias_may_wrap(K, bound);
+    if (exact)
+      tl_hmx_int_exact_config(banks);
+    for (int mt = 0; mt < M / 64; ++mt) {
+      if constexpr (Shared)
+        tl_hmx_unit_acquire();
+      for (int panel = 0; panel < count; ++panel) {
+        tl_hmx_int_mac<Paired>(K, a + mt * a_row_tile_bytes,
+                               b + (nt + panel) * panel_bytes);
+        for (int j = 0; j < groups; ++j) {
+          int g = panel * groups + j;
+          auto *tile = planes + g * 64;
+          if (exact) {
+            for (int i = 0; i < 4; ++i) {
+              tl_hmx_int_bias(banks, i, 0);
+              tl_hmx_int_convert(tile + i * 16, 0, i < 3);
+            }
+          } else {
+            tl_hmx_int_bias(first, 2 * g, 0);
+            tl_hmx_int_convert(tile, 0, true);
+            tl_hmx_int_bias(first, 2 * g + 1, 0);
+            Q6_mxmem_AR_after_sat_ub(tile + 16, 0xf00);
+          }
+        }
+      }
+      if constexpr (Shared)
+        tl_hmx_unit_release();
+      for (int g = 0; g < count * groups; ++g) {
+        auto *tile = planes + g * 64;
+        if (exact) {
+          HVX_Vector shift = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(24),
+                                             Q6_Vw_vasr_VwR(first[4 * g], 10));
+          tl_hmx_sum_exact(tile, first[4 * g + 1], shift);
+        }
+        int col = nt * width + g * 32;
+        int offset = (mt * N + col) * 64;
+        HVX_Vector gain = tl_hvx_loadu(params + col);
+        HVX_Vector factor = tl_hvx_loadu(params + N + col);
+        if (aligned)
+          tl_hmx_sum_store<true>(c + offset, other + offset, tile, gain,
+                                 factor);
+        else
+          tl_hmx_sum_store<false>(c + offset, other + offset, tile, gain,
+                                  factor);
+      }
     }
   }
   if constexpr (!Shared)

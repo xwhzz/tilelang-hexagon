@@ -202,6 +202,34 @@ ranges, for example a multiplier of `1024 + (fraction[j] & 1023)`.
 It leaves partial maps, wrapping byte casts and row-dependent parameters
 on the ordinary GEMM path.
 
+### A second byte input
+
+A residual sum can keep five fractional bits until the final addition.
+Use two whole, row-ordered Crouton tiles or matrices for `skip` and
+`dst`. They can be the same buffer. Use private row-major temporaries
+`other` and `q` for the two layout copies. The product has a wrapping
+low byte and a saturating high byte. Subtracting 32768 recenters that
+pair of bytes into the signed halfword range.
+
+```python
+T.copy(skip, other)
+T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
+for i, j in T.Parallel(M, N):
+    v = (acc[i, j] + bias[j]) >> T.clamp(shift[j], 0, 12)
+    x = (v & 255) + (T.clamp(v >> 8, 0, 255) << 8) - 32768
+    g = T.clamp(gain[j], 0, 32767)
+    f = T.clamp(factor[j], 0, 32767)
+    first = (x * g + 16384) >> 15
+    second = (T.Cast("int32", other[i, j]) * f + 128) >> 8
+    q[i, j] = T.Cast("uint8", T.clamp((first + second + 16) >> 5, 0, 255))
+T.copy(q, dst)
+```
+
+The factors are int32 column vectors. A single `factor[0]` can also
+scale the entire second input. The lowering keeps the two rounding
+steps independent. It leaves the copies in place if either row-major
+temporary is observable elsewhere or if the bounds cannot be proved.
+
 ## Using it for a quantized prefill
 
 LFM2's prefill GEMMs keep fp16 activations today and dequantize the 4-bit
