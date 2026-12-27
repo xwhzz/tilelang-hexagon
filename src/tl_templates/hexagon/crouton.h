@@ -596,6 +596,60 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
   }
 }
 
+// Add one fp32 bias per column to both rows in the register.
+TL_DEVICE HVX_Vector tl_crouton_add_bias(HVX_Vector pair, HVX_Vector bias) {
+  HVX_VectorPair rows = tl_hvx_convert_hf_to_sf(pair);
+  using F = typename vec_type<float, 32>::nat_t;
+  return tl_crouton_narrow((HVX_Vector)((F)Q6_V_lo_W(rows) + (F)bias),
+                           (HVX_Vector)((F)Q6_V_hi_W(rows) + (F)bias));
+}
+
+// Rows and columns must cover complete tiles. The transposed path
+// turns 32 pairs of rows into 32 column vectors in registers, then
+// interleaves adjacent columns for the two destination tiles.
+template <bool SrcColumnTiles, bool DstColumnTiles, bool Transpose>
+TL_DEVICE void tl_crouton_bias_tiles(half *dst, int dst_row_tiles,
+                                     int dst_col_tiles, int dr, int dc,
+                                     const half *src, int src_row_tiles,
+                                     int src_col_tiles, int sr, int sc,
+                                     int rows, int cols, const float *bias) {
+  for (int c = 0; c < cols; c += 32) {
+    const HVX_Vector b = tl_hvx_loadu(bias + c);
+    for (int r = 0; r < rows; r += Transpose ? 64 : 32) {
+      auto *in = reinterpret_cast<const HVX_Vector *>(
+          src + tl_crouton_offset<SrcColumnTiles>(sr + r, sc + c, src_row_tiles,
+                                                  src_col_tiles));
+      auto *out = reinterpret_cast<HVX_Vector *>(
+          dst + tl_crouton_offset<DstColumnTiles>(
+                    dr + (Transpose ? c : r), dc + (Transpose ? r : c),
+                    dst_row_tiles, dst_col_tiles));
+      if constexpr (Transpose) {
+        HVX_Vector tile[32];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 32; ++i)
+          tile[i] = tl_crouton_add_bias(
+              in[(i >> 4) * (SrcColumnTiles ? 1 : src_col_tiles) * 16 +
+                 (i & 15)],
+              b);
+        tl_crouton_transpose(tile);
+#pragma clang loop unroll(full)
+        for (int p = 0; p < 16; ++p) {
+          HVX_VectorPair shuffled =
+              Q6_W_vshuff_VVR(tile[tl_crouton_pair_register(2 * p + 1)],
+                              tile[tl_crouton_pair_register(2 * p)], -2);
+          out[p] = Q6_V_lo_W(shuffled);
+          out[(DstColumnTiles ? dst_row_tiles : 1) * 16 + p] =
+              Q6_V_hi_W(shuffled);
+        }
+      } else {
+#pragma clang loop unroll(full)
+        for (int p = 0; p < 16; ++p)
+          out[p] = tl_crouton_add_bias(in[p], b);
+      }
+    }
+  }
+}
+
 // Copies the region [sr0, sr0 + rows) x [sc0, sc0 + cols) of the Crouton
 // matrix src to dst from (dr0, dc0): matrices of the same tile order, and a
 // region of whole tiles in both, which move a register at a time.

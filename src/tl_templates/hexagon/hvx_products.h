@@ -78,6 +78,33 @@ TL_DEVICE vec_type<T, 128> tl_hvx_byte_sum(const vec_type<T, 128> &seed,
   return out;
 }
 
+// Start an unseeded unsigned sum directly with the first product.
+// A multiply into a zero pair otherwise occupies two extra registers.
+template <typename... Rest>
+TL_DEVICE vec_type<uint16_t, 128>
+tl_hvx_byte_sum(const vec_type<uint8_t, 128> &src, uint8_t k,
+                const Rest &...rest) {
+  auto s = Q6_Wuh_vmpy_VubRub(tl_hvx_operand(src), k * 0x01010101u);
+  s = tl_hvx_byte_terms(s, rest...);
+  auto v = Q6_W_vshuff_VVR(Q6_V_hi_W(s), Q6_V_lo_W(s), -2);
+  vec_type<uint16_t, 128> out;
+  __builtin_memcpy(&out.v, &v, 256);
+  return out;
+}
+
+// (x >> 1) + (x & 1) computes ceil(x / 2) even at UINT16_MAX.
+template <int N>
+TL_DEVICE vec_type<uint16_t, N> tl_hvx_ceil_half(vec_type<uint16_t, N> in) {
+  static_assert(N % 64 == 0);
+  vec_type<uint16_t, N> out;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < N / 64; ++i) {
+    auto x = Q6_Vuh_vavg_VuhVuh_rnd(tl_hvx_operand(in, i), Q6_V_vzero());
+    __builtin_memcpy(reinterpret_cast<char *>(&out.v) + i * 128, &x, 128);
+  }
+  return out;
+}
+
 // A proven aligned window fits in a single register. Rotate its first
 // halfword to lane zero. The product lookup ignores the remaining lanes.
 TL_DEVICE vec_type<half, 64> tl_hvx_aligned_half_window(const half *p) {
@@ -94,9 +121,9 @@ TL_DEVICE vec_type<half, 64> tl_hvx_aligned_half_window(const half *p) {
 // times. Even and odd index bytes select the first and second vector.
 template <int K, int N>
 TL_DEVICE vec_type<half, N>
-tl_hvx_repeat_product(const vec_type<half, 64> &product) {
+tl_hvx_repeat_product(const vec_type<half, 64> &product, int offset = 0) {
   static_assert((N == 64 || N == 128) && K >= 8 && N % K == 0 && N / K <= 16);
-  auto x = tl_hvx_operand(product);
+  auto x = Q6_V_vror_VR(tl_hvx_operand(product), offset * 2);
   auto lut = Q6_V_lo_W(Q6_W_vshuff_VVR(x, x, -2));
   struct Index {
     uint8_t order[128]{};

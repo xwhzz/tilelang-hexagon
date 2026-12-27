@@ -19,6 +19,7 @@ from tvm.target import Target
 
 import tilelang
 from tilelang.hexagon.transform.crouton_window import fuse_crouton_window
+from tilelang.hexagon.transform.crouton_bias import fuse_crouton_bias
 from tilelang.hexagon.transform.crouton_sum import fuse_crouton_sums
 from tilelang.hexagon.transform.hmx_requant import fuse_hmx_requant
 from tilelang.hexagon.transform.panel_reduce import forward_panel_reductions, fuse_panel_sums, fuse_panel_sums_into_maps
@@ -141,6 +142,7 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.ConfigIndexBitwidth()(mod)
     mod = tirx.transform.Simplify()(mod)
     mod = fuse_crouton_window(mod)
+    mod = fuse_crouton_bias(mod)
     mod = tilelang.transform.VectorizeLoop(enable_vectorize=allow_vectorize(pass_ctx=pass_ctx))(mod)
     mod = tilelang.hexagon.transform.InterleavedGroups()(mod)
     mod = tilelang.hexagon.transform.LowerWindowLoads()(mod)

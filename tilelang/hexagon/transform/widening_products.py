@@ -1,8 +1,9 @@
 """Select HVX widening products after contiguous loop vectorization."""
 
 from tvm import arith, ir, tirx
-from tvm.tirx.stmt_functor import ir_transform
+from tvm.tirx.stmt_functor import ir_transform, post_order_visit
 
+from .hoist_broadcast_scalars import call_effect
 from .paired_accumulators import keep_accumulator_pairs
 
 _BYTE = ("uint8x128", "int8x128")
@@ -55,9 +56,32 @@ def _byte_sum(expr, analyzer):
 
     if not collect(expr, 0) or not products:
         return None
+    if seed is None and expr.dtype == "uint16x128" and products[0].dtype == "uint8x128" and products[1].dtype == "uint8":
+        return tirx.call_pure_extern(expr.dtype, "tl_hvx_byte_sum", *products)
     if seed is None:
         seed = tirx.Broadcast(tirx.IntImm(str(expr.dtype).split("x")[0], 0), 128)
     return tirx.call_pure_extern(expr.dtype, "tl_hvx_byte_sum", seed, *products)
+
+
+def _ceil_half(expr):
+    """Select unsigned rounded average with zero, without an overflowing add."""
+
+    def by_one(term, op):
+        if not isinstance(term, tirx.Call) or getattr(term.op, "name", "") != op:
+            return False
+        one = term.args[1]
+        return isinstance(one, tirx.Broadcast) and isinstance(one.value, tirx.IntImm) and one.value.value == 1
+
+    for shift, bit in ((expr.a, expr.b), (expr.b, expr.a)):
+        if by_one(shift, "tirx.shift_right") and by_one(bit, "tirx.bitwise_and") and ir.structural_equal(shift.args[0], bit.args[0]):
+            # Evaluating an opaque call only once could drop a side effect.
+            effects = []
+            post_order_visit(
+                shift.args[0], lambda n, effects=effects: effects.append(n) if isinstance(n, tirx.Call) and call_effect(n) > 1 else None
+            )
+            if not effects:
+                return tirx.call_pure_extern(expr.dtype, "tl_hvx_ceil_half", shift.args[0])
+    return None
 
 
 def _repeat_product(expr):
@@ -84,6 +108,68 @@ def _repeat_product(expr):
         return tirx.Call("float16x64", ir.Op.get("tl.hexagon_load_lanes"), args)
 
     return tirx.call_pure_extern(expr.dtype, f"tl_hvx_repeat_product<{repeat}, {lanes}>", load(a) * load(b))
+
+
+def _scaled_repeat(expr, analyzer):
+    """Apply a uniform scale to the short FP16 product before its lookup."""
+    product, scale = expr.a, expr.b
+    if not isinstance(scale, tirx.Broadcast) or not isinstance(product, tirx.Call):
+        return None
+    if getattr(product.op, "name", "") != "tirx.call_pure_extern" or not product.args[0].value.startswith("tl_hvx_repeat_product<"):
+        return None
+    term = product.args[1]
+    if not isinstance(term, tirx.Mul):
+        return None
+    # With the same starting lane, multiply aligned registers directly.
+    # Neighbouring windows can then reuse the product and rotate it once
+    # per lookup. Each full register must lie inside its own allocation.
+    loads = []
+    for window in (term.a, term.b):
+        if (
+            not isinstance(window, tirx.Call)
+            or getattr(window.op, "name", "") != "tirx.call_pure_extern"
+            or window.args[0].value != "tl_hvx_aligned_half_window"
+        ):
+            return None
+        ptr = window.args[1]
+        if (
+            not isinstance(ptr, tirx.Call)
+            or getattr(ptr.op, "name", "") != "tirx.address_of"
+            or not isinstance(ptr.args[0], tirx.BufferLoad)
+        ):
+            return None
+        load = ptr.args[0]
+        buf = load.buffer
+        if (
+            buf.dtype != "float16"
+            or len(buf.shape) != 1
+            or buf.strides
+            or not analyzer.can_prove(buf.shape[0] % 64 == 0)
+            or not analyzer.can_prove(buf.elem_offset == 0)
+        ):
+            return None
+        loads.append(load)
+    # The aligned address and the rotation both use the starting
+    # offset. A stateful index must be evaluated only once.
+    effects = []
+
+    def check(node):
+        if isinstance(node, tirx.Call) and call_effect(node) > 1:
+            effects.append(node)
+
+    for load in loads:
+        post_order_visit(load.indices[0], check)
+    if effects:
+        return None
+    offsets = [analyzer.simplify(load.indices[0] % 64) for load in loads]
+    if not analyzer.can_prove_equal(*offsets):
+        return None
+
+    def block(load):
+        return tirx.BufferLoad(load.buffer, [tirx.Ramp(analyzer.simplify(load.indices[0] // 64 * 64), 1, 64)])
+
+    value = (block(loads[0]) * block(loads[1])) * tirx.Broadcast(scale.value, 64)
+    return tirx.call_pure_extern(expr.dtype, product.args[0].value, value, offsets[0])
 
 
 def _wide_pair(term):
@@ -129,8 +215,11 @@ def WideningProducts():
 
         def post(expr):
             nonlocal widens
+            if isinstance(expr, tirx.Add) and expr.dtype in ("uint16x64", "uint16x128"):
+                return _ceil_half(expr)
             if isinstance(expr, tirx.Mul) and expr.dtype in ("float16x64", "float16x128"):
-                return _repeat_product(expr)
+                scaled = _scaled_repeat(expr, analyzer)
+                return scaled if scaled is not None else _repeat_product(expr)
             if isinstance(expr, tirx.AttrStmt) or expr.dtype not in ("float32x64", "float32x128"):
                 return None
             if ieee and isinstance(expr, tirx.Add):

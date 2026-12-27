@@ -366,6 +366,14 @@ regions a register at a time. For stacks, each pair of corresponding matrices
 moves in leading-axis order. Slices may start at different matrices or tiles
 at each endpoint.
 
+On v73, an unpack to a temporary fp32 matrix, a parallel
+`temp[i, j] = temp[i, j] + bias[j]` and a pack can also move whole fp16
+tiles directly. HVX adds the same fp32 column bias to both rows of each
+register before narrowing. A transposed pack needs complete pairs of
+32-row tiles. Source and destination must be disjoint or describe the
+same elements in the same order. The compiler keeps the original sequence
+if a later read can observe the temporary.
+
 A Crouton layout's physical shape is `[tiles, 16 row pairs, 64 lanes]`, and a
 single-thread `T.Parallel` that writes every element of a buffer with a layout iterates
 in that buffer's physical order (`LowerTileOp`): a loop over tiles and their row pairs,

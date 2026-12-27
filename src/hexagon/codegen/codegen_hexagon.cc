@@ -133,6 +133,8 @@ const std::vector<HexagonBuiltin> &HexagonBuiltins() {
        false},
       {tl::hexagon_crouton_copy(), "tl_crouton_copy", "crouton.h", false, false,
        false, -1, 2},
+      {tl::hexagon_crouton_bias_tiles(), "tl_crouton_bias_tiles", "crouton.h",
+       false, false, false, -1, 3},
       {tl::hexagon_crouton_move_tiles(), "tl_crouton_move_tiles", "crouton.h",
        false, false, false, -1, 1},
       {tl::hexagon_crouton_tile_store(), "tl_crouton_tile_store", "crouton.h",
@@ -449,6 +451,19 @@ bool IsKnownNonDMAOperation(const CallNode *call) {
     arity = 15;
   } else if (call->op.same_as(tl::hexagon_crouton_window_max())) {
     arity = 9;
+  } else if (call->op.same_as(tl::hexagon_crouton_bias_tiles())) {
+    if (a.size() != 16 || !call->dtype.is_void())
+      return false;
+    for (int i = 0; i < 3; ++i)
+      if (!IsBooleanTemplate(a[i]))
+        return false;
+    for (int i = 3; i < 16; ++i) {
+      bool ptr = i == 3 || i == 8 || i == 15;
+      if (a[i].as<StringImmNode>() ||
+          (ptr ? !a[i].dtype().is_handle() : !IsIntegerScalar(a[i])))
+        return false;
+    }
+    return true;
   } else if (call->op.same_as(tl::hexagon_crouton_copy())) {
     booleans = 2;
     arity = 12;
