@@ -29,7 +29,7 @@ def _tool(name):
     return str(path)
 
 
-def _inputs():
+def _inputs(arch):
     # The device regression's logspace, plus every adjacent float32 around
     # one on both sides. Cancellation near one amplifies a lost input ulp.
     device = np.logspace(-6, 6, 4096, dtype=np.float64).astype(np.float32)
@@ -58,8 +58,9 @@ def _inputs():
     all_half = np.arange(65536, dtype=np.uint16).view(np.float16)
     halves = []
     for lo, hi in [(-9, 10), (-13, 15), (-8, 8)]:
-        # Sigmoid stays bounded over the entire real line, including both infinities.
-        selected = all_half if lo == -8 else all_half[np.isfinite(all_half) & (all_half >= lo) & (all_half <= hi)]
+        # Also exercise subnormals, overflow and masks for the v73 exp2 kernel.
+        exhaustive = lo == -8 or (lo == -13 and arch == "v73")
+        selected = all_half if exhaustive else all_half[np.isfinite(all_half) & (all_half >= lo) & (all_half <= hi)]
         device = np.linspace(lo, hi, 4096, dtype=np.float64).astype(np.float16)
         values = np.concatenate([selected, device])
         np.random.default_rng(79).shuffle(values)
@@ -129,7 +130,7 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
         timeout=180,
     )
     assert compilation.returncode == 0, compilation.stdout + compilation.stderr
-    log, halves = _inputs()
+    log, halves = _inputs(arch)
     counts = [log.size, *(h.size for h in halves)]
     input_path, output_path = tmp_path / "input.bin", tmp_path / "output.bin"
     input_path.write_bytes(struct.pack("<4I", *counts) + log.tobytes() + b"".join(h.tobytes() for h in halves))
@@ -187,6 +188,17 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
         actual = np.frombuffer(data, dtype="<f2", count=values.size, offset=offset)
         offset += actual.nbytes
         real = ~np.isnan(values)
+        if arch == "v73" and name == "exp2_fast_hf":
+            values = values.astype(np.float64)
+            tail = values < -14
+            np.testing.assert_allclose(actual[tail], np.exp2(values[tail]), rtol=0, atol=2.0**-24)
+            assert (actual[values <= -25].view(np.uint16) == 0).all()
+            assert np.isposinf(actual[values >= 16]).all()
+            real = (values >= -14) & (values < 16)
+            powers = np.isin(values, np.arange(-24, 16))
+            np.testing.assert_allclose(actual[real], np.exp2(values[real]), rtol=bound, atol=0)
+            np.testing.assert_array_equal(actual[powers], np.exp2(values[powers]))
+            continue
         with np.errstate(over="ignore"):
             _check_error(f"{arch} {name}", actual[real], reference(values[real].astype(np.float64)), kind, bound, 1e-4)
         if name == "sigmoid_fast_hf":

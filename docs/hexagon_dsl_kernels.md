@@ -18,6 +18,13 @@ register.** This one fact drives everything:
   the emitted op (`uint8_t64 & ...`) lowers to a full-register op that **over-reads and
   faults on device**.
 
+A single unguarded map such as
+`y[i] = T.Cast("uint8", x[i] + bias[i // 32 % 2 * 128 + i % 32])`
+can read each group of 32 int32 elements separately. Cast separation
+stages four full word vectors for each 128-byte output vector. The
+groups may be separated in memory. Each group must support a vector
+load and the entire byte store must fit the loop.
+
 The vectorizer enforces this from two target attributes (`src/hexagon/target.cc`):
 `max_vector_bits` = 1024 sets the vector width, and `min_vector_bits` = 1024 requires the
 final vector size to be a multiple of `1024 / min_dtype_bits`
@@ -77,7 +84,7 @@ over the inputs (relative, or absolute for log, tanh, sigmoid and erf):
 | erf | 176.1 | 1.5e-6 | 44.1 | 1.1e-4 |
 | a / b | 26.1 | 2.4e-7 | 16.0 | 1.1e-5 |
 
-On fp16 lanes the fast exp, exp2 and sigmoid compute in qf16, 64 lanes a register,
+On v79 fp16 lanes the fast exp, exp2 and sigmoid compute in qf16, 64 lanes a register,
 instead of two fp32 registers: in cycles per fp16 register, with the error of the fp16
 results (relative, absolute for sigmoid), against the fp32 kernels on the same lanes:
 
@@ -92,6 +99,14 @@ exp and exp2 give 0 below their range (a softmax masks with -inf), and sigmoid g
 below -9.703125, where its value is under the smallest normal fp16. A map that rounds its
 result to fp16 anyway, a SwiGLU into an fp16 activation or a softmax into an fp16 P,
 computes in fp16 to take them (`T.Cast("float16", ...)`).
+
+On v73, fast fp16 `T.exp2` evaluates 64 lanes in one register. It interpolates a
+32-interval correction to the linear relation between an exponent and the bit
+pattern of its result, using Q15 halfwords. The relative error is below 8e-4
+on [-14, 16). Smaller arguments give subnormals or zero with at most one
+subnormal step of absolute error. Inputs at or below -25 (including masked
+scores of negative infinity) return zero. Inputs at or above 16 return positive
+infinity. Standard math, fp32, and the v75 and v79 paths are unchanged.
 
 Comparisons of vectors give lane masks, integers of the compared lanes' width, and a vector
 `T.Select` prints as `tl_vec_select` (`common.h`), one `vcmp` and one `vmux`; `vec_type` also

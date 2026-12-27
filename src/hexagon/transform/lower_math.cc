@@ -17,6 +17,7 @@
 #include "hexagon/op/builtin.h"
 #include "op/builtin.h" // kEnableFastMath
 
+#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/op.h>
 #include <tvm/tirx/builtin.h>
@@ -72,8 +73,29 @@ public:
   explicit MathLowerer(bool fast) : fast_(fast) {}
 
 private:
+  Stmt VisitStmt_(const BindNode *op) final {
+    Stmt result = StmtExprMutator::VisitStmt_(op);
+    const auto *bind = result.as<BindNode>();
+    if (bind->var.dtype() == DataType::Int(32))
+      bounds_.const_int_bound.Update(bind->var,
+                                     bounds_.const_int_bound(bind->value),
+                                     /*allow_override=*/true);
+    return result;
+  }
+
   PrimExpr VisitExpr_(const CallNode *op) final {
     Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
+    if (call->op.same_as(builtin::shift_right()) &&
+        call->dtype == DataType::Int(32) && !call->args[1].as<IntImmNode>() &&
+        !call->args[1].as<BufferLoadNode>()) {
+      // TVM bounds a shift by shifting the endpoints on the host. For
+      // computed counts outside the word width this can underestimate the
+      // result and erase a saturation even when every runtime count is valid.
+      // Expose the legal range before Simplify, preserving every valid count.
+      auto range = bounds_.const_int_bound(call->args[1]);
+      if (range->min_value < 0 || range->max_value >= 32)
+        return right_shift(call->args[0], bitwise_and(call->args[1], 31));
+    }
     if (const Op *math = HexagonMathOp(call.get(), fast_))
       return Call(call->dtype, *math, call->args);
     const auto *op_node = call->op.as<OpNode>();
@@ -108,6 +130,7 @@ private:
     return Call(node->dtype, hexagon_div_fast(), {node->a, node->b});
   }
 
+  arith::Analyzer bounds_;
   bool fast_;
 };
 
