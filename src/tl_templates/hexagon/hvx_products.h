@@ -94,9 +94,9 @@ TL_DEVICE vec_type<half, 64> tl_hvx_aligned_half_window(const half *p) {
 // times. Even and odd index bytes select the first and second vector.
 template <int K, int N>
 TL_DEVICE vec_type<half, N>
-tl_hvx_repeat_product(const vec_type<half, 64> &product) {
+tl_hvx_repeat_product(const vec_type<half, 64> &product, int offset = 0) {
   static_assert((N == 64 || N == 128) && K >= 8 && N % K == 0 && N / K <= 16);
-  auto x = tl_hvx_operand(product);
+  auto x = Q6_V_vror_VR(tl_hvx_operand(product), offset * 2);
   auto lut = Q6_V_lo_W(Q6_W_vshuff_VVR(x, x, -2));
   struct Index {
     uint8_t order[128]{};

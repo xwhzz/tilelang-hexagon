@@ -307,7 +307,9 @@ barrier and does not release resources or drain DMA. See the
   computed on the short windows and then expanded with one lookup.
   Each window whose starting offset is a multiple of its length needs
   just one register load and a rotation. Other windows keep a check
-  for crossing a register boundary.
+  for crossing a register boundary. Two aligned windows starting in
+  the same lane with a common scalar multiplier can share the scale
+  across a register before rotating and repeating the products.
   For 64 or 128 lanes of `T.Cast("float32", a[i]) * T.Cast("float32", b[i])`
   with half inputs, v73/v75 can accumulate directly into a float sum.
   A finite half product is exactly representable in float. On v79 the
