@@ -43,6 +43,7 @@
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op_attr_types.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/var.h>
 #include <vector>
@@ -298,6 +299,50 @@ bool ForBodyContainsSeqStmt(const For &loop) {
   return has_seq_stmt;
 }
 
+// DecoupleTypeCast stages the inputs of a single narrowing store before
+// computing its result. Require the same unguarded, flat form here.
+static bool CanStageWordLoads(const For &loop) {
+  Stmt body = loop->body;
+  if (auto seq = body.as<SeqStmtNode>()) {
+    if (seq->seq.empty())
+      return false;
+    for (size_t i = 0; i + 1 < seq->seq.size(); ++i)
+      if (!seq->seq[i].as<BindNode>())
+        return false;
+    body = seq->seq.back();
+  }
+  const auto *store = body.as<BufferStoreNode>();
+  if (!store || store->predicate.defined() ||
+      !(IsSharedBuffer(store->buffer) || IsGlobalBuffer(store->buffer)))
+    return false;
+  const auto *cast = store->value.as<CastNode>();
+  if (!cast || cast->dtype != DataType::UInt(8) ||
+      cast->value.dtype() != DataType::Int(32))
+    return false;
+
+  bool safe = true;
+  PostOrderVisit(loop->body, [&](const ObjectRef &obj) {
+    if (const auto *load = obj.as<BufferLoadNode>()) {
+      if (load->predicate.defined() || load->dtype != DataType::Int(32) ||
+          load->buffer->data.same_as(store->buffer->data) ||
+          !(IsSharedBuffer(load->buffer) || IsGlobalBuffer(load->buffer)))
+        safe = false;
+    }
+    if (const auto *call = obj.as<CallNode>()) {
+      static const auto effects =
+          Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
+      auto op = call->op.as<Op>();
+      if (!op.has_value() || call->op.same_as(builtin::if_then_else()) ||
+          !effects.count(op.value()) ||
+          effects[op.value()]->value > static_cast<int>(CallEffectKind::kPure))
+        safe = false;
+    }
+    if (obj.as<SelectNode>())
+      safe = false;
+  });
+  return safe;
+}
+
 class VectorizePlanner : public arith::IRMutatorWithAnalyzer {
 public:
   explicit VectorizePlanner(arith::Analyzer *analyzer,
@@ -415,6 +460,12 @@ public:
       if (reg_lanes > 1 && vector_size_ % reg_lanes != 0) {
         const int64_t *ext = as_const_int(inner_for_->extent);
         bool ok = ext && (*ext % reg_lanes == 0);
+        // A byte store can consume four staged word registers. Only the
+        // provisional plan can rely on this split. Final legalization
+        // checks each generated loop at its actual width.
+        const bool stage_words = ok && defer_cast_constraints &&
+                                 TargetIsHexagon(target) &&
+                                 CanStageWordLoads(inner_for_);
         for (const auto &info : buffer_vector_infos_) {
           if (!ok || !info.buffer.defined())
             continue;
@@ -427,12 +478,17 @@ public:
           PrimExpr elem_offset = 0;
           for (size_t i = 0; i < info.indices.size(); ++i)
             elem_offset += info.indices[i] * strides[i];
-          if (!IndicesCanVectorize(elem_offset, inner_for_->loop_var,
-                                   inner_for_->extent, reg_lanes, analyzer_,
-                                   /*allow_broadcast=*/true, inner_for_->min,
-                                   window_loads_ && !info.is_store,
-                                   TargetHasUnalignedVectorAccess(),
-                                   info.buffer->dtype.bits()))
+          auto legal = [&](int lanes) {
+            return IndicesCanVectorize(
+                elem_offset, inner_for_->loop_var, inner_for_->extent, lanes,
+                analyzer_,
+                /*allow_broadcast=*/true, inner_for_->min,
+                window_loads_ && !info.is_store,
+                TargetHasUnalignedVectorAccess(), info.buffer->dtype.bits());
+          };
+          if (!legal(reg_lanes) &&
+              !(stage_words && !info.is_store &&
+                legal(min_vector_bits / info.buffer->dtype.bits())))
             ok = false;
         }
         vector_size_ = ok ? reg_lanes : 1;

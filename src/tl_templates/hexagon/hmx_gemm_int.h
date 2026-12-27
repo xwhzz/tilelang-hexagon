@@ -304,3 +304,96 @@ TL_HMX_GEMM void tl_hexagon_hmx_gemm_int_requant(
     tl_hmx_unit_release();
   join_pending();
 }
+
+// The saturating converter does not wrap a biased sum at int32 overflow.
+// When the column bound permits overflow, add to the four exact bytes in
+// HVX instead. Replace each group of four planes by a single byte plane.
+TL_HMX_GEMM void tl_hmx_byte_exact(HVX_Vector *out, const HVX_Vector *planes,
+                                   HVX_Vector bias, HVX_Vector scale) {
+  HVX_Vector shift =
+      Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(24), Q6_Vw_vasr_VwR(scale, 10));
+  HVX_Vector gain = Q6_V_vor_VV(Q6_V_vand_VV(scale, Q6_V_vsplat_R(1023)),
+                                Q6_V_vsplat_R(1024));
+  for (int q = 0; q < 16; ++q) {
+    HVX_Vector rows[4];
+    tl_hmx_int_rows(planes + q, rows);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      HVX_Vector x = Q6_Vw_vadd_VwVw(rows[i], bias);
+      x = Q6_Vw_vmax_VwVw(x, Q6_V_vzero());
+      x = Q6_Vw_vmin_VwVw(x, Q6_V_vsplat_R(1 << 26));
+      x = Q6_Vw_vasr_VwVw(Q6_Vw_vasl_VwR(x, 4), shift);
+      x = Q6_Vw_vmin_VwVw(x, Q6_V_vsplat_R(4096));
+      x = Q6_Vw_vasr_VwR(Q6_Vw_vmpyie_VwVuh(x, gain), 14);
+      rows[i] = Q6_Vw_vmin_VwVw(x, Q6_V_vsplat_R(255));
+    }
+    out[q] = Q6_Vb_vshuffe_VbVb(Q6_Vh_vshuffe_VhVh(rows[3], rows[1]),
+                                Q6_Vh_vshuffe_VhVh(rows[2], rows[0]));
+  }
+}
+
+// A zero row pitch denotes whole native byte tiles. Unaligned tile views
+// and ordinary rows go through one aligned tile, never an int32 matrix.
+template <bool Shared, bool Paired>
+TL_HMX_INLINE void tl_hexagon_hmx_gemm_int_requant(
+    int M, int N, int K, uint8_t *c, int ldc, const uint8_t *a,
+    int a_row_tile_bytes, const int8_t *b, int panel_bytes, const int32_t *bias,
+    const int32_t *scale, uint8_t *stage, uint32_t *config) {
+  constexpr int groups = Paired ? 2 : 1, width = groups * 32;
+  auto *banks = reinterpret_cast<HVX_Vector *>(config);
+  bool direct = !ldc && !(reinterpret_cast<uintptr_t>(c) % 2048);
+  if constexpr (!Shared)
+    tl_hmx_unit_acquire();
+  for (int nt = 0; nt < N / width; ++nt) {
+    HVX_Vector bound = Q6_V_vzero();
+    for (int g = 0; g < groups; ++g) {
+      int col = nt * width + g * 32;
+      banks[2 * g] = tl_hvx_loadu(scale + col);
+      banks[2 * g + 1] = tl_hvx_loadu(bias + col);
+      bound = Q6_Vw_vmax_VwVw(bound, Q6_Vw_vabs_Vw_sat(banks[2 * g + 1]));
+    }
+    int limit = K > INT32_MAX / (255 * 128) ? -1 : INT32_MAX - 255 * 128 * K;
+    auto outside = Q6_Q_vcmp_gt_VwVw(bound, Q6_V_vsplat_R(limit));
+    bool exact = Q6_R_vextract_VR(Q6_Vw_prefixsum_Q(outside), 124) != 0;
+    if (exact)
+      tl_hmx_int_exact_config(banks);
+    for (int mt = 0; mt < M / 64; ++mt) {
+      auto *dst = c + (mt * N + nt * width) * 64;
+      auto *tile = direct ? dst : stage;
+      if constexpr (Shared)
+        tl_hmx_unit_acquire();
+      tl_hmx_int_mac<Paired>(K, a + mt * a_row_tile_bytes,
+                             b + nt * panel_bytes);
+      for (int g = 0; g < groups; ++g) {
+        if (exact) {
+          auto *planes = reinterpret_cast<HVX_Vector *>(stage) + g * 64;
+          for (int i = 0; i < 4; ++i) {
+            tl_hmx_int_bias(banks, i, 0);
+            tl_hmx_int_convert(planes + i * 16, 0, i < 3);
+          }
+        } else {
+          tl_hmx_int_bias(banks, g, 0);
+          Q6_mxmem_AR_after_sat_ub(tile + g * 2048, 0xf00);
+        }
+      }
+      if constexpr (Shared)
+        tl_hmx_unit_release();
+      if (exact) {
+        for (int g = 0; g < groups; ++g) {
+          int col = nt * width + g * 32;
+          tl_hmx_byte_exact(reinterpret_cast<HVX_Vector *>(tile) + g * 16,
+                            reinterpret_cast<HVX_Vector *>(stage) + g * 64,
+                            tl_hvx_loadu(bias + col),
+                            tl_hvx_loadu(scale + col));
+        }
+      }
+      if (ldc)
+        tl_crouton_copy<false, false>(tile, 1, groups, 0, 0, 64, width,
+                                      c + mt * 64 * ldc + nt * width, ldc, 1);
+      else if (!direct)
+        memcpy(dst, tile, width * 64);
+    }
+  }
+  if constexpr (!Shared)
+    tl_hmx_unit_release();
+}

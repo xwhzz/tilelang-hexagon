@@ -560,3 +560,71 @@ def test_worker_k_loops_match_torch(num_workers, M, N):
         kernel.adapter.close()
     ref = torch.bmm(a.float(), b.float())
     torch.testing.assert_close(out, ref, atol=_tolerance(ref, K // BK), rtol=0)
+
+
+def _worker_product(m, n, k, workers, dtype="float16", add=False, rows=False):
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((workers, m, k), "float16"),
+        B: T.Tensor((n, k), "float16"),
+        C: T.Tensor((workers, m, n), dtype),
+    ):
+        with T.Kernel(workers, num_workers=workers) as worker:
+            a = T.alloc_shared((m, k), "float16")
+            b = T.alloc_shared((n, k), "float16")
+            c = T.alloc_shared((m, n), dtype)
+            T.copy(A[worker, :, :], a)
+            T.copy(B, b)
+            if add:
+                T.clear(c)
+            if rows:
+                T.gemm(a, b, c, transpose_B=True, clear_accum=True, annotations={"hexagon.rows": (worker % 2 + 1) * 32})
+            else:
+                T.gemm(a, b, c, transpose_B=True, clear_accum=not add)
+            T.copy(c, C[worker, :, :])
+
+    return kernel
+
+
+@pytest.mark.parametrize(
+    "m, n, k, whole",
+    [
+        (64, 256, 64, False),
+        (64, 960, 64, True),
+        (64, 512, 512, True),
+        (64, 1024, 256, True),
+        (32, 512, 64, False),
+        (256, 128, 64, False),
+        (64, 1056, 64, False),
+        (64, 512, 544, False),
+        (64, 512, 63, False),
+    ],
+)
+def test_worker_product_lock_scope(m, n, k, whole):
+    source = _source(_worker_product(m, n, k, 4))
+    assert "tl_hmx_worker_scope" in source
+    shared = "false" if whole else "true"
+    assert f"tl_hexagon_hmx_gemm<false, true, {shared}, true>(" in source
+
+
+def test_worker_product_keeps_tile_lock_for_epilogues_and_variable_rows():
+    assert "tl_hexagon_hmx_gemm<true, true, true, false>(" in _source(_worker_product(64, 512, 64, 4, "float32"))
+    assert "tl_hexagon_hmx_gemm<false, true, true, false>(" in _source(_worker_product(64, 512, 64, 4, add=True))
+    assert "tl_hexagon_hmx_gemm<false, true, true, true>(" in _source(_worker_product(64, 512, 64, 4, rows=True))
+
+
+@DEVICE
+def test_worker_product_outputs_are_independent():
+    import torch
+
+    from tilelang.hexagon.runtime.session import Session
+
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    rng = torch.Generator().manual_seed(1729)
+    a = torch.randint(-1, 2, (workers, 64, 64), generator=rng).half()
+    b = torch.randint(-1, 2, (512, 64), generator=rng).half()
+    with Session([(_worker_product(64, 512, 64, workers), [2])]) as session:
+        for i in range(4):
+            x = a.roll(i, 0)
+            got = session.kernels[0](x, b)
+            torch.testing.assert_close(got, (x.float() @ b.float().T).half(), atol=0, rtol=0)

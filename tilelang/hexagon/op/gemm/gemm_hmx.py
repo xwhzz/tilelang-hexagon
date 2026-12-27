@@ -20,8 +20,9 @@ planes. A fused column-bias and shift map takes two planes into int16 rows
 when the shifts allow it.
 
 In a worker pool, whose workers share HMX (``LowerKernelLaunch`` marks such
-calls), each output tile is a critical section of its own instead, and its
-epilogue runs outside it, while another worker multiplies.
+calls), workers normally release HMX between output tiles to overlap vector
+epilogues. A bounded direct product has no such epilogue and can hold HMX
+across all its tiles.
 
 M, N and K need not be multiples of 32. A and B then fill the tiles that
 cover them, their buffers padded (``PadHMXOperands``); the call stops HMX at the
@@ -169,6 +170,16 @@ class GemmHMX(GemmBase):
         workers = self.gemm_node.annotations.get(_NUM_WORKERS, None)
         return workers is not None and int(workers) > 1
 
+    def _whole_call_lock(self) -> bool:
+        """Bound a worker's time on HMX when a direct store has no vector epilogue."""
+        if self.gemm_node.annotations.get(_ROWS, None) is not None or not _whole(self.M, self.N, self.K):
+            return False
+        m, n, k = int(self.M), int(self.N), int(self.K)
+        # Amortize lock and conversion setup across a wide panel. Cap both
+        # conversions and MACs so a deep reduction cannot monopolize HMX.
+        tiles = m * n // TILE_ELEMS
+        return n >= 512 and 32 <= tiles <= 64 and m * n * k <= 1 << 24
+
     def _a(self):
         """A's first tile, and the elements between its row tiles: the K
         tiles of a row tile are contiguous, along the buffer's K extent."""
@@ -218,7 +229,7 @@ class GemmHMX(GemmBase):
         b_column_tile = _tiles(B_buf.shape[-1] if self.trans_B else B_buf.shape[-2]) * TILE_ELEMS
         b = T.access_ptr(_first(self.BRegion), "r", (_tiles(self.N) - 1) * b_column_tile + _tiles(self.K) * TILE_ELEMS)
         gemm = tirx.op.Op.get("tl.hexagon_hmx_gemm")
-        shared = _flag(self._shared())
+        shared = _flag(self._shared() and not (direct and self._whole_call_lock()))
         M, N, K = M_c, N_c, self.K
         # The rows HMX multiplies; the accesses above cover all M.
         rows = M if self.gemm_node.annotations.get(_ROWS, None) is None else self._rows()
@@ -324,6 +335,51 @@ class GemmHMXInt(GemmHMX):
         a = T.access_ptr(_first(self.ARegion), "r", (M // 64 - 1) * a_row_tile + 64 * K)
         b = T.access_ptr(_first(self.BRegion), "r", (N // width - 1) * panel_bytes + width * K)
         shared, paired = _flag(self._shared()), _flag(b_layout.paired)
+        byte = self.gemm_node.annotations.get("hexagon.requant_byte", None)
+        if byte is not None:
+            dst, column, bias, shift, gain, packed = byte
+            ldc = 0 if int(packed) else _strides(dst.buffer, compact=dst.buffer in layout_map)[-2]
+            c8 = T.access_ptr(dst, "w", M * N if int(packed) else (M - 1) * ldc + N)
+            requant = tirx.op.Op.get("tl.hexagon_hmx_gemm_int_requant")
+            analyzer = arith.Analyzer()
+
+            def at(expr, j):
+                return analyzer.simplify(tirx.stmt_functor.substitute(expr, {column: j}))
+
+            @T.prim_func
+            def _gemm_hmx_byte() -> None:
+                config = T.alloc_shared((4 * CONFIG_WORDS,), "uint32", align=256)
+                stage = T.alloc_shared((tile_bytes,), "uint8", align=2048)
+                biases = T.alloc_shared((N,), "int32")
+                scales = T.alloc_shared((N,), "int32")
+                for group in T.serial(N // 32):
+                    for lane in T.vectorized(32):
+                        biases[group * 32 + lane] = at(bias, group * 32 + lane)
+                        scales[group * 32 + lane] = ((24 - at(shift, group * 32 + lane)) << 10) + at(gain, group * 32 + lane) - 1024
+                T.evaluate(
+                    tirx.call_intrin(
+                        "void",
+                        requant,
+                        shared,
+                        paired,
+                        M,
+                        N,
+                        K,
+                        c8,
+                        ldc,
+                        a,
+                        a_row_tile,
+                        b,
+                        panel_bytes,
+                        T.access_ptr(biases[0], "r", N),
+                        T.access_ptr(scales[0], "r", N),
+                        T.access_ptr(stage[0], "rw", tile_bytes),
+                        T.access_ptr(config[0], "rw", 4 * CONFIG_WORDS),
+                    )
+                )
+
+            return _gemm_hmx_byte
+
         output = self.gemm_node.annotations.get("hexagon.requant_output", None)
         if output is not None:
             dst, bias, shift = output

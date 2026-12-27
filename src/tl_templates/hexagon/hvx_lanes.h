@@ -122,6 +122,40 @@ TL_DEVICE vec_type<T, N> tl_hvx_load_lanes(const T *p, int count) {
   return out;
 }
 
+// Write only the live prefix of a register. In particular, a short group
+// need not own the bytes on either side of its last store.
+template <typename T, int N>
+TL_DEVICE void tl_hvx_store_lanes(T *p, const vec_type<T, N> &v, int count) {
+  static_assert(N * sizeof(T) == 128, "one full register");
+  HVX_Vector value;
+  __builtin_memcpy(&value, &v.v, sizeof(value));
+  tl_hvx_store_bytes(p, value, count * static_cast<int>(sizeof(T)));
+}
+
+// Duplicate adjacent lanes in the low part of a register twice or four
+// times. The compiler can miscompile repeated indices in a Clang shuffle.
+template <typename T, int N>
+TL_DEVICE vec_type<T, N> tl_hvx_duplicate_lanes(const vec_type<T, N> &v,
+                                                int copies) {
+  static_assert(N * sizeof(T) == 128, "one full register");
+  HVX_Vector value;
+  __builtin_memcpy(&value, &v.v, sizeof(value));
+  constexpr int lane = -static_cast<int>(sizeof(T));
+  value = Q6_V_lo_W(Q6_W_vshuff_VVR(value, value, lane));
+  if (copies == 4)
+    value = Q6_V_lo_W(Q6_W_vshuff_VVR(value, value, lane));
+  vec_type<T, N> out;
+  __builtin_memcpy(&out.v, &value, sizeof(value));
+  return out;
+}
+
+// Keep a permutation separate from the next one. Hexagon Clang 19 can
+// drop live lanes when combining two partial interleaves.
+template <typename T, int N>
+TL_DEVICE vec_type<T, N> tl_hvx_keep_lanes(vec_type<T, N> value) {
+  value.v = tl_vec_opaque(value.v);
+  return value;
+}
 // The delta-network control that copies the low B bytes of a register over
 // all of it: stage k of vdelta takes byte j from byte j ^ 2^k where bit k of
 // control byte j is set, so clearing the bits below B copies byte j % B.

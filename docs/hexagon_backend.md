@@ -200,6 +200,11 @@ package has common building blocks and separate LFM and Qwen3 kernels.
 | `T.copy(crouton_shared, matrix)` | one `tl_crouton_copy`: unpack a Crouton region into a strided matrix | `copy.cc`, `crouton.h` |
 | `T.gemm(A,B,C)` on HMX | one `tl_hexagon_hmx_gemm` call over the Crouton operands | `gemm_hmx.py`, `hmx_gemm.h` |
 
+Unsigned right shifts zero-fill each lane. For a constant shift by one on
+whole vectors of bytes, halfwords or words, `vec_type` uses the HVX logical
+shift directly. Hexagon Clang 19 can otherwise combine a wrapping addition
+and shift into a signed average, changing values with the high bit set.
+
 Reading generated C for a tiled matmul now shows the grid loops, one
 `tl_crouton_copy` per matrix at the DDR/Crouton boundary, Crouton VTCM offsets,
 and one `tl_hexagon_hmx_gemm` call per `T.gemm`.
@@ -274,6 +279,34 @@ barrier and does not release resources or drain DMA. See the
   `SpecializeScalarBounds` checks up to two invariant bounds once
   before a small pair of nested loops. If either fails, the original
   loop still guards every read and write.
+- **Interleaved FP16 and FP32 fields.** A fixed zero-based serial or
+  unrolled loop can read fields with a stride of 2, 3 or 4 and write
+  contiguous arrays, or write all fields of an interleaved destination
+  in order. For example, `y[2*i] = x[2*i+1]` and `y[2*i+1] = x[2*i]`
+  exchange each pair. On 128-byte HVX, `InterleavedGroups` lowers these
+  loops to register loads, lane permutations and stores. Only the live
+  prefix of the last register is written. A loop needs at least eight
+  iterations. Sources and destinations must be independent. Aliasing,
+  indirect addressing, conditional stores and incomplete destination
+  groups keep their previous lowering.
+
+- **Widening half products on v79.** In a map of 64 or 128 lanes,
+  `T.Cast("float32", a[i]) * T.Cast("float32", b[i])` with half inputs
+  produces a pair of registers in even and odd lane order.
+  `WideningProducts` converts both to IEEE float before interleaving.
+  Shuffling or spilling QFloat first can lose its extended state,
+  turning even a zero product into a nonzero value.
+- **Mixed precision in a 32-lane map.** An FP16 temporary between FP32
+  operations fills only half an HVX register. On v79, Hexagon Clang 19 can
+  fold a widening cast into a following multiply and select the unused
+  half of the shuffled product. A map such as
+  `T.exp(T.Cast("float32", T.Cast("float16", x)) * T.float32(0.125))`
+  can then produce a constant across distinct lanes. The `vec_type`
+  conversion in `common.h` places the 32 live halfwords in even lanes
+  and widens them before the multiply. Full-register casts keep their
+  existing lowering. When a map applies vector math to the FP16
+  temporary directly, the math wrapper pads it to a full register and
+  returns only its 32 live lanes on both targets.
 - **Crouton conversions and arithmetic.** On v73/v75, unscaled half-to-float
   copies, reduction inputs, and unscaled float epilogues use exact widening.
   Scoped native IEEE conversion helpers also pack float-to-half activations
@@ -399,7 +432,12 @@ barrier and does not release resources or drain DMA. See the
 - **The worker pool follows the reported HW/HVX capacity.** Its workers run
   pack/unpack/softmax/copies in parallel within the cached limit described above;
   the one HMX MAC is serialized by a
-  `memw_locked` spinlock around the accumulator sequence. Each HMX-using pool thread
+  `memw_locked` spinlock around the accumulator sequence. Workers normally take
+  turns per output tile to overlap vector epilogues. A direct FP16 `T.gemm`
+  overwriting Crouton tiles can hold the lock once per call, since there is
+  no vector epilogue. This applies to static whole tiles with at least 512
+  output columns, 32 to 64 output tiles and at most 2²⁴ multiply-adds.
+  Run-time row counts retain the per-tile lock. Each HMX-using pool thread
   enables HMX via `HAP_compute_res_hmx_lock2(SHARED)` around its tile programs.
   This is **keyed on thread id** so the execution thread, already enabled by the
   active resource scope, does not double-enable. The pool is

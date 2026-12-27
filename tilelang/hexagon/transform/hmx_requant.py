@@ -25,6 +25,20 @@ class _Uses(tirx.PyStmtExprVisitor):
         self.private = set()
         self.views = set()
         self.layouts = {}
+        self.origins = {}
+        self.unaligned = set()
+
+    def visit_bind_(self, bind):
+        value = bind.value
+        if _op(value, "tirx.address_of") and isinstance(value.args[0], tirx.BufferLoad):
+            addr = value.args[0]
+            data = addr.buffer.data
+            offset = addr.buffer.offset_of(addr.indices)
+            size = addr.dtype.bits // 8
+            if data in self.unaligned or len(offset) != 1 or not self.analyzer.can_prove_equal(offset[0] * size % 128, 0):
+                self.unaligned.add(bind.var)
+            self.origins[bind.var] = self.origins.get(data, data)
+        super().visit_bind_(bind)
 
     def visit_sblock_(self, block):
         self.private.update(b.data for b in block.alloc_buffers)
@@ -63,9 +77,12 @@ class _Uses(tirx.PyStmtExprVisitor):
         self.count[var] += 1  # Includes escaped pointers.
 
 
-def _match(call, loop, analyzer):
-    """Return the first output, bias and shift elements of an exact rectangular map."""
-    ci = call.args[2].args[0]
+def _op(expr, name):
+    return isinstance(expr, tirx.Call) and getattr(expr.op, "name", None) == name
+
+
+def _rectangle(call, loop, analyzer):
+    """Recover the two logical axes even after LayoutInference has merged them."""
     m, n = call.args[5:7]
 
     def parallel(loop, extent):
@@ -89,6 +106,17 @@ def _match(call, loop, analyzer):
         loop = tirx.stmt_functor.substitute(loop.body, {loop.loop_var: i * n + j})
     else:
         return None
+    return i, j, loop
+
+
+def _match(call, loop, analyzer):
+    """Return the first output, bias and shift elements of an exact rectangular map."""
+    ci = call.args[2].args[0]
+    m, n = call.args[5:7]
+    rect = _rectangle(call, loop, analyzer)
+    if rect is None:
+        return None
+    i, j, loop = rect
     if not isinstance(loop, tirx.BufferStore) or loop.predicate is not None:
         return None
     cast = loop.value
@@ -137,6 +165,159 @@ def _match(call, loop, analyzer):
     return firsts if all(x is not None for x in firsts) else None
 
 
+def _limit(expr, op, limit):
+    if isinstance(expr, op):
+        for const, x in ((expr.a, expr.b), (expr.b, expr.a)):
+            if isinstance(const, tirx.IntImm) and const.value == limit:
+                return x
+    return None
+
+
+def _byte_terms(expr, analyzer):
+    """Return the biased sum, shift and multiplier for an exact byte conversion."""
+    if not isinstance(expr, tirx.Cast) or expr.dtype != "uint8" or expr.value.dtype != "int32":
+        return None
+    product = _limit(expr.value, tirx.Min, 255)
+    if not _op(product, "tirx.shift_right") or not analyzer.can_prove_equal(product.args[1], 14):
+        return None
+    mul = product.args[0]
+    if not isinstance(mul, tirx.Mul):
+        return None
+    for x, gain in ((mul.a, mul.b), (mul.b, mul.a)):
+        scaled = _limit(x, tirx.Min, 4096)
+        if not _op(scaled, "tirx.shift_right"):
+            continue
+        fixed, shift = scaled.args
+        if not _op(fixed, "tirx.shift_left") or not analyzer.can_prove_equal(fixed.args[1], 4):
+            continue
+        biased = _limit(_limit(fixed.args[0], tirx.Min, 1 << 26), tirx.Max, 0)
+        if not isinstance(biased, tirx.Add) or any(v.dtype != "int32" for v in (biased, shift, gain)):
+            continue
+        # For 0 <= s <= 18 and 1024 <= g <= 2047 the converter truncates
+        # (acc + bias) * 16 / 2**s before multiplying by g / 2**14.
+        # Negatives clamp to zero. At 2**26 even the least scale saturates,
+        # and at 4096 even the least gain saturates. Both products fit int32.
+        sb, gb = analyzer.const_int_bound(shift), analyzer.const_int_bound(gain)
+        if sb.min_value >= 0 and sb.max_value <= 18 and gb.min_value >= 1024 and gb.max_value <= 2047:
+            return biased, shift, gain
+    return None
+
+
+def _nodes(expr):
+    nodes = []
+    tirx.stmt_functor.post_order_visit(expr, nodes.append)
+    return nodes
+
+
+def _column_inputs(expr, i, j, analyzer, uses, layouts, vtcm, row_major):
+    """The conversion prepares a full register of 32 columns at a time."""
+    inputs = []
+    for node in _nodes(expr):
+        if isinstance(node, tirx.Var) and node.same_as(i):
+            return None
+        if isinstance(node, tirx.BufferLoad):
+            buf = node.buffer
+            if node.predicate is not None or buf.dtype != "int32" or not vtcm(buf) or not row_major(buf, layouts):
+                return None
+            if buf.data in uses.unaligned or buf.data in uses.views or buf.strides:
+                return None
+            if any(
+                not (analyzer.can_prove(idx >= 0) and analyzer.can_prove(idx < bound))
+                for idx, bound in zip(node.indices, buf.shape, strict=True)
+            ):
+                return None
+            offset = buf.offset_of(node.indices)
+            if len(offset) != 1:
+                return None
+            first = tirx.stmt_functor.substitute(offset[0], {j: j // 32 * 32})
+            if not analyzer.can_prove_equal(first % 32, 0) or not analyzer.can_prove_equal(offset[0], first + j % 32):
+                return None
+            inputs.append(buf)
+    return inputs
+
+
+def _tile_copy(following, q, roots, analyzer, uses, layouts, vtcm):
+    if uses.count[q.data] != 2 or not _call(following, "tl.tileop.copy") or following.value.annotations:
+        return None
+    src, target = following.value.args[:2]
+    start = target.args[0]
+    y = start.buffer
+    layout = layouts.get(y)
+    root = uses.origins.get(y.data, y.data)
+    if not (isinstance(layout, CroutonLayout) and layout.bits == 8 and not layout.column_tiles and not layout.transposed):
+        return None
+    if not src.args[0].buffer.same_as(q) or len(y.shape) != 2 or y.dtype != "uint8" or not vtcm(y):
+        return None
+    if root not in uses.private or root in roots or root in uses.views or y.data in uses.views:
+        return None
+    if not all(analyzer.can_prove_equal(x, 0) for x in [*src.args[0].indices, *start.indices]):
+        return None
+    for shape in (src.args[2:], target.args[2:], y.shape):
+        if len(shape) != 2 or not all(analyzer.can_prove_equal(x, y) for x, y in zip(shape, q.shape, strict=True)):
+            return None
+    return start
+
+
+def _match_byte(call, stmt, following, analyzer, uses, layouts, vtcm, row_major):
+    ci = call.args[2].args[0]
+    m, n = call.args[5:7]
+    rect = _rectangle(call, stmt, analyzer)
+    if rect is None:
+        return None
+    i, j, body = rect
+    bindings = {}
+    if isinstance(body, tirx.SeqStmt):
+        for bind in body.seq[:-1]:
+            if not isinstance(bind, tirx.Bind) or bind.value.dtype != "int32":
+                return None
+            bindings[bind.var] = tirx.stmt_functor.substitute(bind.value, bindings)
+        body = body.seq[-1]
+    if not isinstance(body, tirx.BufferStore) or body.predicate is not None or body.buffer.dtype != "uint8":
+        return None
+    q = body.buffer
+    if q.data not in uses.private or q.data in uses.views or not vtcm(q) or not row_major(q, layouts):
+        return None
+    if len(q.shape) != 2 or not all(analyzer.can_prove_equal(x, y) for x, y in zip([*q.shape, *body.indices], [m, n, i, j], strict=True)):
+        return None
+    if q.strides:
+        return None
+    terms = _byte_terms(tirx.stmt_functor.substitute(body.value, bindings), analyzer)
+    if terms is None:
+        return None
+    add, shift, gain = terms
+    if not all(isinstance(x, tirx.BufferLoad) and x.predicate is None for x in (add.a, add.b)):
+        return None
+    acc, bias = (add.a, add.b) if add.a.buffer.same_as(ci.buffer) else (add.b, add.a)
+    if not acc.buffer.same_as(ci.buffer) or len(acc.indices) < 2:
+        return None
+    expected = [*ci.indices[:-2], ci.indices[-2] + i, ci.indices[-1] + j]
+    if not all(analyzer.can_prove_equal(x, y) for x, y in zip(acc.indices, expected, strict=True)):
+        return None
+
+    # Only hoist pure column expressions with in-bounds, row-independent reads.
+    inputs = [call.args[k].args[0].buffer for k in (0, 1)]
+    bias, shift, gain = (analyzer.simplify(x) for x in (bias, shift, gain))
+    for expr in (body.value, *bindings.values()):
+        for node in _nodes(expr):
+            if isinstance(node, tirx.Call) and getattr(node.op, "name", None) not in (
+                "tirx.shift_left",
+                "tirx.shift_right",
+                "tirx.bitwise_and",
+            ):
+                return None
+    for expr in (bias, shift, gain):
+        reads = _column_inputs(expr, i, j, analyzer, uses, layouts, vtcm, row_major)
+        if reads is None:
+            return None
+        inputs.extend(reads)
+    roots = {uses.origins.get(buf.data, buf.data) for buf in inputs}
+    if not roots.issubset(uses.private) or roots.intersection((ci.buffer.data, q.data)) or uses.views.intersection(roots):
+        return None
+    dst = _tile_copy(following, q, roots, analyzer, uses, layouts, vtcm)
+    packed = dst is not None
+    return (dst if packed else q[0, 0], j, bias, shift, gain, int(packed)), packed
+
+
 def fuse_hmx_requant(mod, *, prepare_local=False):
     """Fuse a contiguous map after layout inference, or normalize its private local before validation."""
     build_gemm = ir.Op.get("tl.tileop.gemm").get_attr("TLOpBuilder")
@@ -152,7 +333,7 @@ def fuse_hmx_requant(mod, *, prepare_local=False):
         uses = None
         promoted = {}
 
-        def match_pair(call, stmt):
+        def match_pair(call, stmt, following):
             nonlocal uses
             c = call.args[2].args[0].buffer
             scopes = ("local",) if prepare_local else ("local.fragment", "shared", "shared.dyn")
@@ -164,6 +345,13 @@ def fuse_hmx_requant(mod, *, prepare_local=False):
                 uses.private.difference_update(b.data for b in func.buffer_map.values())
             if c.data not in uses.private or uses.count[c.data] != 2:
                 return None
+            if not prepare_local:
+                byte = _match_byte(call, stmt, following, analyzer, uses, layouts, vtcm, row_major)
+                if byte is not None and not rejection(build_gemm(call.args, call.annotations)):
+                    args, skip = byte
+                    annotations = dict(call.annotations)
+                    annotations["hexagon.requant_byte"] = args
+                    return tirx.Evaluate(tirx.Call(call.dtype, call.op, call.args, annotations, call.span)), skip
             firsts = _match(call, stmt, analyzer)
             if firsts is None:
                 return None
@@ -218,15 +406,20 @@ def fuse_hmx_requant(mod, *, prepare_local=False):
                 return None
             annotations = dict(call.annotations)
             annotations["hexagon.requant_output"] = firsts
-            return tirx.Evaluate(tirx.Call(call.dtype, call.op, call.args, annotations, call.span))
+            return tirx.Evaluate(tirx.Call(call.dtype, call.op, call.args, annotations, call.span)), False
 
         def rewrite(seq):
             out = []
-            for stmt in seq.seq:
+            skip = False
+            for idx, stmt in enumerate(seq.seq):
+                if skip:
+                    skip = False
+                    continue
                 if out and isinstance(stmt, tirx.For) and _call(out[-1], "tl.tileop.gemm"):
-                    fused = match_pair(out[-1].value, stmt)
+                    following = seq.seq[idx + 1] if idx + 1 < len(seq.seq) else None
+                    fused = match_pair(out[-1].value, stmt, following)
                     if fused is not None:
-                        out[-1] = fused
+                        out[-1], skip = fused
                         continue
                 out.append(stmt)
             if len(out) == len(seq.seq):
