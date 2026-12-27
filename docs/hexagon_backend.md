@@ -314,6 +314,12 @@ barrier and does not release resources or drain DMA. See the
   product must first become IEEE float, before reordering the lanes or
   spilling them. A shuffle of QFloat values can lose the extended
   state, even for zero products.
+  A private FP32 sum updated in complete 64-lane groups can stay in the
+  widening multiply's even and odd registers across iterations. Constant
+  fills and copies between private arrays preserve the order. The first
+  load of a nonuniform seed splits its lanes and readers outside the
+  group interleave them again. Scalar writes, masked updates, unaligned
+  groups and pointers passed to other operations keep the usual order.
 - **Mixed precision in a 32-lane map.** An FP16 temporary between FP32
   operations fills only half an HVX register. On v79, Hexagon Clang 19 can
   fold a widening cast into a following multiply and select the unused

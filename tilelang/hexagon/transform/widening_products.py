@@ -3,6 +3,8 @@
 from tvm import arith, ir, tirx
 from tvm.tirx.stmt_functor import ir_transform
 
+from .paired_accumulators import keep_accumulator_pairs
+
 _BYTE = ("uint8x128", "int8x128")
 _SUM = ("uint16x128", "int16x128", "int32x128", "uint32x128")
 
@@ -123,7 +125,10 @@ def WideningProducts():
                 return _byte_sum(expr, analyzer)
             return None
 
+        widens = False
+
         def post(expr):
+            nonlocal widens
             if isinstance(expr, tirx.Mul) and expr.dtype in ("float16x64", "float16x128"):
                 return _repeat_product(expr)
             if isinstance(expr, tirx.AttrStmt) or expr.dtype not in ("float32x64", "float32x128"):
@@ -131,12 +136,15 @@ def WideningProducts():
             if ieee and isinstance(expr, tirx.Add):
                 for acc, term in ((expr.a, expr.b), (expr.b, expr.a)):
                     if _wide_pair(term):
+                        widens = True
                         return tirx.call_pure_extern(expr.dtype, "tl_hvx_half_madd", acc, term.a.value, term.b.value)
             if cpu == "hexagonv79" and _wide_pair(expr):
+                widens = True
                 return tirx.call_pure_extern(expr.dtype, "tl_hvx_half_product", expr.a.value, expr.b.value)
             return None
 
         kinds = ["tirx.Add", "tirx.Mul", "tirx.Cast", "tirx.AttrStmt"]
-        return func.with_body(ir_transform(func.body, visit, post, kinds))
+        body = ir_transform(func.body, visit, post, kinds)
+        return func.with_body(keep_accumulator_pairs(body) if widens else body)
 
     return tirx.transform.prim_func_pass(transform, opt_level=0, name="tl.hexagon.WideningProducts")

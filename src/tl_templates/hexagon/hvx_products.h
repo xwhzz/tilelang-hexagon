@@ -115,12 +115,37 @@ tl_hvx_repeat_product(const vec_type<half, 64> &product) {
   return out;
 }
 
+// The low half of each pair holds the even words, the high half the
+// odd words. Convert only where the layout becomes observable.
+template <bool ToPairs, int N>
+TL_DEVICE vec_type<float, N> tl_hvx_pair_order(vec_type<float, N> x) {
+  static_assert(N % 64 == 0);
+  vec_type<float, N> out;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < N / 64; ++i) {
+    auto lo = tl_hvx_operand(x, 2 * i);
+    auto hi = tl_hvx_operand(x, 2 * i + 1);
+    auto v = ToPairs ? Q6_W_vdeal_VVR(hi, lo, -4) : Q6_W_vshuff_VVR(hi, lo, -4);
+    __builtin_memcpy(reinterpret_cast<char *>(&out.v) + 256 * i, &v, 256);
+  }
+  return out;
+}
+
+TL_DEVICE vec_type<float, 32> tl_hvx_unpair(vec_type<float, 32> lo,
+                                            vec_type<float, 32> hi, int side) {
+  auto pair = Q6_W_vshuff_VVR(tl_hvx_operand(hi), tl_hvx_operand(lo), -4);
+  auto v = side ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
+  vec_type<float, 32> out;
+  __builtin_memcpy(&out.v, &v, 128);
+  return out;
+}
+
 #if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
 // Two finite half significands multiply exactly in a float. Account
 // for the even/odd lane order of the widening multiply-accumulate.
 // Pass acc by value to preserve the native vector load. With a reference
 // the SDK can split its register copies into overlapping unaligned loads.
-template <int N>
+template <bool Paired = false, int N>
 TL_DEVICE TL_HEXAGON_IEEE_ARITHMETIC vec_type<float, N>
 tl_hvx_half_madd(vec_type<float, N> acc, const vec_type<half, N> &x,
                  const vec_type<half, N> &y) {
@@ -128,10 +153,11 @@ tl_hvx_half_madd(vec_type<float, N> acc, const vec_type<half, N> &x,
   vec_type<float, N> out;
 #pragma clang loop unroll(full)
   for (int i = 0; i < N / 64; ++i) {
-    auto s = Q6_W_vdeal_VVR(tl_hvx_operand(acc, 2 * i + 1),
-                            tl_hvx_operand(acc, 2 * i), -4);
+    auto hi = tl_hvx_operand(acc, 2 * i + 1);
+    auto lo = tl_hvx_operand(acc, 2 * i);
+    auto s = Paired ? Q6_W_vcombine_VV(hi, lo) : Q6_W_vdeal_VVR(hi, lo, -4);
     s = Q6_Wsf_vmpyacc_WsfVhfVhf(s, tl_hvx_operand(x, i), tl_hvx_operand(y, i));
-    auto ordered = Q6_W_vshuff_VVR(Q6_V_hi_W(s), Q6_V_lo_W(s), -4);
+    auto ordered = Paired ? s : Q6_W_vshuff_VVR(Q6_V_hi_W(s), Q6_V_lo_W(s), -4);
     __builtin_memcpy(reinterpret_cast<char *>(&out.v) + i * 256, &ordered, 256);
   }
   return out;
@@ -140,7 +166,7 @@ tl_hvx_half_madd(vec_type<float, N> acc, const vec_type<half, N> &x,
 // QFloat state belongs to the register that produced it. Clang 19
 // shuffles a folded product before reading that state, so that even
 // an exact zero can become nonzero. Convert first, then interleave.
-template <int N>
+template <bool Paired = false, int N>
 TL_DEVICE vec_type<float, N> tl_hvx_half_product(const vec_type<half, N> &x,
                                                  const vec_type<half, N> &y) {
   static_assert(N % 64 == 0);
@@ -151,7 +177,7 @@ TL_DEVICE vec_type<float, N> tl_hvx_half_product(const vec_type<half, N> &x,
         tl_hvx_multiply_hf_to_sf(tl_hvx_operand(x, i), tl_hvx_operand(y, i));
     auto lo = Q6_V_lo_W(p);
     auto hi = Q6_V_hi_W(p);
-    auto q = Q6_W_vshuff_VVR(hi, lo, -4);
+    auto q = Paired ? p : Q6_W_vshuff_VVR(hi, lo, -4);
     __builtin_memcpy(reinterpret_cast<char *>(&out.v) + i * 256, &q, 256);
   }
   return out;
