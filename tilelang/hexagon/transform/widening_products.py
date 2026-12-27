@@ -1,7 +1,9 @@
 """Select HVX widening products after contiguous loop vectorization."""
 
 from tvm import arith, ir, tirx
-from tvm.tirx.stmt_functor import ir_transform
+from tvm.tirx.stmt_functor import ir_transform, post_order_visit
+
+from .hoist_broadcast_scalars import call_effect
 
 _BYTE = ("uint8x128", "int8x128")
 _SUM = ("uint16x128", "int16x128", "int32x128", "uint32x128")
@@ -123,6 +125,18 @@ def _scaled_repeat(expr, analyzer):
         ):
             return None
         loads.append(load)
+    # The aligned address and the rotation both use the starting
+    # offset. A stateful index must be evaluated only once.
+    effects = []
+
+    def check(node):
+        if isinstance(node, tirx.Call) and call_effect(node) > 1:
+            effects.append(node)
+
+    for load in loads:
+        post_order_visit(load.indices[0], check)
+    if effects:
+        return None
     offsets = [analyzer.simplify(load.indices[0] % 64) for load in loads]
     if not analyzer.can_prove_equal(*offsets):
         return None

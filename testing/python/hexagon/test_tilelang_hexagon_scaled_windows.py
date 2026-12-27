@@ -51,3 +51,15 @@ def test_device():
         np.testing.assert_array_equal(np.frombuffer(buffers[-1].read(), "float16").reshape(ref.shape), ref)
         for b in buffers:
             b.free()
+
+
+def test_stateful_offset():
+    from tvm import arith, tirx
+    from tilelang.hexagon.transform.widening_products import _scaled_repeat
+
+    x = tirx.decl_buffer((128,), "float16")
+    i = tirx.call_extern("int32", "next_index") * 4
+    window = tirx.call_pure_extern("float16x64", "tl_hvx_aligned_half_window", tirx.address_of(x[i]))
+    product = tirx.call_pure_extern("float16x128", "tl_hvx_repeat_product<32, 128>", window * window)
+    expr = product * tirx.Broadcast(tirx.FloatImm("float16", 0.5), 128)
+    assert _scaled_repeat(expr, arith.Analyzer()) is None
