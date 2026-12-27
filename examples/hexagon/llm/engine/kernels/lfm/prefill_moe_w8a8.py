@@ -62,6 +62,7 @@ from types import SimpleNamespace
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
+from tilelang.hexagon.target import hexagon_arch
 
 from ...model.config import Config
 from ..common.attention import KEYS
@@ -660,6 +661,7 @@ def make_prefill(
     adaptive: bool = False,
     profile: bool = False,
     tensor_parallel: bool = False,
+    target=None,
 ):
     """The prefill kernel of stage `layers` (all of them by default) of config
     c, for the bundle's tensor `shapes`: batch `batch` of the n rows from
@@ -677,6 +679,9 @@ def make_prefill(
     which takes GANG_ARGS and the member's rank before pos0."""
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
+    # The expert gate loads scales in the loop. Four rows spill unrounded
+    # products on v79. On v73 the same schedule is lossless and faster.
+    expert_gate_unroll = 4 if hexagon_arch(target) == "v73" else 1
     a = prefill_shapes(c, shapes, layers, tb, max_pos, max_tokens, tensor_parallel=tp)
     plan = schedule(c, shapes, layers, tb)
     if adaptive and tb != 1024:
@@ -900,6 +905,7 @@ def make_prefill(
             bf = SimpleNamespace(
                 worker=w,
                 tp=tp,
+                expert_gate_unroll=expert_gate_unroll,
                 # The first of this cDSP's columns of a shared row.
                 d_col=member * LD if tp else 0,
                 f_col=member * LF if tp else 0,

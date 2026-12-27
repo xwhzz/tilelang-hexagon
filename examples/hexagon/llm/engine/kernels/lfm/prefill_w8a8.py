@@ -210,10 +210,10 @@ def residual(bf, row, dot, step, valid):
 
 
 @T.macro
-def swiglu(gate, up, sa, row, sg, su, result, out_row):
+def swiglu(gate, up, sa, row, sg, su, result, out_row, fp32_unroll: int = 4):
     dtype = sa.dtype
     # Four live FP16 rows can spill an unrounded QFloat product on v79.
-    unroll = 2 if dtype == "float16" else 4
+    unroll = 2 if dtype == "float16" else fp32_unroll
     for i in T.serial(R, annotations={"hexagon.unroll_count": unroll, OUTLINE: 1}):
         for j in T.Parallel(B):
             g = T.Cast("float16", T.Cast(dtype, gate[i, j]) * sa[row + i] * sg[j])
@@ -239,7 +239,7 @@ def gate_scales(sg, su, hg, hu, panel_ok):
 
 
 @T.macro
-def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, valid, cycles=None):
+def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, valid, cycles=None, fp32_unroll: int = 4):
     flags = T.alloc_shared((R,), "int32")
     row_ok = T.alloc_local((1,), "int32")
     ha = T.alloc_shared((R,), "float16")
@@ -255,7 +255,7 @@ def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, 
     else:
         if cycles is not None:
             cycles[FALLBACK_CHUNKS] += T.int64(1)
-        swiglu(gate, up, sa, row, sg, su, result, out_row)
+        swiglu(gate, up, sa, row, sg, su, result, out_row, fp32_unroll)
 
 
 @T.macro
@@ -272,7 +272,10 @@ def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col
     finish(bf, 2, GATE_WAIT)
     out_row = row % (2 * span)
     start(bf, 2)
-    gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, bf.out_ring, out_row, valid, bf.cycles if bf.profile else None)
+    # Dense panels receive a vector of scales and can still use four rows.
+    fp32_unroll = bf.expert_gate_unroll if span == R else 4
+    cycles = bf.cycles if bf.profile else None
+    gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, bf.out_ring, out_row, valid, cycles, fp32_unroll)
     finish(bf, 2, GATE_MAP)
     if (chunk + 1) % (span // R) == 0:
         block = chunk // (span // R)
@@ -436,12 +439,13 @@ def down(bf, W, S, layer, base, valid, col, step, has_next, next_col, slab: int,
 
 @T.macro
 def convolve(bf, row, dot, which, bx, taps, col):
+    # Both scaled dot products can spill before conversion to float on v79.
     if which == 0:
-        for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
+        for i in T.serial(R, annotations={"hexagon.unroll_count": 2}):
             for j in T.Parallel(B):
                 bx[row + i + 2, j] = dot(i, j)
     elif which == 1:
-        for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
+        for i in T.serial(R, annotations={"hexagon.unroll_count": 2}):
             for j in T.Parallel(B):
                 bx[row + i + 2, j] = bx[row + i + 2, j] * dot(i, j)
     else:

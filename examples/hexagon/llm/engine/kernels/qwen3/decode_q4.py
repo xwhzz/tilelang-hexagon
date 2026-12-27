@@ -132,7 +132,7 @@ def quantize(src, xq, sa, amax, K: int):
     casts unbatched. On v79 that can change rounding near a half-integer.
     Both D and F are multiples of NW * BLOCK (512).
     """
-    quantize_row(src, xq, sa, amax, K, grouped=True)
+    quantize_row(src, xq, sa, amax, K, groups=4)
 
 
 @T.macro

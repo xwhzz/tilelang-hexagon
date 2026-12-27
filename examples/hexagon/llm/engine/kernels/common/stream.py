@@ -289,15 +289,15 @@ def _quantize_element(src, xq, amax, i, k):
 
 
 @T.macro
-def quantize(src, xq, sa, amax, K: int, grouped: bool = False):
-    """Quantize a row to int16 with a single fp32 scale. The grouped
-    schedule keeps four 64-lane casts together in the Qwen3 layer loop."""
+def quantize(src, xq, sa, amax, K: int, groups: int = 0):
+    """Quantize a row to int16 with a single fp32 scale. With groups
+    set, schedule that many 64-lane casts together."""
     T.reduce_absmax(src, amax, dim=1)
-    if grouped:
-        for block in T.serial(K // 256):
-            for group in list(range(4)):
+    if groups:
+        for block in T.serial(K // (groups * 64)):
+            for group in list(range(groups)):
                 for j in T.Parallel(64):
-                    k = block * 256 + group * 64 + j
+                    k = block * (groups * 64) + group * 64 + j
                     _quantize_element(src, xq, amax, 0, k)
     else:
         for i, k in T.Parallel(1, K):

@@ -26,10 +26,21 @@ def add_gumbel(logit, scale, seed, pos, first, hx, hy):
             hx[i, j] = (((hx[i, j] >> T.uint32(8)) | (hx[i, j] << T.uint32(24))) + hy[i, j]) ^ key
         for i, j in T.Parallel(1, logit.shape[1]):
             hy[i, j] = ((hy[i, j] << T.uint32(3)) | (hy[i, j] >> T.uint32(29))) ^ hx[i, j]
+    # Across a wide row clang 19 can spill logit * scale as qfloat while
+    # evaluating the logs on v79. Reuse the finished hash's storage so the
+    # product and subtraction run together after the logs.
+    split = int(logit.shape[1]) > 64
+    log_log = T.view(hx, dtype="float32")
     for i, j in T.Parallel(1, logit.shape[1]):
         # 24 bits, through int32: an unsigned conversion to float is not safe
         # on HVX (hexagon-clang 19 selects IEEE instructions v79 does not run).
         u = (T.Cast("float32", T.Cast("int32", hy[i, j] >> T.uint32(8))) + T.float32(0.5)) * T.float32(1.0 / (1 << 24))
         # The last bin midpoint rounds to 1 in fp32. Keep both logs finite.
         u = T.min(u, T.float32(1.0 - 2.0**-24))
-        logit[i, j] = logit[i, j] * scale + -T.log(-T.log(u))
+        if split:
+            log_log[i, j] = T.log(-T.log(u))
+        else:
+            logit[i, j] = logit[i, j] * scale + -T.log(-T.log(u))
+    if split:
+        for i, j in T.Parallel(1, logit.shape[1]):
+            logit[i, j] = logit[i, j] * scale - log_log[i, j]

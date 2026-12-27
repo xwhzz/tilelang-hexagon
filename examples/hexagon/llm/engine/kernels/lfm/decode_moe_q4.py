@@ -727,7 +727,8 @@ def make_decode(
                         ci += 1
                     T.sync_grid()
                     T.copy(mix, hf)
-                    quantize(hf, xq, sa, amax, D)
+                    # Four casts can spill a qfloat product before rounding on v79.
+                    quantize(hf, xq, sa, amax, D, groups=2)
                     st.run(i_ph, lambda b, rw, rs, k: out_block(b, rw, rs, k, xq, sa, acc, D, xf, x, w * DW))
                     i_ph += 1
                     T.sync_grid()

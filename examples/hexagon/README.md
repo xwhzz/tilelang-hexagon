@@ -49,6 +49,27 @@ python example_gemv_w4a16.py --k 2048 --n 8192
 Each operator example prints its error against a torch reference and `PASS` or `FAIL`. The language-model
 examples have their own [quick starts](llm/README.md#quick-start) and [placement guide](llm/docs/placements.md).
 
+## Check an HVX kernel for qfloat spills
+
+On v79 a register can hold more precision than a vector store preserves.
+An unconverted qf16 or qf32 temporary spilled to the stack can change when
+it is reloaded. Run these commands from the repository root in the SDK environment.
+
+```bash
+python maint/scripts/hexagon_qfloat_spills.py path/to/kernel.o path/to/libkernel_skel.so
+TL_HEXAGON_HEAVY_TEST=1 python -m pytest testing/python/hexagon/test_tilelang_hexagon_qfloat_spills.py
+```
+
+The tool exits with status 1 for possible spills. It shows the producer,
+store, stack offset and subsequent reloads. Build with debug lines to see
+source locations. Inspect the use after the reload. Dead stores and exact
+constants can be harmless. The scan follows disassembly order through
+branches, assumes 128-byte vectors and tracks constant offsets from the
+stack pointer. It does not resolve paths through branches or calls.
+The optional tests build the five operator examples offline and, on v79,
+check decode and prefill on two small models. The v73 attention example
+can spill one exact exponential coefficient with SDK 19.
+
 ## Device tests
 
 `TL_HEXAGON_DEVICE_TEST=1` enables the device tests in `testing/python/hexagon`.

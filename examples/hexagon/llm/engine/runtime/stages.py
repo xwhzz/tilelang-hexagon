@@ -1446,7 +1446,7 @@ def _lfm2_moe_prefills(c: Config, shapes: dict, stages: list[Stage], max_pos: in
     for rows in (1024, 512) if placement.adaptive else (placement.rows,):
         adaptive = placement.adaptive and rows == 1024
         kernels = [
-            (moe_prefill.make_prefill(c, shapes, rows, max_pos, max_tokens, distinct[i], adaptive=adaptive, **grid), [])
+            (moe_prefill.make_prefill(c, shapes, rows, max_pos, max_tokens, distinct[i], adaptive=adaptive, target=target, **grid), [])
             for i in range(len(keys))
         ]
         try:
