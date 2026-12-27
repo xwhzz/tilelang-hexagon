@@ -100,6 +100,7 @@ def test_pair_boundaries():
     for bad in (
         tirx.Evaluate(tirx.address_of(buf[0])),
         tirx.Evaluate(buf[1]),
+        tirx.Evaluate(buf[tirx.Ramp(tirx.call_extern("int32", "next_index") * 32, 1, 32)]),
         tirx.Evaluate(buf[tirx.Ramp(0, 2, 64)]),
         tirx.Evaluate(buf[tirx.Ramp(32, 1, 64)]),
         tirx.AttrStmt(buf.data, "volatile_scope", 1, result),

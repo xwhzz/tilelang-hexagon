@@ -3,6 +3,8 @@
 from tvm import arith, ir, tirx
 from tvm.tirx.stmt_functor import ir_transform, post_order_visit, substitute
 
+from .hoist_broadcast_scalars import call_effect
+
 
 def _name(expr):
     if isinstance(expr, tirx.Call) and getattr(expr.op, "name", "") == "tirx.call_pure_extern" and isinstance(expr.args[0], tirx.StringImm):
@@ -140,6 +142,11 @@ def keep_accumulator_pairs(body):
         base = _base(n)
         _require(base is not None and analyzer.can_prove(base % width == 0))
         independent(base)
+        # A half-pair reader needs both register addresses and the
+        # selected side. Never reevaluate a stateful index for them.
+        effects = []
+        post_order_visit(base, lambda node: effects.append(node) if isinstance(node, tirx.Call) and call_effect(node) > 1 else None)
+        _require(not effects)
         return base
 
     def whole(loop, access):
