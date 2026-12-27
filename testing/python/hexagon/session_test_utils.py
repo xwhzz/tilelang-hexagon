@@ -57,7 +57,6 @@ def build_offline(tmp_path, lowered):
         assert (name in imports) == (ARCH == "v73")
         assert (name + "2" in imports) == (ARCH == "v79")
     assert {"HAP_mmap_get", "HAP_mmap_put"} <= imports
-    return products.dsp_skel
 
 
 @T.prim_func
