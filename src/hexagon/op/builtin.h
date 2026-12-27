@@ -201,6 +201,12 @@ TVM_DLL const Op &hexagon_crouton_window_max();
 // `column_tiles` ("true" or "false") print as template arguments.
 TVM_DLL const Op &hexagon_crouton_copy();
 
+// tl_crouton_bias_tiles<src_column_tiles, dst_column_tiles, transpose>(
+// dst, dst_row_tiles, dst_col_tiles, dr0, dc0, src, src_row_tiles,
+// src_col_tiles, sr0, sc0, rows, cols, bias): add an fp32 bias per
+// source column between fp16 tile loads and stores.
+TVM_DLL const Op &hexagon_crouton_bias_tiles();
+
 // tl_crouton_move_tiles<column_tiles>(dst, dst_row_tiles, dst_col_tiles, dr0,
 // dc0, src, src_row_tiles, src_col_tiles, sr0, sc0, rows, cols) (crouton.h):
 // copies a region of whole tiles between two Crouton matrices of the same tile

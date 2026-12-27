@@ -179,6 +179,11 @@ TIR_DEFINE_TL_BUILTIN(hexagon_crouton_copy)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 
+TIR_DEFINE_TL_BUILTIN(hexagon_crouton_bias_tiles)
+    .set_num_inputs(16)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
 TIR_DEFINE_TL_BUILTIN(hexagon_crouton_move_tiles)
     .set_num_inputs(13)
     .set_attr<TCallEffectKind>("TCallEffectKind",
