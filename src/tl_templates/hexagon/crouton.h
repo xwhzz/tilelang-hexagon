@@ -551,6 +551,44 @@ TL_DEVICE void tl_crouton_rows_of(HVX_Vector pair, tl_hvx_reg<A> *even,
   *odd = tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_hi_W(w)));
 }
 
+#if __HVX_ARCH__ == 73
+// A map that also sums its stored values keeps the even and odd rows
+// in a pair of fp32 registers. Multiplication by fp16 one (0x3c00) is
+// exact, so this widens and adds in the same order as the row tree below.
+TL_HEXAGON_IEEE_ARITHMETIC static inline vec_type<float, 64>
+tl_crouton_sum_accumulate(const vec_type<float, 64> &sum,
+                          const vec_type<half, 64> &input) {
+  HVX_VectorPair w = tl_hvx_bitcast<HVX_VectorPair>(sum.v);
+  HVX_Vector v = tl_hvx_bitcast<HVX_Vector>(input.v);
+  w = Q6_Wsf_vmpyacc_WsfVhfVhf(w, v, Q6_Vh_vsplat_R(0x3c00));
+  vec_type<float, 64> out;
+  out.v = tl_hvx_bitcast<decltype(out.v)>(w);
+  return out;
+}
+
+TL_DEVICE vec_type<float, 32>
+tl_crouton_sum_pair(const vec_type<float, 64> &sum) {
+  HVX_VectorPair w = tl_hvx_bitcast<HVX_VectorPair>(sum.v);
+  vec_type<float, 32> out;
+  out.v = tl_reduce_merge<TL_REDUCE_SUM, float>(
+      tl_hvx_bitcast<tl_hvx_reg<float>>(Q6_V_lo_W(w)),
+      tl_hvx_bitcast<tl_hvx_reg<float>>(Q6_V_hi_W(w)));
+  return out;
+}
+
+// The first level of the tree has already merged each pair. Combine
+// adjacent registers in the same tree order, reusing the local scratch.
+TL_DEVICE void tl_crouton_sum_finish(float *dst, float *pairs) {
+  auto *parts = reinterpret_cast<tl_hvx_reg<float> *>(pairs);
+#pragma clang loop unroll(full)
+  for (int n = 8; n > 0; n /= 2)
+    for (int i = 0; i < n; ++i)
+      parts[i] =
+          tl_reduce_merge<TL_REDUCE_SUM, float>(parts[2 * i], parts[2 * i + 1]);
+  tl_reduce_store<TL_REDUCE_SUM, float>(dst, 1, parts[0], 32, true);
+}
+#endif
+
 // Rows [2 q0, 2 q0 + 2N) of row tile r, every column tile combined, as one
 // register of A in the transpose tree's form: rows in runs of lanes, in order.
 template <int K, typename A, bool ColumnTiles, int N>

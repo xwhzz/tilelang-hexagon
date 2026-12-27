@@ -371,6 +371,15 @@ along its rows or columns is one `tl_crouton_reduce` call (`crouton.h`), with th
 transpose trees of the row-major reductions: fp32 widening splits a row pair register
 into its two rows, and an fp16 max or min deals the pair's halfwords apart.
 
+On v73 a complete in-place half map with a row broadcast can accumulate
+a following clearing fp32 row sum as it stores each register. The loop
+visits one row pair at a time, in column order, before the same transpose
+tree combines the partial sums. This uses the rounded half value both in
+memory and in the sum. The pass requires disjoint worker buffers, a single
+pointwise store and row-major tile order. For at least 20 column tiles,
+the main loop unrolls by five and a final loop handles any remaining
+columns of tiles in order. Shorter rows keep separate loops.
+
 fp32 register sums in these trees are spelled out as `sf + sf` through qf32 and back
 (`tl_reduce_combine`), as the `hvx_math.h` adds are. hexagon-clang 19 miscompiled long
 chains of generic fp32 vector adds, and of qf32 values kept across permutes and spills,

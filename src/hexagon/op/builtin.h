@@ -179,6 +179,12 @@ TVM_DLL const Op &hexagon_panel_sum();
 // four-byte row sums of one 128-byte panel register (int8 or uint8), of the
 // magnitudes when absolute; a signed byte x counts as x + 128.
 TVM_DLL const Op &hexagon_panel_sum_accumulate();
+// In-place map and fp32 sum of interleaved row pairs. Accumulate one
+// fp16x64 register into two fp32 registers, merge both rows, then finish
+// the transpose tree of a 32-row tile.
+TVM_DLL const Op &hexagon_crouton_sum_accumulate();
+TVM_DLL const Op &hexagon_crouton_sum_pair();
+TVM_DLL const Op &hexagon_crouton_sum_finish();
 // tl_hvx_load_interleave<2, lanes, aligned>(ptr, stride): lane l is
 // ptr[(l % 2) * stride + l / 2], two runs interleaved; aligned: both runs.
 TVM_DLL const Op &hexagon_load_interleave();
