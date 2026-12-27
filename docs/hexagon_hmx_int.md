@@ -90,6 +90,14 @@ columns per weight load. An explicit ordinary panel layout keeps the
 or a region starting halfway through a pair, uses ordinary panels. A buffer
 annotated as paired must be used on whole pairs.
 
+A byte `T.copy` can also pack overlapping matrix rows. For instance, a
+32-column view with strides `(8, 1)` advances eight bytes per row. The
+four rows that share a register span only 56 input bytes. For a complete
+32-column group and a row stride below 32, one load of that span supplies
+all four rows. In the other direction, unpacking to aligned rows with a
+pitch divisible by 128 writes complete groups of 128 columns with four
+vector stores. Partial groups still preserve surrounding columns.
+
 For DDR weights, annotate B with `make_hvx_panel_layout(B, paired=True)`
 and pass `pack_panel(weights, 8, paired=True)` at the call site, viewed as
 `torch.int8` (`.view(torch.int8)`) for a signed `int8` B. Use the

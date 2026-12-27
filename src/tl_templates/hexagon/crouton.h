@@ -458,6 +458,23 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
           tl_crouton_pack_four_rows<false>(group, row, rs, count);
         j = count * 128;
       }
+    } else if (four && rs >= cols && !(c0 & 31) && !(rs & 127) &&
+               !(reinterpret_cast<uintptr_t>(m) & 127)) {
+      // Invert the four-row pack, writing a full vector per row.
+      for (; j + 128 <= cols; j += 128) {
+        auto *src = reinterpret_cast<HVX_Vector *>(
+            tiles + ((r / 64) * col_tiles + (c0 + j) / 32) * 2048 +
+            ((r & 63) / 4) * 128);
+        auto *row = m + i * rs + j;
+        HVX_VectorPair a = Q6_W_vdeal_VVR(src[16], src[0], -2);
+        HVX_VectorPair b = Q6_W_vdeal_VVR(src[48], src[32], -2);
+        HVX_VectorPair lo = Q6_W_vdeal_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -1);
+        HVX_VectorPair hi = Q6_W_vdeal_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -1);
+        *reinterpret_cast<HVX_Vector *>(row) = Q6_V_lo_W(lo);
+        *reinterpret_cast<HVX_Vector *>(row + rs) = Q6_V_hi_W(lo);
+        *reinterpret_cast<HVX_Vector *>(row + 2 * rs) = Q6_V_lo_W(hi);
+        *reinterpret_cast<HVX_Vector *>(row + 3 * rs) = Q6_V_hi_W(hi);
+      }
     }
     for (; j < cols;) {
       int c = c0 + j;
@@ -476,6 +493,18 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
             row[k * cs] = p[k * 4 + (r & 3)];
         }
       } else if constexpr (Pack) {
+        // Adjacent rows can overlap. If all four fit in a single register,
+        // make the pairs (0, 2) and (1, 3) from one window and interleave.
+        if (rs >= 0 && rs < 32 && n == 32) {
+          HVX_Vector x = tl_hvx_load_bytes(row, 32 + 3 * rs);
+          HVX_Vector pair =
+              Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(x, 2 * rs), x, -1));
+          HVX_Vector v =
+              Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(pair, 2 * rs), pair, -1));
+          *reinterpret_cast<HVX_Vector *>(group) = v;
+          j += n;
+          continue;
+        }
         HVX_Vector v01 = Q6_V_lo_W(Q6_W_vshuff_VVR(
             tl_hvx_load_bytes(row + rs, n), tl_hvx_load_bytes(row, n), -1));
         HVX_Vector v23 =
