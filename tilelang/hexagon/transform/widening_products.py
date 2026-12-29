@@ -57,6 +57,10 @@ def _byte_sum(expr, analyzer):
     if not collect(expr, 0) or not products:
         return None
     if seed is None and expr.dtype == "uint16x128" and products[0].dtype == "uint8x128" and products[1].dtype == "uint8":
+        # Pack two unsigned byte broadcasts per scalar operand. One vmpa
+        # and one vmpaacc sum four products with the same 16-bit wrap.
+        if len(products) == 8 and all(x.dtype == "uint8x128" and k.dtype == "uint8" for x, k in zip(products[::2], products[1::2])):
+            return tirx.call_pure_extern(expr.dtype, "tl_hvx_four_byte_sum", *products)
         return tirx.call_pure_extern(expr.dtype, "tl_hvx_byte_sum", *products)
     if seed is None:
         seed = tirx.Broadcast(tirx.IntImm(str(expr.dtype).split("x")[0], 0), 128)

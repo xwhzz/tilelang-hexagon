@@ -78,6 +78,25 @@ TL_DEVICE vec_type<T, 128> tl_hvx_byte_sum(const vec_type<T, 128> &seed,
   return out;
 }
 
+// Each vmpa multiplies the low vector by the even byte of a scalar
+// halfword and the high vector by the odd byte. Keep the even and odd
+// halfword results separate until the last pair has accumulated.
+TL_DEVICE vec_type<uint16_t, 128>
+tl_hvx_four_byte_sum(const vec_type<uint8_t, 128> &a, uint8_t ka,
+                     const vec_type<uint8_t, 128> &b, uint8_t kb,
+                     const vec_type<uint8_t, 128> &c, uint8_t kc,
+                     const vec_type<uint8_t, 128> &d, uint8_t kd) {
+  auto ab = Q6_W_vcombine_VV(tl_hvx_operand(b), tl_hvx_operand(a));
+  auto cd = Q6_W_vcombine_VV(tl_hvx_operand(d), tl_hvx_operand(c));
+  unsigned x = (ka | (kb << 8)) * 0x10001u;
+  unsigned y = (kc | (kd << 8)) * 0x10001u;
+  auto s = Q6_Wh_vmpaacc_WhWubRub(Q6_Wh_vmpa_WubRub(ab, x), cd, y);
+  auto v = Q6_W_vshuff_VVR(Q6_V_hi_W(s), Q6_V_lo_W(s), -2);
+  vec_type<uint16_t, 128> out;
+  __builtin_memcpy(&out.v, &v, 256);
+  return out;
+}
+
 // Start an unseeded unsigned sum directly with the first product.
 // A multiply into a zero pair otherwise occupies two extra registers.
 template <typename... Rest>

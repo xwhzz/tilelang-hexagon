@@ -65,13 +65,16 @@ _CASES = [
 @pytest.mark.parametrize("case", _CASES)
 def test_byte_source(case):
     [(_, src, *_)] = lower_kernels([(_products(*case), [3])])
-    assert "tl_hvx_byte_sum(" in src
+    paired = case == ("uint8", "uint8", "uint16", False)
+    assert ("tl_hvx_four_byte_sum(" in src) == paired
+    assert ("tl_hvx_byte_sum(" in src) != paired
 
 
 def test_wide_factor_fallback():
     for params in [("uint8", "uint16", "uint16"), ("int8", "int32", "int32"), ("uint8", "uint8", "uint16", True, 16)]:
         [(_, src, *_)] = lower_kernels([(_products(*params), [3])])
         assert "tl_hvx_byte_sum(" not in src
+        assert "tl_hvx_four_byte_sum(" not in src
 
 
 @pytest.mark.parametrize("width", [64, 128])
