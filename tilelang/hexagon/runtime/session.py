@@ -102,6 +102,8 @@ _OP_BATCH = 20  # static grouped pipelines and cache publication
 _OP_FILL, _OP_INSPECT = 21, 22  # in-process client only
 _MAX_BATCH_ITEMS, _MAX_BATCH_BYTES = 256, 4 << 20
 _BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH, _BATCH_CONTINUE = range(5)
+_BATCH_GROUP, _GROUP_LISTS = 5, 128
+_MAX_LISTS, _MAX_WORK_MS, _MAX_WAIT_MS, _MAX_GROUP_MS = 15, 24, 12, 40
 _BATCH_STAGE_HEADER = struct.Struct("<6I")
 _ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
 _RECYCLE_IOVA = 16  # grouped RPC flag
@@ -417,7 +419,10 @@ static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* 
 #define TL_WORD {_WORD}
 #define TL_WHEN {_WHEN}
 #define TL_UNLESS {_UNLESS}
+#define TL_MAX_LISTS {_MAX_LISTS}
+#define TL_MAX_LIST_WAIT_MS {_MAX_WAIT_MS}
 #include <tl_templates/hexagon/session_pipeline.h>
+#include <tl_templates/hexagon/session_lists.h>
 
 #ifdef __cplusplus
 extern "C" {{
@@ -431,6 +436,8 @@ AEEResult {iface}_stream(remote_handle64 h, int32 fd, uint32 bytes, int32 writab
 AEEResult {iface}_stages(remote_handle64 h, const int32* schedule, int words, int32 steps, int32 total,
                           int32 turn, uint32 budget, int32 flags) {{
   (void)h;
+  if (flags == {_GROUP_LISTS} || flags == ({_GROUP_LISTS} | TL_SECOND_DSP))
+    return tl_lists::run(schedule, words, total, turn, budget, !!(flags & TL_SECOND_DSP));
   return tl_session_stages(schedule, words, steps, total, turn, budget, flags);
 }}
 
@@ -1348,12 +1355,21 @@ static int serve_stages(int cli, int edges) {{
 struct batch_item {{
   struct stage_plan plan;
   uint32_t kind;
+  uint32_t lists, work_ms, wait_ms, page;
   uint32_t publish[3]; // allocation id, offset, size when there is no schedule
 }};
 
 static int read_batch_item(struct stage_reader* in, struct batch_item* item) {{
   uint32_t kind;
-  if (read_stage(in, &kind, 4) || kind > {_BATCH_CONTINUE}) return 1;
+  if (read_stage(in, &kind, 4) || kind > {_BATCH_GROUP}) return 1;
+  if (kind == {_BATCH_GROUP}) {{
+    uint32_t h[4];
+    if (read_stage(in, h, sizeof(h)) || h[0] < 2 || h[0] > {_MAX_LISTS} ||
+        !h[1] || h[1] > {_MAX_WORK_MS} || !h[2] || h[2] > {_MAX_WAIT_MS} ||
+        h[3] >= MAX_BUFFERS || g_buffers[h[3]].streamed || !g_buffers[h[3]].ptr ||
+        g_buffers[h[3]].size != 4096 || read_stage(in, &kind, 4) || kind != {_BATCH_INDEPENDENT}) return 1;
+    item->lists = h[0]; item->work_ms = h[1]; item->wait_ms = h[2]; item->page = h[3];
+  }}
   item->kind = kind;
   if (kind != {_BATCH_PUBLISH})
     return read_stages(in, kind == {_BATCH_GANG},
@@ -1364,6 +1380,74 @@ static int read_batch_item(struct stage_reader* in, struct batch_item* item) {{
   return !b->ptr || b->streamed || !v[2] || v[1] > b->size || v[2] > b->size - v[1];
 }}
 
+// Keep the original item numbers on the wire and in replies. Build both
+// schedules before launching any work. The service never waits on a third
+// caller to submit the next list.
+static int group_lists(struct batch_item* items) {{
+  struct session_buffer* page = &g_buffers[items->page];
+  for (int lane = 0; lane < 2; ++lane) {{
+    struct stage* first = &items->plan.st[lane];
+    if (!(page->procs >> first->process & 1)) return 1;
+    int size = 1;
+    for (unsigned j = 0; j < items->lists; ++j) {{
+      struct stage* part = &items[j].plan.st[lane];
+      if (items[j].kind != {_BATCH_INDEPENDENT} || (j && items[j].lists) ||
+          part->process != first->process || part->budget != first->budget ||
+          part->words > {_MAX_SCHEDULE_WORDS} - size - 2) return 1;
+      size += part->words + 2;
+    }}
+    int32_t* args = (int32_t*)malloc(4u * size);
+    if (!args) return 1;
+    int32_t* pos = args;
+    *pos++ = items->wait_ms;
+    for (unsigned j = 0; j < items->lists; ++j) {{
+      struct stage* part = &items[j].plan.st[lane];
+      *pos++ = part->words;
+      *pos++ = part->stages;
+      memcpy(pos, part->args, 4u * part->words);
+      pos += part->words;
+    }}
+    free(first->args);
+    first->args = args;
+    first->words = size;
+    first->stages = items->lists;
+    first->turn = page->fd;
+    first->control = page->ptr;
+    first->flags = {_GROUP_LISTS} | (lane ? {_SECOND_DSP} : 0);
+  }}
+  return 0;
+}}
+
+// Charge the DSP span through the later arrival of each prefix, and
+// dispatch, waiting and drain overhead left over to the final item.
+// Return the index of the last completed or failing list.
+static unsigned group_times(struct batch_item* item, int64_t elapsed, int64_t* out, int* status) {{
+  uint32_t* page = (uint32_t*)g_buffers[item->page].ptr;
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  uint32_t base = 0;
+  int64_t previous = 0;
+  for (unsigned j = 0; j < item->lists; ++j) {{
+    const uint32_t* a = page + 64 * (j + 1);
+    const uint32_t* b = a + 32;
+    if (!j) base = (int32_t)(a[1] - b[1]) < 0 ? a[1] : b[1];
+    if (a[0] != 1 || b[0] != 1 || j + 1 == item->lists ||
+        (*status && !a[64] && !b[64])) {{
+      if (!*status && (a[0] != 1 || b[0] != 1)) *status = {_STREAM_ERROR};
+      out[j] = elapsed - previous;
+      return j;
+    }}
+    uint32_t last = (int32_t)(a[2] - b[2]) > 0 ? a[2] : b[2];
+    int64_t ns = (uint64_t)(last - base) * 625 / 12;
+    if (ns < previous || ns > elapsed) {{
+      *status = {_STREAM_ERROR};
+      return j;
+    }}
+    out[j] = ns - previous;
+    previous = ns;
+  }}
+  return 0;
+}}
+
 static int run_batch_item(int cli, struct batch_item* item, int limit_ms) {{
   struct stage_plan* plan = &item->plan;
   if (!plan->count) {{
@@ -1371,6 +1455,12 @@ static int run_batch_item(int cli, struct batch_item* item, int limit_ms) {{
     // Flush every possible writer before dropping any process's stale lines.
     if (sync_buffer(v[0], v[1], v[2], 1) || sync_buffer(v[0], v[1], v[2], 0)) return {_STREAM_ERROR};
     return 0;
+  }}
+  if (item->lists) {{
+    void* p = g_buffers[item->page].ptr;
+    memset(p, 0, 4096);
+    // The private page is CPU-uncached. Order the reset before dispatch.
+    __atomic_thread_fence(__ATOMIC_RELEASE);
   }}
   if (plan->control >= 0 && reset_control(plan->control, plan->st->stages)) return {_STREAM_ERROR};
   int count = plan->count;
@@ -1395,8 +1485,14 @@ static int serve_batch(int cli) {{
     if (read_batch_item(&reader, &items[i])) goto done;
   if (reader.left) goto done;
   for (unsigned i = 0; i < count; ++i) {{
+    if (items[i].lists) {{
+      if (items[i].lists > count - i || items[i].work_ms + items[i].wait_ms > limit ||
+          group_lists(&items[i])) goto done;
+      i += items[i].lists - 1;
+      continue;
+    }}
     if (items[i].kind != {_BATCH_CONTINUE}) continue;
-    if (i + 1 == count || (items[i+1].kind != {_BATCH_CONTINUE} &&
+    if (i + 1 == count || items[i+1].lists || (items[i+1].kind != {_BATCH_CONTINUE} &&
                            items[i+1].kind != {_BATCH_INDEPENDENT})) goto done;
     for (int j = 0; j < 2; ++j) {{
       struct stage* here = &items[i].plan.st[j];
@@ -1407,11 +1503,23 @@ static int serve_batch(int cli) {{
   int64_t start = tl_seq_now();
   for (unsigned i = 0; i < count; ++i) {{
     int64_t t = tl_seq_now();
-    int status = run_batch_item(cli, &items[i], limit);
+    // The ARM deadline also covers dispatch and scheduling after the
+    // RPC. Work and peer waiting are separate admission budgets.
+    unsigned bound = items[i].lists && limit > {_MAX_GROUP_MS} ? {_MAX_GROUP_MS} : limit;
+    int status = run_batch_item(cli, &items[i], bound);
     if (status < 0) goto done;
     // For each skipped join, charge wall time until both callers finished
     // that prefix. The final item includes draining the callers as usual.
     int64_t end = tl_seq_now();
+    if (items[i].lists) {{
+      if (end - t >= (int64_t)bound * 1000000) status = {_TURN_TIMEOUT};
+      unsigned last = group_times(&items[i], end - t, times + 3 + i, &status);
+      i += last;
+      if (!status) continue;
+      times[0] = status;
+      times[1] = i + 1;
+      break;
+    }}
     while (items[i].kind == {_BATCH_CONTINUE}) {{
       struct stage* pair = items[i].plan.st;
       if (!pair[0].finished_ns || !pair[1].finished_ns || pair[0].failed || pair[1].failed) break;
@@ -1955,6 +2063,8 @@ class SessionKernel:
         n = len(self.params)
         self.out_idx = [i if i >= 0 else n + i for i in out_idx]
         self._writable = ()  # Set by JIT adapters with lowered parameter access metadata.
+        self._dma_only = frozenset()
+        self._readonly = frozenset()
         self.plans = fastrpc._plan(self.params, [])
 
     def __call__(self, *args, process: int = 0):
@@ -2019,23 +2129,50 @@ def _lower(func, target, configs: dict) -> tuple[str, str]:
             source = entry["source"]
             if entry.get("source_digest") == hashlib.sha256(source.encode()).hexdigest():
                 source = _GeneratedSource(source)
+                source.readonly = frozenset(entry["readonly"])
             return entry["name"], source
     with tvm.target.Target(target), tvm.transform.PassContext(opt_level=3, config=configs):
         art = tilelang.lower(func, target=target, enable_host_codegen=False, enable_device_compile=False)
     source = _GeneratedSource(art.kernel_source)
-    name = str(single_device_kernel(art.device_mod).attrs["global_symbol"])
+    attrs = single_device_kernel(art.device_mod).attrs
+    source.readonly = frozenset(map(int, attrs.get("tl.readonly_param_indices", ())))
+    name = str(attrs["global_symbol"])
     if path is not None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{uuid.uuid4().hex}.tmp"
         staging = open(tmp, "x")  # noqa: SIM115
         try:
             with staging as f:
-                json.dump({"name": name, "source": source, "source_digest": hashlib.sha256(source.encode()).hexdigest()}, f)
+                json.dump(
+                    {
+                        "name": name,
+                        "source": source,
+                        "readonly": sorted(source.readonly),
+                        "source_digest": hashlib.sha256(source.encode()).hexdigest(),
+                    },
+                    f,
+                )
             os.replace(tmp, path)
         except BaseException:
             os.unlink(tmp)
             raise
     return name, source
+
+
+def _dma_only_indices(func):
+    from tilelang import tvm
+
+    # Codegen has checked these declarations. Keep their parameter
+    # indices even on a cache hit. Handwritten sources have no proof.
+    declared = set()
+
+    def collect_dma(node):
+        if isinstance(node, tvm.tirx.SBlock) and "tl.hexagon_dma_only" in node.annotations:
+            declared.update(node.annotations["tl.hexagon_dma_only"])
+        return isinstance(node, tvm.tirx.Stmt)
+
+    tvm.tirx.stmt_functor.pre_order_visit(func.body, collect_dma)
+    return frozenset(i for i, p in enumerate(func.params) if p in func.buffer_map and func.buffer_map[p].data in declared)
 
 
 def lower_kernels(kernels, target="hexagon") -> list[tuple[str, str, list, list]]:
@@ -2073,6 +2210,8 @@ def lower_kernels(kernels, target="hexagon") -> list[tuple[str, str, list, list]
         if imports_c:
             configs["tl.hexagon_disable_dma_load_only"] = True
         name, source = _lower(func, target, configs)
+        if isinstance(source, _GeneratedSource):
+            source.dma_only_indices = _dma_only_indices(func)
         out = list(out_idx) if isinstance(out_idx, (list, tuple)) else ([] if out_idx is None else [out_idx])
         lowered.append((name, source, extrac_params(func), out))
     return lowered
@@ -2389,6 +2528,13 @@ class Session:
         self._recycle_iova = iova.needs_recycling(self._dsp_arch)
         self._artifacts = build_cmake_fastrpc(project, iface, sdk=sdk, dsp_arch=dsp_arch, verbose=verbose)
         self.kernels = [SessionKernel(self, i, name, params, out) for i, (name, _, params, out) in enumerate(lowered)]
+        from .config import hlos
+
+        self._hlos = hlos()
+        for kernel, (_, source, _, _) in zip(self.kernels, lowered):
+            kernel._dma_only = getattr(source, "dma_only_indices", frozenset())
+            if isinstance(source, _GeneratedSource):
+                kernel._readonly = getattr(source, "readonly", frozenset())
         self._connect(serial, ready_timeout)
 
     def _connect(self, serial: str | None, ready_timeout: float) -> None:
@@ -2773,6 +2919,18 @@ class Session:
         return records, groups, depths
 
     @dataclass(frozen=True)
+    class ListGroup:
+        """Fuse this many adjacent joined pairs, including the marked one.
+
+        work_ms bounds the combined work on the critical path. timeout_ms
+        bounds cumulative waiting on either lane, including delayed launch.
+        """
+
+        count: int
+        work_ms: int
+        timeout_ms: int
+
+    @dataclass(frozen=True)
     class Independent:
         """Two nonempty lists of triples on distinct cDSPs.
 
@@ -2784,6 +2942,7 @@ class Session:
         left: Sequence
         right: Sequence
         join: bool = True
+        group: Session.ListGroup | None = None
 
     @dataclass(frozen=True)
     class Publish:
@@ -2836,6 +2995,53 @@ class Session:
             wire += _stage_schedule(process, local, 1, self.streamed_budget)
         return wire, size, tuple(groups)
 
+    def _list_group(self, items, group, limit):
+        if self._dsp_arch != "v73" or self._hlos != "linux":
+            raise ValueError("grouped lists require Linux v73")
+        if not isinstance(group, Session.ListGroup) or any(type(x) is not int for x in (group.count, group.work_ms, group.timeout_ms)):
+            raise ValueError("expected a ListGroup with integer count and budgets")
+        if not 2 <= group.count <= min(_MAX_LISTS, len(items)) or not 1 <= group.timeout_ms <= _MAX_WAIT_MS:
+            raise ValueError(f"need 2 to {_MAX_LISTS} complete lists and a timeout of 1 to {_MAX_WAIT_MS} ms")
+        if not 1 <= group.work_ms <= _MAX_WORK_MS:
+            raise ValueError(f"group work must be between 1 and {_MAX_WORK_MS} ms")
+        if group.work_ms + group.timeout_ms > limit:
+            raise ValueError("group work plus timeout exceeds the call limit")
+        # Compare whole bound views, including line padding. Only proven
+        # read-only arguments may share cached lines between these lanes.
+        lines = {}
+        words = [1, 1]
+        pair = None
+        for j, item in enumerate(items[: group.count]):
+            if not isinstance(item, Session.Independent) or not item.join or (j and item.group is not None):
+                raise ValueError("a group needs consecutive joined Independent pairs")
+            if not item.left or not item.right:
+                raise ValueError("empty grouped list")
+            current = (item.left[0][1], item.right[0][1])
+            if pair and current != pair:
+                raise ValueError("a group needs the same ordered processes")
+            pair = current
+            for lane, ops in enumerate((item.left, item.right)):
+                words[lane] += 2
+                for kernel, _, args in ops:
+                    words[lane] += 3 + 3 * len(args)
+                    if words[lane] > _MAX_SCHEDULE_WORDS:
+                        raise ValueError("grouped schedule exceeds 1 MiB per process")
+                    for i, arg in enumerate(args):
+                        if not isinstance(arg, DeviceBuffer):
+                            continue
+                        start = arg.offset
+                        end = start + ((arg.nbytes + _ALIGN - 1) // _ALIGN) * _ALIGN
+                        read = i in kernel._readonly and i not in kernel.out_idx and i not in kernel._writable
+                        dma = i in kernel._dma_only
+                        for lo, hi, other, readonly, other_dma in lines.get((arg.id, 1 - lane), ()):
+                            if start >= hi or lo >= end or (read and readonly):
+                                continue
+                            if not (dma and other_dma):
+                                raise ValueError(f"grouped lists need publication for cached buffer {arg.id}")
+                            if other == j:
+                                raise ValueError(f"grouped list {j} overlaps peer DMA buffer {arg.id}")
+                        lines.setdefault((arg.id, lane), []).append((start, end, j, read, dma))
+
     def _batch_request(self, items, call_limit_ms, control, used=None):
         if not 1 <= len(items) <= _MAX_BATCH_ITEMS:
             raise ValueError(f"a pipeline batch needs 1 to {_MAX_BATCH_ITEMS} items")
@@ -2846,7 +3052,15 @@ class Session:
         processes = set()
         required = 0
         pending = None
-        for item in items:
+        groups = []
+        for index, item in enumerate(items):
+            if isinstance(item, Session.Independent) and item.group is not None:
+                if pending:
+                    raise ValueError("a continuation cannot enter a list group")
+                group = item.group
+                self._list_group(items[index:], group, call_limit_ms)
+                groups.append(len(wire) + 16)
+                wire += struct.pack("<5I", _BATCH_GROUP, group.count, group.work_ms, group.timeout_ms, 0)
             data, size, mapped = self._batch_item(item, used)
             pair = mapped if isinstance(item, Session.Independent) else None
             if pending is not None and pair != pending:
@@ -2861,6 +3075,15 @@ class Session:
                 raise ValueError("pipeline batch exceeds 4 MiB")
         if pending is not None:
             raise ValueError("the last Independent must join")
+        if groups:
+            # No kernel or host view ever receives this page. Reuse it
+            # across serialized calls, including captured batch programs.
+            if getattr(self, "_list_page", None) is None:
+                self._list_page = self.buffer(4096)
+            for offset in groups:
+                struct.pack_into("<I", wire, offset, self._list_page.id)
+            if used is not None:
+                used.add(self._list_page.id)
         temporary = None
         if control is not None:
             if not required:
@@ -2890,6 +3113,11 @@ class Session:
         Only resident buffers and direct scalars are supported. Independent
         lists have no intermediate turns or cache handoffs. Keep writers on
         disjoint cache lines and publish cached results before changing readers.
+
+        On Linux v73, set group=Session.ListGroup(count, work_ms, timeout_ms)
+        on the first of consecutive joined pairs to share a single call per
+        lane. One item time is still returned for each pair. The limit covers
+        the whole group. Use separate views for simultaneously live packets.
 
         Supply a reusable control buffer for gangs, or one is allocated for
         this batch. For Independent items with ``join=False``, each side has

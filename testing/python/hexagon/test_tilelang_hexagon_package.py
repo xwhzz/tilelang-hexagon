@@ -987,3 +987,93 @@ def test_a_real_skel_is_packaged_offline(no_device, monkeypatch, tmp_path):
     assert p.manifest["target"]["arch"] == ARCH and p.manifest["target"]["workers"] == [{"v73": 4, "v79": 6}[ARCH]]
     assert p.manifest["target"]["recycle_iova"] == (ARCH == "v73" and os.environ.get("TILELANG_HEXAGON_HLOS") == "linux")
     assert p.programs["advance"].encode(first=2, steps=3)
+
+
+def test_grouped_batch_wire_and_times(fake_build, monkeypatch, tmp_path):
+    def steps(s, x):
+        left = [(s.kernels[0], 0, (x.at(0, 128), 1))]
+        right = [(s.kernels[0], 1, (x.at(128), 2))]
+        return [s.Independent(left * 2, right, group=s.ListGroup(2, 10, 8)), s.Independent(left, right)]
+
+    with _open_offline((3, 4), True, monkeypatch) as s:
+        items = steps(s, s.buffer(256))
+        p = s.program("both", lambda: s.pipeline_batch(items, call_limit_ms=18))
+        assert s.setup[-1]["size"] == 4096
+        wire = p.encode()
+        assert struct.unpack_from("<5I", wire, 13) == (session._BATCH_GROUP, 2, 10, 8, 1)
+        s.write_package(tmp_path / "pkg")
+    assert load_package(tmp_path / "pkg").programs["both"].encode() == wire
+    live = _live_session((3, 4), True)
+    live._dsp_arch, live._hlos = "v73", "linux"
+    items = steps(live, _live_buffer(live, 256))
+    live._sock.replies.extend([struct.pack("<i", 1), struct.pack("<5q", 0, 0, 320, 110, 200)])
+    result = live.pipeline_batch(items, call_limit_ms=18)
+    assert result.item_ns == (110, 200) and result.board_wall_ns == 320
+    assert ("send", wire) in live._sock.log
+    live._sock.replies.append(struct.pack("<5q", session._TURN_TIMEOUT, 2, 130, 10, 120))
+    with pytest.raises(TimeoutError, match="item 1"):
+        live.pipeline_batch(items, call_limit_ms=18)
+    assert live._closed
+
+
+def test_grouped_batch_requires_visibility_and_budget(fake_build, monkeypatch):
+    with _open_offline((3, 4), True, monkeypatch) as s:
+        a, b, c = (s.buffer(128) for _ in range(3))
+        k = s.kernels[0]
+
+        def pair(x, y, group=None, join=True):
+            return s.Independent([(k, 0, [x, 0])], [(k, 1, [y, 0])], join=join, group=group)
+
+        g = s.ListGroup(2, 12, 8)
+        first = pair(a, b, g)
+        # A larger ARM deadline includes dispatch and drain without
+        # increasing either the declared work cap or the peer timeout.
+        s.pipeline_batch([pair(a, b, s.ListGroup(2, 24, 12)), pair(a, b)], call_limit_ms=40)
+        for bad in (s.ListGroup(2, 25, 1), s.ListGroup(2, 16, 13)):
+            with pytest.raises(ValueError):
+                s.pipeline_batch([pair(a, b, bad), pair(a, b)], call_limit_ms=40)
+        for bad in (
+            s.ListGroup(3, 1, 1),
+            s.ListGroup(1, 1, 1),
+            s.ListGroup(2, 13, 8),
+            s.ListGroup(2, 1, 13),
+            s.ListGroup(2, True, 1),
+            s.ListGroup(2, 1, 0),
+        ):
+            with pytest.raises(ValueError):
+                s.pipeline_batch([pair(a, b, bad), pair(a, b)], call_limit_ms=20)
+        for other in (s.Publish(a), pair(a, b, g), pair(a, b, join=False)):
+            with pytest.raises(ValueError):
+                s.pipeline_batch([first, other], call_limit_ms=20)
+        with pytest.raises(ValueError, match="publication"):
+            s.pipeline_batch([first, pair(c, a)], call_limit_ms=20)
+        k._dma_only = frozenset([0])
+        with pytest.raises(ValueError, match="overlaps"):
+            s.pipeline_batch([first, pair(c, c)], call_limit_ms=20)
+        s.pipeline_batch([first, pair(c, a)], call_limit_ms=20)
+        k._dma_only = frozenset()
+        k._readonly = frozenset([0])
+        s.pipeline_batch([first, pair(a, a)], call_limit_ms=20)
+    with _open_offline((3, 4), monkeypatch=monkeypatch) as phone, pytest.raises(ValueError, match="Linux v73"):
+        phone.pipeline_batch([phone.Independent([], [], group=g)] * 2, call_limit_ms=20)
+
+
+def test_grouped_exchange_uses_lowered_access(fake_build, monkeypatch):
+    from session_test_utils import N, dma_step
+
+    monkeypatch.setenv("TILELANG_HEXAGON_HLOS", "linux")
+    [(name, source, params, out)] = session.lower_kernels([(dma_step, [1])])
+    # An edited source string cannot carry proof of DMA-only access.
+    for code in (source, str(source)):
+        with OfflineSession.of_lowered([(name, code, params, out)], dsp_arch="v73", processes=2, domains=[3, 4]) as s:
+            x, y, a, b = [s.buffer(4 * N) for _ in range(4)]
+            k = s.kernels[0]
+            send = s.Independent([(k, 0, [x, a])], [(k, 1, [y, b])], group=s.ListGroup(2, 10, 8))
+            receive = s.Independent([(k, 0, [b, x])], [(k, 1, [a, y])])
+            if code is source:
+                s.pipeline_batch([send, receive], call_limit_ms=18)
+                with pytest.raises(ValueError, match="overlaps"):
+                    s.pipeline_batch([send, s.Independent([(k, 0, [a, x])], [(k, 1, [x, y])])], call_limit_ms=18)
+            else:
+                with pytest.raises(ValueError, match="publication"):
+                    s.pipeline_batch([send, receive], call_limit_ms=18)

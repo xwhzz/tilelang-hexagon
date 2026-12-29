@@ -95,7 +95,8 @@ enum {
   pair_words,
   mark,
   join,
-  tail
+  tail,
+  grouped
 };
 static int action, ran[2][3];
 
@@ -110,6 +111,13 @@ static int tl_session_dispatch_run(int kernel, void **args) {
   assert(active[d].fetch_add(1) == 0); // two PDs on one DSP must never overlap
   int status = 0;
   switch (kernel) {
+  case grouped:
+    assert(progress[d]++ == k);
+    if (k == 1 && d && failure == "delay")
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (k == 1 && d && failure == "middle")
+      status = 0x1003;
+    break;
   case toggle:
     assert(ran[process][0]++ == k);
     tl_gang::publish(state, k % 2 ? -3 : 0);
@@ -526,7 +534,37 @@ static void check_waiters() {
   }
 }
 
+static void check_lists() {
+  auto run = [](unsigned rank, int timeout) {
+    domain = rank;
+    std::vector<int32_t> plan{timeout};
+    for (int i = 0; i < 3; ++i)
+      plan.insert(plan.end(), {6, 1, 0, grouped, 1, TL_SCALAR, i, 0});
+    return tl_lists::run(plan.data(), plan.size(), 3, 99, 4096, rank);
+  };
+  reset();
+  sleeping = false;
+  assert(run(0, 1) == TL_STAGE_TIMEOUT && sleeping && progress[0] == 1);
+  assert(run(1, 1) == TL_STAGE_GAVE_UP && !progress[1]);
+  for (auto mode : {"delay", "middle", ""}) {
+    reset();
+    failure = mode;
+    sleeping = false;
+    int left;
+    std::thread peer([&] { left = run(0, 8); });
+    int right = run(1, 8);
+    peer.join();
+    if (failure == "middle") {
+      assert(right == 0x1003 && left == TL_STAGE_GAVE_UP);
+      assert(progress[1] == 2 && progress[0] <= 2);
+    } else {
+      assert(!left && !right && progress[0] == 3 && progress[1] == 3);
+    }
+  }
+}
+
 int main() {
+  check_lists();
   assert(tl_gang::line(dynamic_page, 1) ==
          dynamic_page + TEST_LINE_BYTES / sizeof(uint32_t));
   assert(tl_sched_stop() != 0);

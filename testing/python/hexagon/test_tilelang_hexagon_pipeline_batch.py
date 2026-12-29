@@ -46,3 +46,29 @@ def test_two_lists_and_cached_handoff(split):
             np.testing.assert_array_equal(np.frombuffer(a.read(), np.int32), 4 * (values + 7) + 19)
             np.testing.assert_array_equal(np.frombuffer(b.read(), np.int32), 8 * (values + i) + 17)
             print("batch ns", result.board_wall_ns, *result.item_ns)
+
+
+@pytest.mark.skipif(
+    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("HEXAGON_DSP_ARCH") != "v73" or hlos() != "linux",
+    reason="requires an authorized dual-cDSP Linux board",
+)
+def test_joined_pairs_one_call_per_lane():
+    from session_test_utils import N, dma_step
+
+    with Session([(dma_step, [1])], processes=2, domains=[3, 4]) as s:
+        x, y, a, b = (s.buffer(4 * N) for _ in range(4))
+        k = s.kernels[0]
+        steps = [
+            s.Independent([(k, 0, [x, a])], [(k, 1, [y, b])], group=s.ListGroup(3, 8, 8)),
+            s.Independent([(k, 0, [b, x])], [(k, 1, [a, y])]),
+            s.Independent([(k, 0, [x, a])], [(k, 1, [y, b])]),
+        ]
+        for i in range(8):
+            v = np.arange(N, dtype=np.float32) + i
+            x.write(v)
+            y.write(-v)
+            result = s.pipeline_batch(steps, call_limit_ms=16)
+            assert len(result.item_ns) == 3 and min(result.item_ns) > 0
+            assert sum(result.item_ns) <= result.board_wall_ns
+            np.testing.assert_array_equal(np.frombuffer(a.read(), np.float32), 3 - v)
+            np.testing.assert_array_equal(np.frombuffer(b.read(), np.float32), 3 + v)
