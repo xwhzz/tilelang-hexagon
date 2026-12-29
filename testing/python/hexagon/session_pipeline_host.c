@@ -30,7 +30,7 @@ static struct {
   void *ptr;
   int fd;
   unsigned procs, held;
-  int recycle, streamed;
+  int recycle, streamed, dma_only;
   uint64_t size;
 } g_buffers[MAX_BUFFERS];
 // Legacy resident pipelines must never enter the IOVA service.

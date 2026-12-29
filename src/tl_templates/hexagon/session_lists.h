@@ -6,7 +6,7 @@ namespace tl_lists {
 using namespace tl_gang;
 using tl_gang::page;
 
-// ARM clears the uncached private page before each launch. Line 1 is
+// ARM clears and cleans the private page before each launch. Line 1 is
 // abort. Each lane owns one fresh line per list. Publish the status last,
 // after the three timestamps. QTimer differences fit in signed 32 bits.
 static inline page record(page control, unsigned list, unsigned rank) {

@@ -42,7 +42,7 @@ enum {
 };
 
 struct buffer {
-  int live, streamed;
+  int live, streamed, dma_only;
   int64_t size, generation;
 };
 
@@ -871,12 +871,14 @@ static int check_alloc(tl_session *s, struct place at, const tl_json *record,
                        struct step *step) {
   uint8_t request[14];
   int64_t size, id, generation;
-  int streamed, writable;
+  int streamed, writable, dma_only = 0;
   if (get_integer(s, at, record, "id", 0, TL_WIRE_MAX_BUFFERS - 1, &id) ||
       get_integer(s, at, record, "size", 1, INT32_MAX, &size) ||
       get_integer(s, at, record, "generation", 1, INT64_MAX, &generation) ||
       get_boolean(s, at, record, "streamed", &streamed) ||
-      get_boolean(s, at, record, "writable", &writable))
+      get_boolean(s, at, record, "writable", &writable) ||
+      (tl_json_get(record, "dma_only") &&
+       get_boolean(s, at, record, "dma_only", &dma_only)))
     return TL_SESSION_FAILED;
   const tl_json *processes = tl_json_get(record, "processes");
   uint32_t mask = 0;
@@ -891,8 +893,13 @@ static int check_alloc(tl_session *s, struct place at, const tl_json *record,
   struct buffer *buffer = &s->buffers[id];
   if (buffer->live || generation != buffer->generation + 1)
     return bad(s, at, "reuses a buffer id out of order");
-  *buffer = (struct buffer){1, streamed, size, generation};
-  request[0] = !streamed         ? TL_WIRE_OP_ALLOC
+  if (dma_only &&
+      (streamed || writable || size % 128 || strcmp(TL_WIRE_ARCH, "v73") ||
+       strcmp(TL_WIRE_HLOS, "linux")))
+    return bad(s, at, "invalid dma_only allocation");
+  *buffer = (struct buffer){1, streamed, dma_only, size, generation};
+  request[0] = dma_only          ? TL_WIRE_OP_DMA_ALLOC
+               : !streamed       ? TL_WIRE_OP_ALLOC
                : s->recycle_iova ? TL_WIRE_OP_IOVA_STREAM
                                  : TL_WIRE_OP_STREAM;
   uint64_t bytes = (uint64_t)size;
@@ -1074,8 +1081,8 @@ static int replay_step(tl_session *s, const char *what,
                   step->file->path);
     return 0;
   }
-  if (op == TL_WIRE_OP_ALLOC || op == TL_WIRE_OP_STREAM ||
-      op == TL_WIRE_OP_IOVA_STREAM) {
+  if (op == TL_WIRE_OP_ALLOC || op == TL_WIRE_OP_DMA_ALLOC ||
+      op == TL_WIRE_OP_STREAM || op == TL_WIRE_OP_IOVA_STREAM) {
     int32_t id;
     if (receive(s, &id, sizeof(id)))
       return TL_SESSION_BROKEN;
@@ -1328,6 +1335,19 @@ static int read_views(tl_session *s) {
     if (!s->buffers[id].live || offset > s->buffers[id].size ||
         size > s->buffers[id].size - offset)
       return bad(s, at, "is outside an allocated buffer");
+    int dma_only = 0;
+    if (tl_json_get(v, "dma_only") &&
+        get_boolean(s, at, v, "dma_only", &dma_only))
+      return TL_SESSION_FAILED;
+    if (dma_only != s->buffers[id].dma_only)
+      return bad(s, at, "view dma_only differs from its allocation");
+    if (dma_only) {
+      if (offset || size != s->buffers[id].size)
+        return bad(s, at, "a dma_only view must cover its entire allocation");
+      for (size_t i = 0; i < s->view_count; ++i)
+        if (s->views[i].buffer == id)
+          return bad(s, at, "dma_only views cannot share an allocation");
+    }
     view->buffer = (int)id;
     view->offset = (uint64_t)offset;
     view->size = (uint64_t)size;

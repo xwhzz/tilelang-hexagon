@@ -565,7 +565,7 @@ retrieve from the cache.
   context keeps its VTCM address across runs but may lose the contents.
   Within a run, a cooperative kernel can yield the context at a checkpoint
   on a pending release request, then reacquire it and restore its VTCM.
-- **Resident buffers.** A resident `DeviceBuffer` is CPU-uncached rpcmem,
+- **Resident buffers.** By default a resident `DeviceBuffer` is CPU-uncached rpcmem,
   mapped once in each named process (`fastrpc_mmap` with `FASTRPC_MAP_FD`).
   Kernels reach it by fd (`HAP_mmap_get`, resolved once). The host can write
   a buffer or have the agent load a byte range from a device file (512 MB
@@ -646,6 +646,32 @@ local schedule is limited to 1 MiB per process. Use DMA for data passed
 between PDs. Mark payloads accessed only by DMA with `T.annotate_dma_only`
 and finish the writes before handoff. Ordering the kernels alone does
 not make ordinary cached accesses coherent.
+
+On AArch64 Linux v73, a dedicated resident allocation can also skip the
+DSP cache RPCs on host reads and writes. Give the same declaration when
+exporting it as a named view in an offline Session.
+
+```python
+pixels = s.buffer(64 * 1024, dma_only=True)
+# For an OfflineSession that exposes this allocation to a native client
+s.view("pixels", pixels, dma_only=True)
+```
+
+Every DSP parameter that receives this allocation needs a compiler-checked
+`T.annotate_dma_only` declaration. Finish the DMA before handing the data
+to another process or the host. A buffer or a slice passed to a kernel
+must start and end on 128-byte boundaries. A named view owns the entire
+allocation exclusively. A second view, a different flag on the view,
+streaming, a control buffer, a pipeline word and `Publish` are all rejected.
+
+The agent uses cached ARM memory for this allocation. It cleans and
+invalidates ARM data lines to the point of coherency and completes the
+maintenance with a barrier after writes and before reads. Partial writes
+first acquire the previous contents of the affected lines. A native fill
+or write releases its borrowed bytes before the next request executes.
+The live Session and the embedded client both serialize host and DSP
+access. On v79 keep the default synchronization. An explicit request for
+`dma_only=True` there fails at allocation.
 
 For strict turns, the global turn number is
 `step * stage_count + stage_index`. A single resident stage skips the
@@ -1035,9 +1061,10 @@ result = s.pipeline_batch(
 ```
 
 Mark only the first pair. Use 2 to 15 joined pairs on the same ordered
-processes. The Session reserves a private 4 KiB CPU-uncached page for
-arrivals and timings, reused across serialized calls. Both lanes finish each list and
-drain its DMA before either starts the next. A short spin is followed by
+processes. The Session reserves a private 4 KiB page for arrivals and
+timings, reused across serialized calls. The ARM synchronizes the page
+before dispatch, on abort and before reading the results. Both lanes
+finish each list and drain its DMA before either starts the next. A short spin is followed by
 sleeping polls. Either a kernel failure or a missing peer stops the group.
 The error identifies the zero-based **batch item**, including inside a
 group. A timeout retires the Session. A kernel already running on the

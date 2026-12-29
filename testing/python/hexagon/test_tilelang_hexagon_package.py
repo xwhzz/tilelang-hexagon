@@ -989,6 +989,74 @@ def test_a_real_skel_is_packaged_offline(no_device, monkeypatch, tmp_path):
     assert p.programs["advance"].encode(first=2, steps=3)
 
 
+def test_dma_only_contract(fake_build, monkeypatch):
+    with _open_offline() as phone, pytest.raises(ValueError, match="Linux v73"):
+        phone.buffer(256, dma_only=True)
+    with _open_offline((3, 4), True, monkeypatch) as s:
+        with pytest.raises(ValueError, match="128-byte"):
+            s.buffer(129, dma_only=True)
+        with pytest.raises(ValueError, match="resident"):
+            s.buffer(128, streamed=True, dma_only=True)
+        a = s.buffer(256, dma_only=True)
+        assert s.setup[-1]["dma_only"] and a.at(128).dma_only
+        request = s._allocation_request
+        with pytest.raises(ValueError, match="128-byte"):
+            a.at(0, 129)
+        with pytest.raises(ValueError, match="128-byte"):
+            a.at(1, 128)
+        with pytest.raises(ValueError, match="Publish"):
+            s.pipeline_batch([s.Publish(a)], call_limit_ms=25)
+        with pytest.raises(ValueError, match="annotate_dma_only"):
+            s.pipeline_batch([[(s.kernels[0], 0, [a, 0])]], call_limit_ms=25)
+        with pytest.raises(ValueError, match="entire allocation"):
+            s.view("part", a.at(128), dma_only=True)
+        with pytest.raises(ValueError, match="must match"):
+            s.view("cached", a)
+        s.view("all", a, dma_only=True)
+        with pytest.raises(ValueError, match="exclusively"):
+            s.view("alias", a, dma_only=True)
+        b = s.buffer(256)
+        assert "dma_only" not in s.setup[-1]
+        s.view("ordinary", b)
+        with pytest.raises(ValueError, match="must match"):
+            s.view("overlap", b, dma_only=True)
+    live = _live_session((3, 4), True)
+    live._dsp_arch, live._hlos = "v73", "linux"
+    buf = _live_buffer(live, 256, dma_only=True)
+    assert live._sock.log[0] == ("send", request)
+    assert request == struct.pack("<BQI", session._OP_DMA_ALLOC, 256, 3)
+    with pytest.raises(ValueError, match="annotate_dma_only"):
+        live.kernels[0](buf, 0)
+    with pytest.raises(ValueError, match="Publish"):
+        live.pipeline_batch([live.Publish(buf)], call_limit_ms=25)
+    live.close()
+
+
+def test_dma_only_survives_lowering_and_export(fake_build, monkeypatch, tmp_path):
+    from tilelang.hexagon import language as T
+
+    @T.prim_func
+    def transfer(x: T.Tensor((256,), "uint8"), y: T.Tensor((256,), "uint8")):
+        with T.Kernel(2, num_workers=2) as w:
+            T.annotate_dma_only(x, y)
+            tile = T.alloc_shared((128,), "uint8")
+            T.dma_copy(x[w * 128 : w * 128 + 128], tile)
+            T.dma_wait(0)
+            T.dma_copy(tile, y[w * 128 : w * 128 + 128])
+            T.dma_wait(0)
+
+    monkeypatch.setenv("TILELANG_HEXAGON_HLOS", "linux")
+    lowered = session.lower_kernels([(transfer, [1])])
+    with OfflineSession.of_lowered(lowered, dsp_arch="v73") as s:
+        a, b = (s.buffer(256, dma_only=True) for _ in range(2))
+        s.view("in", a, dma_only=True)
+        s.view("out", b, dma_only=True)
+        s.program("copy", lambda: s.pipeline_batch([[(s.kernels[0], 0, [a, b])]], call_limit_ms=25))
+        s.write_package(tmp_path / "pkg")
+        manifest = json.loads((tmp_path / "pkg" / package.MANIFEST).read_text())
+        assert all(view["dma_only"] for view in manifest["views"])
+
+
 def test_grouped_batch_wire_and_times(fake_build, monkeypatch, tmp_path):
     def steps(s, x):
         left = [(s.kernels[0], 0, (x.at(0, 128), 1))]
@@ -998,7 +1066,7 @@ def test_grouped_batch_wire_and_times(fake_build, monkeypatch, tmp_path):
     with _open_offline((3, 4), True, monkeypatch) as s:
         items = steps(s, s.buffer(256))
         p = s.program("both", lambda: s.pipeline_batch(items, call_limit_ms=18))
-        assert s.setup[-1]["size"] == 4096
+        assert s.setup[-1]["size"] == 4096 and s.setup[-1]["dma_only"]
         wire = p.encode()
         assert struct.unpack_from("<5I", wire, 13) == (session._BATCH_GROUP, 2, 10, 8, 1)
         s.write_package(tmp_path / "pkg")

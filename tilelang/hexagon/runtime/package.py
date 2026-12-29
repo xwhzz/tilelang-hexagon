@@ -340,8 +340,10 @@ class OfflineSession(Session):
         # The agent's rule.
         return next((i for i in range(session._MAX_BUFFERS) if i not in self._allocations), -1)
 
-    def buffer(self, nbytes: int, processes=None, *, streamed: bool = False, writable: bool = False) -> DeviceBuffer:
-        buf = super().buffer(nbytes, processes, streamed=streamed, writable=writable)
+    def buffer(
+        self, nbytes: int, processes=None, *, streamed: bool = False, writable: bool = False, dma_only: bool = False
+    ) -> DeviceBuffer:
+        buf = super().buffer(nbytes, processes, streamed=streamed, writable=writable, dma_only=dma_only)
         self._record(
             "alloc",
             self._allocation_request,
@@ -351,6 +353,7 @@ class OfflineSession(Session):
             processes=list(buf.processes),
             streamed=streamed,
             writable=writable,
+            **({"dma_only": True} if dma_only else {}),
         )
         return buf
 
@@ -569,14 +572,20 @@ class OfflineSession(Session):
             self._pinned.setdefault(bid, f"program {name!r}")
         return program
 
-    def view(self, name: str, buffer: DeviceBuffer) -> None:
+    def view(self, name: str, buffer: DeviceBuffer, *, dma_only: bool = False) -> None:
         """Name the bytes of ``buffer`` that the package's user reads or writes."""
         if not isinstance(name, str) or not name or name in self._views:
             raise ValueError(f"a view needs a name of its own, not {name!r}")
         if buffer.session is not self:
             raise ValueError("a view's buffer must belong to this session")
-        buffer._live_allocation()
+        allocation = buffer._live_allocation()
+        if dma_only is not allocation.dma_only:
+            raise ValueError("view dma_only must match its allocation")
+        if dma_only and (buffer.nbytes != allocation.nbytes or any(v["buffer"] == buffer.id for v in self._views.values())):
+            raise ValueError("a dma_only view must own its entire allocation exclusively")
         self._views[name] = {"name": name, "buffer": buffer.id, "offset": buffer.offset, "size": buffer.nbytes}
+        if dma_only:
+            self._views[name]["dma_only"] = True
         self._pinned.setdefault(buffer.id, f"view {name!r}")
 
     def write_package(
