@@ -1030,6 +1030,9 @@ def pipeline_agent(tmp_path_factory):
         ],
     )
     launch = agent[agent.index("struct launch_gate {") : agent.index("static int sync_buffer(")]
+    # The caller and deadline checks use the sequence clock, defined later in the agent.
+    start = agent.index("static int64_t tl_seq_now(void) {")
+    launch += agent[start : agent.index("static int tl_seq_u32(", start)]
     metadata = agent[agent.index("#define TL_SEQ_KERNELS") : agent.index("struct tl_seq_op {")]
     groups = agent[agent.index("struct stage_reader {") : agent.index("struct batch_item {")]
     start = agent.index(f"  if (op == {session._OP_PIPELINE}) {{")

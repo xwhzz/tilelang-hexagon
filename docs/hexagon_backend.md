@@ -971,9 +971,9 @@ a driver mapping will succeed. On this BSP releasing 512 MiB took about
 
 Use `s.pipeline_batch(items, call_limit_ms=40)` to submit several short
 resident pipelines in one request. The agent validates all items first,
-executes them in order and joins every participant before starting the
-next item. For example, on a Session with `domains=[3, 4]` and kernels
-taking resident buffers, two branches can have different lengths.
+then by default joins every participant before starting the next item.
+On a Session with `domains=[3, 4]` and kernels taking resident buffers,
+two branches can have different lengths.
 
 ```python
 first, second, other, combine = s.kernels[:4]
@@ -1006,6 +1006,15 @@ mappings, then invalidates those lines on all processes before proceeding.
 This includes any cache lines partly covered by the view. Follow the usual
 DMA-only rules for uncached handoffs.
 
+For longer independent branches, split each side into bounded RPCs.
+With `join=False`, each caller can start its next list as soon as its own
+RPC returns. The next item must be another `Independent` with the same
+ordered processes. Keep the two branches independent until an item with
+`join=True` (the default). For example, submit
+`[s.Independent(a0, b0, join=False), s.Independent(a1, b1)]`. This allows
+`a1` to overlap `b0` or `b1` to overlap `a0`. A faster branch may have
+started later calls by the time a failure on the other branch is known.
+
 A batch has at most 256 items and 4 MiB of encoded payload. Each local
 schedule retains the pipeline's 1 MiB limit. Use resident buffers and
 direct scalars. `s.STEP` has the value zero before its optional offset.
@@ -1014,14 +1023,17 @@ Use `pipeline` for streamed mappings, rings, guards and dynamic events.
 `PipelineBatchResult.item_ns` contains one ARM monotonic interval per
 item, including setup and join. `board_wall_ns` spans the start of the
 first item to the end of the last, including cache work and dispatch gaps.
-Both exclude transport, request validation and the reply.
+Both exclude transport, request validation and the reply. At a skipped
+join the boundary is the later completion time for that prefix of the
+two lists. The last interval includes the actual join. Each caller also
+has its own deadline for each RPC.
 
 Choose a positive integer `call_limit_ms` for each complete item. The
 agent watches each pipeline launch and checks elapsed time after each
 item, including cache operations. This does not preempt a running kernel
 or driver. Split work to fit the device budget in advance. On failure the
-agent skips all later items. It drains the peer even if the other list
-failed. A kernel error with a complete reply leaves the Session usable,
+agent skips later items after the join. It drains the peer even if the
+other list failed. A kernel error with a complete reply leaves the Session usable,
 but both sides may already have written data. There is no rollback or
 automatic replay. On a deadline, RPC failure, cache failure or lost reply,
 the Session is retired. The same cleanup rule as for ordinary pipelines

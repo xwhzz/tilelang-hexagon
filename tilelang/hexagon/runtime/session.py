@@ -101,7 +101,7 @@ _OP_CANCEL = 19  # one-way, also accepted after a dynamic call
 _OP_BATCH = 20  # static grouped pipelines and cache publication
 _OP_FILL, _OP_INSPECT = 21, 22  # in-process client only
 _MAX_BATCH_ITEMS, _MAX_BATCH_BYTES = 256, 4 << 20
-_BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH = range(4)
+_BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH, _BATCH_CONTINUE = range(5)
 _BATCH_STAGE_HEADER = struct.Struct("<6I")
 _ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
 _RECYCLE_IOVA = 16  # grouped RPC flag
@@ -759,6 +759,7 @@ struct launch_gate {{
   pthread_cond_t done;
   int remaining, count, iova_error, expired, cli, disconnected;
   struct timespec start;
+  int failed;  // stop dispatching independent calls after a sibling fails
 }};
 
 // The driver kept a call or a thread. Never free a schedule or a buffer
@@ -787,6 +788,10 @@ struct stage {{
   uint8_t* control;  // explicit resident page for gang and ring schedules
   uint32_t* schedule_page;  // on the first caller, shared with the service thread
   uint32_t budget, iova_budget;
+  // Only static, independent calls in a validated batch can be linked.
+  struct stage* next;
+  int64_t finished_ns;
+  int failed;
 }};
 #define TL_SINGLE_ABORT {_SchedulePage.SINGLE_ABORT * _ALIGN // 4}
 #define TL_CANCEL {_SchedulePage.CANCEL * _ALIGN // 4}
@@ -798,6 +803,11 @@ struct stage {{
 #define TL_OP_CANCEL {_OP_CANCEL}
 {iova.AGENT}
 {events.AGENT}
+static int64_t tl_seq_now(void);
+static int64_t launch_ns(struct launch_gate* gate) {{
+  return (int64_t)gate->start.tv_sec * 1000000000 + gate->start.tv_nsec;
+}}
+
 static void* run_stage(void* arg) {{
   struct stage* s = (struct stage*)arg;
   pthread_mutex_lock(&s->gate->mutex);
@@ -805,8 +815,24 @@ static void* run_stage(void* arg) {{
   pthread_mutex_unlock(&s->gate->mutex);
   if (!run) return 0;
   if (s->words) {{
-    s->result = {iface}_stages(g_handles[s->process], s->args, s->words, s->steps, s->stages,
-                                s->turn, s->budget, s->flags);
+    struct stage* part = s;
+    int64_t begin = s->next ? launch_ns(s->gate) : 0;
+    do {{
+      s->result = {iface}_stages(g_handles[part->process], part->args, part->words, part->steps,
+                                 part->stages, part->turn, part->budget, part->flags);
+      if (!s->next) break;
+      // Do not join the other caller here. Keep per-RPC deadlines, including
+      // launch overhead on the first part. The guard reads this under mutex.
+      int64_t end = tl_seq_now();
+      pthread_mutex_lock(&s->gate->mutex);
+      part->finished_ns = end;
+      if (!s->result && end - begin >= (int64_t)(s->deadline_ms - 6000) * 1000000)
+        s->result = {fastrpc.KERNEL_STATUS_BASE + _TURN_TIMEOUT:#x};
+      if (s->result) part->failed = s->gate->failed = 1;
+      part = s->gate->failed || s->gate->expired ? NULL : part->next;
+      pthread_mutex_unlock(&s->gate->mutex);
+      begin = end;
+    }} while (part);
   }} else {{
     s->result = {iface}_pipeline(g_handles[s->process], s->kernel, s->args, 3 * s->n, s->steps, s->index, s->stages, s->turn);
   }}
@@ -904,11 +930,32 @@ static int wait_callers(struct launch_gate* gate, struct timespec start, int ms)
 // pipeline reuse the agent's original FastRPC thread on every invocation.
 static void guard_callers(struct stage* st) {{
   struct launch_gate* gate = st->gate;
-  if (!wait_callers(gate, gate->start, st->deadline_ms - 6000)) return;
+  struct timespec start = gate->start;
+  int limit = st->deadline_ms - 6000;
+  while (wait_callers(gate, start, limit)) {{
+    if (!st->next) break;
+    // A pair can take longer than one call limit overall. Of the calls
+    // still in flight, watch the one with the earliest absolute deadline.
+    int64_t oldest = INT64_MAX;
+    for (int i = 0; i < gate->count; ++i) {{
+      struct stage* part = &st[i];
+      int64_t begin = launch_ns(gate);
+      while (part && part->finished_ns) {{
+        begin = part->finished_ns;
+        part = part->failed ? NULL : part->next;
+      }}
+      if (part && begin < oldest) oldest = begin;
+    }}
+    if (oldest == INT64_MAX) return;
+    start.tv_sec = oldest / 1000000000;
+    start.tv_nsec = oldest % 1000000000;
+    if (tl_seq_now() - oldest >= (int64_t)limit * 1000000) break;
+  }}
+  if (!gate->remaining) return;
   gate->expired = 1;
   // Independent lists share no turn page. They must finish on their own.
   if (st->turn >= 0 || st->schedule_page || st->iova_budget) abort_pipeline(st, gate->count);
-  if (wait_callers(gate, gate->start, st->deadline_ms - 1000)) {{
+  if (wait_callers(gate, start, st->deadline_ms - 1000)) {{
     fprintf(stderr, "FastRPC did not return after abort, DSP state unknown\\n");
     abandon_calls(gate->cli);
   }}
@@ -974,7 +1021,8 @@ static int execute_pipeline(int cli, struct stage* st, int count, int ok, int li
     for (int i = 0; i < count; ++i) memset(iova_channel(st[i].process), 0, 384);
   if (limit_ms || count > 1 || service_needed) {{
     // guard_callers reserves six seconds for cleanup after the call budget.
-    if (limit_ms) st->deadline_ms = limit_ms + 6000;
+    if (limit_ms)
+      for (int i = 0; i < count; ++i) st[i].deadline_ms = limit_ms + 6000;
     // The original resident and strict grouped frames have no deadline
     // field. Bound the whole call by the existing socket timeout, never
     // impose a per-turn deadline on a long same-domain kernel.
@@ -1299,14 +1347,17 @@ static int serve_stages(int cli, int edges) {{
 
 struct batch_item {{
   struct stage_plan plan;
+  uint32_t kind;
   uint32_t publish[3]; // allocation id, offset, size when there is no schedule
 }};
 
 static int read_batch_item(struct stage_reader* in, struct batch_item* item) {{
   uint32_t kind;
-  if (read_stage(in, &kind, 4) || kind > {_BATCH_PUBLISH}) return 1;
+  if (read_stage(in, &kind, 4) || kind > {_BATCH_CONTINUE}) return 1;
+  item->kind = kind;
   if (kind != {_BATCH_PUBLISH})
-    return read_stages(in, kind == {_BATCH_GANG}, kind == {_BATCH_INDEPENDENT}, &item->plan);
+    return read_stages(in, kind == {_BATCH_GANG},
+                       kind == {_BATCH_INDEPENDENT} || kind == {_BATCH_CONTINUE}, &item->plan);
   uint32_t* v = item->publish;
   if (read_stage(in, v, sizeof(item->publish)) || v[0] >= MAX_BUFFERS) return 1;
   const struct session_buffer* b = &g_buffers[v[0]];
@@ -1343,12 +1394,34 @@ static int serve_batch(int cli) {{
   for (unsigned i = 0; i < count; ++i)
     if (read_batch_item(&reader, &items[i])) goto done;
   if (reader.left) goto done;
+  for (unsigned i = 0; i < count; ++i) {{
+    if (items[i].kind != {_BATCH_CONTINUE}) continue;
+    if (i + 1 == count || (items[i+1].kind != {_BATCH_CONTINUE} &&
+                           items[i+1].kind != {_BATCH_INDEPENDENT})) goto done;
+    for (int j = 0; j < 2; ++j) {{
+      struct stage* here = &items[i].plan.st[j];
+      here->next = &items[i+1].plan.st[j];
+      if (here->process != here->next->process) goto done;
+    }}
+  }}
   int64_t start = tl_seq_now();
   for (unsigned i = 0; i < count; ++i) {{
     int64_t t = tl_seq_now();
     int status = run_batch_item(cli, &items[i], limit);
-    times[3+i] = tl_seq_now() - t;
     if (status < 0) goto done;
+    // For each skipped join, charge wall time until both callers finished
+    // that prefix. The final item includes draining the callers as usual.
+    int64_t end = tl_seq_now();
+    while (items[i].kind == {_BATCH_CONTINUE}) {{
+      struct stage* pair = items[i].plan.st;
+      if (!pair[0].finished_ns || !pair[1].finished_ns || pair[0].failed || pair[1].failed) break;
+      int64_t a = pair[0].finished_ns, b = pair[1].finished_ns;
+      int64_t boundary = a > b ? a : b;
+      if (boundary - t >= (int64_t)limit * 1000000) {{ status = {_TURN_TIMEOUT}; break; }}
+      times[3+i++] = boundary - t;
+      t = boundary;
+    }}
+    times[3+i] = end - t;
     if (times[3+i] >= (int64_t)limit * 1000000) status = {_TURN_TIMEOUT};
     if (status) {{
       times[0] = status;
@@ -2701,10 +2774,16 @@ class Session:
 
     @dataclass(frozen=True)
     class Independent:
-        """Two nonempty lists of stage triples, one process per list on distinct cDSPs."""
+        """Two nonempty lists of triples on distinct cDSPs.
+
+        With ``join=False`` each process advances to its own next list
+        immediately. The next item must use the same ordered process pair.
+        Keep both branches independent all the way to the next join.
+        """
 
         left: Sequence
         right: Sequence
+        join: bool = True
 
     @dataclass(frozen=True)
     class Publish:
@@ -2745,7 +2824,9 @@ class Session:
                 raise ValueError("an independent list must contain triples for a single process")
             if len({self.domains[p] for p in groups}) != 2:
                 raise ValueError("independent lists require distinct cDSPs")
-            kind = _BATCH_INDEPENDENT
+            if type(item.join) is not bool:
+                raise ValueError("join must be a boolean")
+            kind = _BATCH_INDEPENDENT if item.join else _BATCH_CONTINUE
         size = self.control_bytes(len(stages)) if edges else 0
         wire = bytearray(_BATCH_STAGE_HEADER.pack(kind, len(groups), 1, len(stages), self.streamed_budget, 0))
         if edges:
@@ -2753,7 +2834,7 @@ class Session:
             wire += bytes(4 * (1 + len(stages)))
         for process, local in groups.items():
             wire += _stage_schedule(process, local, 1, self.streamed_budget)
-        return wire, size, set(groups) if edges else set()
+        return wire, size, tuple(groups)
 
     def _batch_request(self, items, call_limit_ms, control, used=None):
         if not 1 <= len(items) <= _MAX_BATCH_ITEMS:
@@ -2764,8 +2845,13 @@ class Session:
         patches = []
         processes = set()
         required = 0
+        pending = None
         for item in items:
             data, size, mapped = self._batch_item(item, used)
+            pair = mapped if isinstance(item, Session.Independent) else None
+            if pending is not None and pair != pending:
+                raise ValueError("join=False requires another Independent with the same ordered processes")
+            pending = pair if pair is not None and not item.join else None
             if size:
                 required = max(required, size)
                 processes.update(mapped)
@@ -2773,6 +2859,8 @@ class Session:
             wire += data
             if len(wire) > _MAX_BATCH_BYTES:
                 raise ValueError("pipeline batch exceeds 4 MiB")
+        if pending is not None:
+            raise ValueError("the last Independent must join")
         temporary = None
         if control is not None:
             if not required:
@@ -2795,7 +2883,7 @@ class Session:
         return struct.pack("<BIII", _OP_BATCH, len(items), len(wire), call_limit_ms) + wire, temporary
 
     def pipeline_batch(self, items: Sequence, *, call_limit_ms: int, control: DeviceBuffer | None = None) -> PipelineBatchResult:
-        """Submit static pipelines together, joining each item before starting the next.
+        """Submit static pipelines together, joining after each item by default.
 
         Each item is one iteration of ordinary :meth:`pipeline` stages (including
         gangs), an :class:`Independent` pair, or a :class:`Publish` operation.
@@ -2804,8 +2892,11 @@ class Session:
         disjoint cache lines and publish cached results before changing readers.
 
         Supply a reusable control buffer for gangs, or one is allocated for
-        this batch. The time limit applies to each whole item in milliseconds.
-        It cannot preempt a running DSP kernel. Split long lists beforehand.
+        this batch. For Independent items with ``join=False``, each side has
+        a separate limit per call. Time is charged up to the later completion
+        of each prefix, with final join costs in the last item. A faster side
+        may have advanced on failure. All other limits cover a complete item.
+        A limit cannot preempt a running DSP kernel. Split long lists beforehand.
         An overrun or unsafe RPC failure retires the Session. No item is retried.
         Elapsed device times include publication and dispatch, excluding request
         transfer, initial validation and the reply.
