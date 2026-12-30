@@ -50,7 +50,11 @@ static inline int tl_resource_fail(tl_cooperative_run *run, int status,
                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   if (unsafe) {
     __atomic_store_n(&run->unsafe, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&tl_vtcm_poisoned, 1, __ATOMIC_RELEASE);
+    // Preserve the reason ownership became unsafe even when the current
+    // kernel reports a different, earlier body error.
+    int usable = 0;
+    __atomic_compare_exchange_n(&tl_vtcm_poisoned, &usable, status, false,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   }
   return tl_resource_error(run);
 }

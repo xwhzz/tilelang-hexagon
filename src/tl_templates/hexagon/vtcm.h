@@ -59,6 +59,8 @@ TL_HEXAGON_SESSION_STATE unsigned int tl_vtcm_region_bytes;
 // An unsuccessful release does not prove that the resource was relinquished.
 // Keep ownership poisoned until the process exits; never pretend cleanup ran.
 TL_HEXAGON_SESSION_STATE int tl_vtcm_held;
+// Zero while usable. VTCM release errors store 1 (TL_ERR_VTCM in the
+// kernel ABI). A failed HMX unlock records its own status here as well.
 TL_HEXAGON_SESSION_STATE int tl_vtcm_poisoned;
 TL_HEXAGON_SESSION_STATE int tl_vtcm_hmx_requested;
 TL_HEXAGON_SESSION_STATE int tl_vtcm_cooperative;

@@ -1038,6 +1038,19 @@ mappings, then invalidates those lines on all processes before proceeding.
 This includes any cache lines partly covered by the view. Follow the usual
 DMA-only rules for uncached handoffs.
 
+On v73, consecutive kernels that need VTCM or HMX can share one grant
+within an independent list. This applies to groups and to ungrouped
+pairs with a call limit of at most 40 ms. Each kernel still joins its
+workers and drains DMA. The execution thread releases the grant before
+a kernel identified as resource-free, on failure, and at the end of
+the list, before publishing completion or waiting for the other DSP.
+After a failed VTCM release or HMX unlock, subsequent lists on this path
+return the resource error before binding even a resource-free kernel.
+Close the failed session. Sessions using cooperative resource checkpoints
+keep their per-kernel handling.
+Use shorter lists when other clients need frequent access to the same
+resources. Ordinary pipeline turns retain their per-kernel grants.
+
 For longer independent branches, split each side into bounded RPCs.
 With `join=False`, each caller can start its next list as soon as its own
 RPC returns. The next item must be another `Independent` with the same

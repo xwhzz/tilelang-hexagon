@@ -316,11 +316,8 @@ struct tl_stage_mapper {
   }
 };
 
-static AEEResult tl_stage_run(tl_stage stage, tl_stage next, uint32_t step,
-                              tl_stage_mapper &mapper, bool prefetch,
-                              void **args, int arity) {
-  if (!mapper.maps.acquire(stage))
-    return AEE_EFAILED;
+static AEEResult tl_stage_bind(tl_stage stage, uint32_t step, void **args,
+                               int arity) {
   for (int i = 0; i < arity; ++i) {
     const int32_t *arg = stage.arg(i);
     int kind = arg[0], value = arg[1];
@@ -340,6 +337,16 @@ static AEEResult tl_stage_run(tl_stage stage, tl_stage next, uint32_t step,
       return AEE_EBADPARM;
     }
   }
+  return AEE_SUCCESS;
+}
+
+static AEEResult tl_stage_run(tl_stage stage, tl_stage next, uint32_t step,
+                              tl_stage_mapper &mapper, bool prefetch,
+                              void **args, int arity) {
+  if (!mapper.maps.acquire(stage))
+    return AEE_EFAILED;
+  if (auto rc = tl_stage_bind(stage, step, args, arity))
+    return rc;
   bool missing = false;
   if (prefetch && next.words) {
     for (int i = 0; i < next.count(); ++i) {
@@ -572,6 +579,13 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
         (s.count() > TL_STAGE_PARAMS &&
          (!dynamic || s.count() != TL_STAGE_PARAMS + 1 || !s.guarded())))
       return AEE_EBADPARM;
+#ifdef TL_RESIDENT_LIST
+    if (flags == TL_RESIDENT_LIST)
+      for (int i = 0; i < s.count(); ++i)
+        if (s.arg(i)[0] != TL_RESIDENT && s.arg(i)[0] != TL_SCALAR &&
+            s.arg(i)[0] != TL_STEP)
+          return AEE_EBADPARM;
+#endif
     for (int i = 0; dynamic && i < s.count(); ++i) {
       const auto *arg = s.arg(i);
       if (arg[0] != TL_WORD && arg[0] != TL_WHEN && arg[0] != TL_UNLESS)
@@ -585,6 +599,46 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       return AEE_EBADPARM;
     last = s.index();
   }
+#if defined(TL_RESIDENT_LIST) && __HEXAGON_ARCH__ == 73 &&                     \
+    !defined(TL_HEXAGON_USES_COOPERATIVE)
+  // One submission on the same thread that owns HMX. The list has no
+  // mapper, turn, or decision point. The kernel joins the pool (including
+  // each worker's HMX scope and DMA drain) before returning. Release even
+  // on bind or kernel failure, before the caller publishes or waits.
+  if (flags == TL_RESIDENT_LIST && !word && steps == 1) {
+    return tl_session_dispatch_job([=]() -> AEEResult {
+      tl_kernel_resources resources;
+      AEEResult status = AEE_SUCCESS;
+      for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
+#if defined(TL_HEXAGON_USES_VTCM) || defined(TL_HEXAGON_USES_HMX)
+        // Earlier lists can leave ownership unknown. Even a resource-free
+        // first kernel must fail before binding or writing any output.
+        if (int err = __atomic_load_n(&tl_vtcm_poisoned, __ATOMIC_ACQUIRE)) {
+          status = TL_KERNEL_STATUS_BASE + err;
+          break;
+        }
+#endif
+        void *args[TL_STAGE_PARAMS];
+        status = tl_stage_bind(s, 0, args, s.count());
+        if (!status)
+          status = tl_session_invoke(s.kernel(), args, &resources);
+        if (status)
+          break;
+#ifdef TL_HEXAGON_USES_HMX
+        // A pool thread can fail to unlock even in the last kernel.
+        if (int err = __atomic_load_n(&tl_vtcm_poisoned, __ATOMIC_ACQUIRE)) {
+          status = TL_KERNEL_STATUS_BASE + err;
+          break;
+        }
+#endif
+      }
+      int cleanup = resources.release();
+      if (!status && cleanup)
+        status = TL_KERNEL_STATUS_BASE + cleanup;
+      return status;
+    });
+  }
+#endif
   tl_stage_turns turns{word, (uint32_t)total,
                        (flags & TL_BOUND_TURN_WAIT) != 0};
   tl_stage_mapper mapper{maps};

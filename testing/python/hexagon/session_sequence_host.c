@@ -382,6 +382,10 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
       TRACE("edge %d %d %d %d\n", (int)h, i, schedule[i], schedule[total + i]);
     words -= 2 * total;
     schedule += 2 * total;
+  } else if (flags == 256) {
+    assert(g_multiple_domains && turn == -1 && !channel && !events &&
+           steps == 1);
+    TRACE("resident list %d\n", (int)h);
   } else {
     assert((flags & ~1) ==
            (channel || (g_multiple_domains && turn >= 0) ? 2 : 0));

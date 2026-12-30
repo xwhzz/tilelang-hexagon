@@ -596,7 +596,7 @@ def test_session_skel_dispatches_by_kernel():
     # Each kernel's entry takes its index, so equal names cannot collide.
     assert "#define fill_kernel tl_session_kernel_0" in source
     assert "#define add_kernel tl_session_kernel_1" in source
-    assert "case 1: return tl_session_call_1(a);" in source
+    assert "case 1: return tl_session_call_1(a, list);" in source
     # Resident buffers resolve by fd, once.
     assert "HAP_mmap_get(fd, &vaddr, &paddr)" in source
 
@@ -730,8 +730,8 @@ def test_mixed_session_selects_resource_policy_per_kernel():
     ]
     source = session.gen_dsp("mixed", kernels)
     for i in (0, 2):
-        assert f"return tl_hexagon_run_kernel([&]() {{ return tl_session_kernel_{i}(); }});" in source
-    assert "return tl_hexagon_run_kernel<true>([&]() { return tl_session_kernel_1(); });" in source
+        assert f"return tl_hexagon_run_kernel([&]() {{ return tl_session_kernel_{i}(); }}, list);" in source
+    assert "return tl_hexagon_run_kernel<true>([&]() { return tl_session_kernel_1(); }, list);" in source
     assert fastrpc.run_kernel_entry("// #define TL_HEXAGON_USES_COOPERATIVE 1") == "tl_hexagon_run_kernel"
     oneshot = fastrpc.gen_dsp("single", "cooperative", kernels[1][1], [])
     assert "return tl_hexagon_run_kernel<true>([&]() { return cooperative(); });" in oneshot

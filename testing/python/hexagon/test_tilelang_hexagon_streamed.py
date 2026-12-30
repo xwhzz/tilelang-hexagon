@@ -114,6 +114,8 @@ def test_stage_mapper_on_host(tmp_path, arch):
         ("pair", "", fastrpc._plan([params[0], params[0]], [1])),
         ("stop", "", fastrpc._plan([params[2]], [])),
     ]
+    kernels = [(name, session._GeneratedSource(fastrpc.MANAGED_RESOURCES), args) for name, _, args in kernels]
+    kernels.append(("plain", session._GeneratedSource(fastrpc.NO_RESOURCES), []))
     skel = session.gen_dsp("stream_test", kernels)
     dispatch = skel[skel.index(fastrpc.RUN_KERNEL) : skel.index("// The DSP address")]
     scheduling = skel[skel.index("#define TL_STAGE_PARAMS") : skel.index("#ifdef __cplusplus", skel.index("#define TL_STAGE_PARAMS"))]
@@ -149,6 +151,8 @@ def test_stage_mapper_on_host(tmp_path, arch):
         timeout=30,
     )
     subprocess.run([str(exe), "inline", "roots"], check=True, timeout=5)
+    for mode in ("direct", "worker"):
+        subprocess.run([str(exe), mode, "list"], check=True, timeout=5)
     stops = ("stop", "stop_wrap", "stop_map", "stop_kernel", "stop_retire")
     guards = ("guard", "guard_keep")
     for mode in ("inline", "ahead"):

@@ -66,6 +66,7 @@ def worker_host(tmp_path_factory):
         "barrier-six",
         "barrier-eight",
         "barrier-failure",
+        "reuse",
     ],
 )
 def test_worker_runtime_on_host(worker_host, case):

@@ -229,6 +229,8 @@ int main(int argc, char **argv) {
     if (mode != "ordinary-hmx") {
       int body_status = mode == "ordinary-hmx-unlock-fail" ? TL_OK : 37;
       assert(tl_hmx_give() == TL_ERR_HMX);
+      assert(__atomic_load_n(&tl_vtcm_poisoned, __ATOMIC_ACQUIRE) ==
+             TL_ERR_HMX);
       assert(tl_resource_finish(body_status) ==
              (body_status ? body_status : TL_ERR_HMX));
       assert(tl_hmx_session_deinit() != 0);

@@ -64,7 +64,8 @@ static AEEResult run(const int32_t *p, int words, int count, int fd,
     if (load(line(control, 1)))
       return TL_STAGE_GAVE_UP;
     mine[1] = HAP_perf_get_qtimer_count();
-    AEEResult rc = tl_session_stages(p + 2, p[0], 1, p[1], -1, budget, 0);
+    AEEResult rc =
+        tl_session_stages(p + 2, p[0], 1, p[1], -1, budget, TL_RESIDENT_LIST);
     p += 2 + p[0];
     if (i + 1 == count && p != end)
       rc = AEE_EBADPARM;
