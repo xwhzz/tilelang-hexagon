@@ -1021,13 +1021,56 @@ ordered processes. Keep the two branches independent until an item with
 `a1` to overlap `b0` or `b1` to overlap `a0`. A faster branch may have
 started later calls by the time a failure on the other branch is known.
 
+On Linux v73, consecutive joined pairs can share one RPC per lane.
+
+```python
+group = s.ListGroup(count=2, work_ms=12, timeout_ms=8)
+result = s.pipeline_batch(
+    [
+        s.Independent(a0, b0, group=group),
+        s.Independent(a1, b1),
+    ],
+    call_limit_ms=20,
+)
+```
+
+Mark only the first pair. Use 2 to 15 joined pairs on the same ordered
+processes. The Session reserves a private 4 KiB CPU-uncached page for
+arrivals and timings, reused across serialized calls. Both lanes finish each list and
+drain its DMA before either starts the next. A short spin is followed by
+sleeping polls. Either a kernel failure or a missing peer stops the group.
+The error identifies the zero-based **batch item**, including inside a
+group. A timeout retires the Session. A kernel already running on the
+other lane may finish.
+
+Bind each packet to a view covering its entire access, including any
+address arithmetic inside the kernel. The encoder checks the bound views
+for overlap between lanes. Concurrent shared inputs must be proven read-only by
+lowering. Any exchange needs `T.annotate_dma_only` on both sides and
+a list boundary. Keep simultaneous sends and receives in disjoint views.
+For example, send in list 0, receive in list 1 and reuse those lines from
+list 2. The runtime cannot infer which generation of a packet a reader
+intends to consume. Keep cached handoffs outside groups with `Publish`.
+
+Budget `work_ms` for the whole critical path excluding waits, based on
+measured upper bounds. Allow 1 to 24 ms of work and 1 to 12 ms of
+cumulative peer waiting per lane in `timeout_ms`. Both are integers.
+Their sum must fit `call_limit_ms`. This checks declared work at export.
+The DSP enforces the peer wait budget. The ARM checks elapsed time
+against `call_limit_ms` capped at 40 ms for a group. Leave room there for
+dispatch, scheduling and drain. A running kernel cannot be interrupted.
+
 A batch has at most 256 items and 4 MiB of encoded payload. Each local
 schedule retains the pipeline's 1 MiB limit. Use resident buffers and
 direct scalars. `s.STEP` has the value zero before its optional offset.
 Use `pipeline` for streamed mappings, rings, guards and dynamic events.
 
-`PipelineBatchResult.item_ns` contains one ARM monotonic interval per
-item, including setup and join. `board_wall_ns` spans the start of the
+`PipelineBatchResult.item_ns` contains one interval per item. By default the
+agent uses ARM monotonic time including setup and join. Within a list
+group the common DSP timer measures each prefix from the earlier start
+through the later completion. Intervals are differences of consecutive
+prefixes. The final interval includes the remaining ARM wall time for
+the group, including dispatch and drain. `board_wall_ns` spans the start of the
 first item to the end of the last, including cache work and dispatch gaps.
 Both exclude transport, request validation and the reply. At a skipped
 join the boundary is the later completion time for that prefix of the
