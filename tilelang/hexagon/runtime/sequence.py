@@ -175,15 +175,21 @@ def receive(session, operations):
 def agent_source(iface, kernels):
     """Kernel contracts used by the agent to validate an entire sequence."""
     offsets, params, cursor = [], [], 0
-    for _, _, plans in kernels:
+    for _, source, plans in kernels:
         offsets.append(f"{{{cursor}, {len(plans)}}}")
-        params.extend(f"{{{int(plan.is_scalar)}, {int(plan.is_integer_scalar)}, {plan.nbytes}u}}" for plan in plans)
+        dma_only = getattr(source, "dma_only_indices", ())
+        params.extend(
+            f"{{{int(plan.is_scalar)}, {int(plan.is_integer_scalar)}, {int(i in dma_only)}, {plan.nbytes}u}}"
+            for i, plan in enumerate(plans)
+        )
         cursor += len(plans)
     metadata = (
         f"#define TL_SEQ_MAX_OPS {MAX_OPERATIONS}u\n#define TL_SEQ_MAX_BYTES {MAX_BYTES}u\n"
         f"#define TL_SEQ_KERNELS {len(kernels)}u\n"
         "static const struct { uint32_t first, count; } tl_seq_kernels[] = {" + ",".join(offsets or ["{0,0}"]) + "};\n"
-        "static const struct { uint32_t scalar, integer; uint64_t bytes; } tl_seq_params[] = {" + ",".join(params or ["{0,0,0}"]) + "};\n"
+        "static const struct { uint32_t scalar, integer, dma_only; uint64_t bytes; } tl_seq_params[] = {"
+        + ",".join(params or ["{0,0,0,0}"])
+        + "};\n"
     )
     return metadata + _AGENT_SOURCE.replace("TL_IFACE", iface)
 
@@ -272,7 +278,8 @@ static int tl_serve_sequence(int cli) {
           if (kind != 3 || offset || generation) goto done;
           op->args[3 * j + 1] = (int32_t)value;
         } else {
-          if (kind != 0 || offset % 128 || !tl_seq_range(value, generation, offset, tl_seq_params[param].bytes) || !(g_buffers[value].procs & 1)) goto done;
+          if (kind != 0 || offset % 128 || !tl_seq_range(value, generation, offset, tl_seq_params[param].bytes) || !(g_buffers[value].procs & 1) ||
+              (g_buffers[value].dma_only && !tl_seq_params[param].dma_only)) goto done;
           op->args[3 * j + 1] = g_buffers[value].fd;
           op->args[3 * j + 2] = (int32_t)offset;
         }
@@ -307,6 +314,8 @@ static int tl_serve_sequence(int cli) {
         e = sync_buffer((int)op->dst, op->target, op->size, 0);
       if (e == AEE_SUCCESS)
         memmove(g_buffers[op->dst].ptr + op->target, g_buffers[op->src].ptr + op->source, (size_t)op->size);
+      if (e == AEE_SUCCESS && g_buffers[op->dst].dma_only)
+        dma_sync(g_buffers[op->dst].ptr + op->target, op->size);
     }
     if (e != AEE_SUCCESS) { failed = i; status = (uint32_t)e; stage = op->kind == 0 ? 2 : 3; break; }
     ++completed;

@@ -100,6 +100,7 @@ _OP_FREE_STREAM, _OP_CLOSE_STREAM = 17, 18  # acknowledged releases, resident fr
 _OP_CANCEL = 19  # one-way, also accepted after a dynamic call
 _OP_BATCH = 20  # static grouped pipelines and cache publication
 _OP_FILL, _OP_INSPECT = 21, 22  # in-process client only
+_OP_DMA_ALLOC = 23
 _MAX_BATCH_ITEMS, _MAX_BATCH_BYTES = 256, 4 << 20
 _BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH, _BATCH_CONTINUE = range(5)
 _BATCH_GROUP, _GROUP_LISTS = 5, 128
@@ -674,7 +675,7 @@ static int reply(int fd, unsigned char status, const void* data, size_t n) {{
   return sent < n ? write_full(fd, (const char*)data + sent, n - sent) : 0;
 }}
 
-// Uncached CPU rpcmem. procs tracks descriptors to release, including
+// Uncached CPU rpcmem except for DMA-only allocations. procs tracks descriptors to release, including
 // uncertain stream RPCs. held tracks outstanding recycler grants only.
 #define MAX_BUFFERS {_MAX_BUFFERS}
 static struct session_buffer {{
@@ -682,7 +683,7 @@ static struct session_buffer {{
   int fd;
   uint64_t size, generation;
   uint32_t procs, held;
-  int streamed, recycle, quarantined;
+  int streamed, recycle, quarantined, dma_only;
 }} g_buffers[MAX_BUFFERS];
 
 // A pipeline's turn word, which every process maps (the skel's tl_turn_wait).
@@ -815,6 +816,8 @@ static int64_t launch_ns(struct launch_gate* gate) {{
   return (int64_t)gate->start.tv_sec * 1000000000 + gate->start.tv_nsec;
 }}
 
+static inline void dma_sync(void* p, uint64_t size);
+
 static void* run_stage(void* arg) {{
   struct stage* s = (struct stage*)arg;
   pthread_mutex_lock(&s->gate->mutex);
@@ -848,6 +851,7 @@ static void* run_stage(void* arg) {{
   if (s->result && s->turn >= 0) {{
     uint8_t* page = s->control ? s->control : g_turn;
     __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
+    if (s->flags & {_GROUP_LISTS}) dma_sync(page + 128, 128);
   }}
   // A timed batch also waits for callers without a turn page.
   if (s->gate->count) {{
@@ -1118,7 +1122,37 @@ static int execute_pipeline(int cli, struct stage* st, int count, int ok, int li
 }}
 
 // Each process caches its own lines of a buffer: a host access syncs them all.
+// DMA-only allocations have a cached ARM mapping. Clean to the point of
+// coherency after every CPU store and invalidate before acquiring bytes
+// from DMA (also before partial stores, to preserve untouched bytes).
+// The session serializes borrowers and device work. No other allocation
+// shares a line, including at the ends of the mapped range.
+static inline unsigned dma_line_size(void) {{
+#if defined(__aarch64__) && !defined(__ANDROID__)
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  return 4u << ((ctr >> 16) & 15);
+#else
+  return 0;
+#endif
+}}
+
+static inline void dma_sync(void* p, uint64_t size) {{
+#if defined(__aarch64__) && !defined(__ANDROID__)
+  uintptr_t line = dma_line_size(), begin = (uintptr_t)p, end = begin + size;
+  for (uintptr_t a = begin & ~(line - 1); a < end; a += line)
+    __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
+  (void)p; (void)size;
+#endif
+}}
+
 static int sync_buffer(int id, uint64_t offset, uint64_t size, int writeback) {{
+  if (g_buffers[id].dma_only) {{
+    dma_sync(g_buffers[id].ptr + offset, size);
+    return AEE_SUCCESS;
+  }}
   // Streamed DSP writes were flushed on exit. Notify every PD of host
   // writes, including file loads, before changing any bytes.
   if (g_buffers[id].streamed && writeback) return AEE_SUCCESS;
@@ -1212,14 +1246,14 @@ static int read_stages(struct stage_reader* in, int edges, int independent, stru
   int prefix = recycle ? 2 : 0;
   if (h[4] & {_DYNAMIC}) {{
     if (read_stage(in, &page, 4) || page < 0 || page >= MAX_BUFFERS ||
-        !g_buffers[page].ptr || g_buffers[page].fd < 0 || g_buffers[page].streamed ||
+        !g_buffers[page].ptr || g_buffers[page].fd < 0 || g_buffers[page].streamed || g_buffers[page].dma_only ||
         g_buffers[page].size < {_SchedulePage.BYTES}) return 1;
     prefix += 3;
   }}
   if (edges) {{
     if (!g_multiple_domains || h[0] < 2 || h[2] > {_MAX_EDGE_STAGES} ||
         read_stage(in, &control, 4) || control < 0 || control >= MAX_BUFFERS ||
-        control == page || !g_buffers[control].ptr || g_buffers[control].streamed ||
+        control == page || !g_buffers[control].ptr || g_buffers[control].streamed || g_buffers[control].dma_only ||
         g_buffers[control].size < (6 + 2 * h[2]) * {_ALIGN}u) return 1;
     // Prefix each PD's local schedule with depths and domain masks. The
     // agent derives the masks from the actual placements and member lists.
@@ -1272,7 +1306,7 @@ static int read_stages(struct stage_reader* in, int edges, int independent, stru
         if (j == arity || arg[0] == {_WORD}) {{
           if (page < 0 || (j < arity && !tl_seq_params[param].integer) ||
               id >= MAX_BUFFERS || id == (unsigned)page || id == (unsigned)control ||
-              !g_buffers[id].ptr || g_buffers[id].fd < 0 || g_buffers[id].streamed ||
+              !g_buffers[id].ptr || g_buffers[id].fd < 0 || g_buffers[id].streamed || g_buffers[id].dma_only ||
               !(g_buffers[id].procs >> st[i].process & 1) || offset % 4 ||
               (uint64_t)offset + 4 > g_buffers[id].size) goto invalid;
           arg[1] = g_buffers[id].fd;
@@ -1284,6 +1318,7 @@ static int read_stages(struct stage_reader* in, int edges, int independent, stru
         }}
         if (id >= MAX_BUFFERS || id == (unsigned)page || !g_buffers[id].ptr || (in->data && g_buffers[id].streamed) || !(g_buffers[id].procs >> st[i].process & 1) ||
             (g_buffers[id].streamed && g_buffers[id].recycle != recycle) ||
+            (g_buffers[id].dma_only && !tl_seq_params[param].dma_only) ||
             arg[0] != (g_buffers[id].streamed ? {_STREAMED} : {_RESIDENT}) ||
             offset % {_ALIGN} || offset > g_buffers[id].size ||
             tl_seq_params[param].bytes > g_buffers[id].size - offset) goto invalid;
@@ -1366,7 +1401,7 @@ static int read_batch_item(struct stage_reader* in, struct batch_item* item) {{
     uint32_t h[4];
     if (read_stage(in, h, sizeof(h)) || h[0] < 2 || h[0] > {_MAX_LISTS} ||
         !h[1] || h[1] > {_MAX_WORK_MS} || !h[2] || h[2] > {_MAX_WAIT_MS} ||
-        h[3] >= MAX_BUFFERS || g_buffers[h[3]].streamed || !g_buffers[h[3]].ptr ||
+        h[3] >= MAX_BUFFERS || !g_buffers[h[3]].dma_only || !g_buffers[h[3]].ptr ||
         g_buffers[h[3]].size != 4096 || read_stage(in, &kind, 4) || kind != {_BATCH_INDEPENDENT}) return 1;
     item->lists = h[0]; item->work_ms = h[1]; item->wait_ms = h[2]; item->page = h[3];
   }}
@@ -1377,7 +1412,7 @@ static int read_batch_item(struct stage_reader* in, struct batch_item* item) {{
   uint32_t* v = item->publish;
   if (read_stage(in, v, sizeof(item->publish)) || v[0] >= MAX_BUFFERS) return 1;
   const struct session_buffer* b = &g_buffers[v[0]];
-  return !b->ptr || b->streamed || !v[2] || v[1] > b->size || v[2] > b->size - v[1];
+  return !b->ptr || b->streamed || b->dma_only || !v[2] || v[1] > b->size || v[2] > b->size - v[1];
 }}
 
 // Keep the original item numbers on the wire and in replies. Build both
@@ -1423,7 +1458,7 @@ static int group_lists(struct batch_item* items) {{
 // Return the index of the last completed or failing list.
 static unsigned group_times(struct batch_item* item, int64_t elapsed, int64_t* out, int* status) {{
   uint32_t* page = (uint32_t*)g_buffers[item->page].ptr;
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  dma_sync(page, 4096);
   uint32_t base = 0;
   int64_t previous = 0;
   for (unsigned j = 0; j < item->lists; ++j) {{
@@ -1459,8 +1494,7 @@ static int run_batch_item(int cli, struct batch_item* item, int limit_ms) {{
   if (item->lists) {{
     void* p = g_buffers[item->page].ptr;
     memset(p, 0, 4096);
-    // The private page is CPU-uncached. Order the reset before dispatch.
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    dma_sync(p, 4096);
   }}
   if (plan->control >= 0 && reset_control(plan->control, plan->st->stages)) return {_STREAM_ERROR};
   int count = plan->count;
@@ -1548,6 +1582,13 @@ done:
 }}
 
 // One operation of the host; nonzero ends the connection.
+#ifdef TL_AGENT_EMBEDDED
+// An embedded FILL borrows storage until the next request. Finish its
+// CPU stores before serving any operation (including FREE and SHUTDOWN).
+static void* dma_fill;
+static uint64_t dma_fill_bytes;
+#endif
+
 static int serve(int cli, unsigned char op, int* running) {{
   if (op == {_OP_CANCEL}) return 0;  // raced with the final frame
   if (op == {_OP_CLOSE}) return 1;
@@ -1577,6 +1618,9 @@ static int serve(int cli, unsigned char op, int* running) {{
     for (int i = 0; i < n; ++i) {{
       if (args[3 * i] != {_RESIDENT}) continue;
       int id = args[3 * i + 1];
+      if (id >= 0 && id < MAX_BUFFERS && g_buffers[id].dma_only &&
+          ((unsigned)head[0] >= TL_SEQ_KERNELS || (unsigned)i >= tl_seq_kernels[head[0]].count ||
+           !tl_seq_params[tl_seq_kernels[head[0]].first + i].dma_only)) {{ free(args); return 1; }}
       args[3 * i + 1] = (id >= 0 && id < MAX_BUFFERS && g_buffers[id].ptr && (g_buffers[id].procs >> head[3] & 1)) ? g_buffers[id].fd : -1;
     }}
     struct timespec t0, t1;
@@ -1622,6 +1666,9 @@ static int serve(int cli, unsigned char op, int* running) {{
         }}
         int id = st[i].args[3 * j + 1];
         int mapped = id >= 0 && id < MAX_BUFFERS && g_buffers[id].ptr && (g_buffers[id].procs >> sh[1] & 1);
+        if (mapped && g_buffers[id].dma_only)
+          mapped = (unsigned)sh[0] < TL_SEQ_KERNELS && (unsigned)j < tl_seq_kernels[sh[0]].count &&
+                   tl_seq_params[tl_seq_kernels[sh[0]].first + j].dma_only;
         ok = ok && mapped;
         st[i].args[3 * j + 1] = mapped ? g_buffers[id].fd : -1;
       }}
@@ -1632,24 +1679,27 @@ static int serve(int cli, unsigned char op, int* running) {{
     }}
     return launch_pipeline(cli, st, head[0], ok);
   }}
-  if (op == {_OP_ALLOC} || op == {_OP_STREAM} || op == {_OP_IOVA_STREAM}) {{
+  if (op == {_OP_ALLOC} || op == {_OP_DMA_ALLOC} || op == {_OP_STREAM} || op == {_OP_IOVA_STREAM}) {{
     int recycle = op == {_OP_IOVA_STREAM};
-    int streamed = op != {_OP_ALLOC};
+    int dma_only = op == {_OP_DMA_ALLOC};
+    int streamed = op != {_OP_ALLOC} && !dma_only;
     uint8_t writable = 0;
     uint64_t size = 0; uint32_t procs = 0;
     if (read_full(cli, &size, 8) || read_full(cli, &procs, 4)) return 1;
     if (streamed && (read_full(cli, &writable, 1) || writable > 1)) return 1;
     int32_t id = -1;
+    if (dma_only && (size % 128 || !dma_line_size() || dma_line_size() > 128))
+      return write_full(cli, &id, 4);
     // rpcmem_alloc takes int; validate before narrowing or zeroing its result.
     if (size == 0 || size >= (UINT64_C(1) << 31)) return write_full(cli, &id, 4);
     for (int i = 0; i < MAX_BUFFERS; ++i) if (!g_buffers[i].ptr) {{ id = i; break; }}
     if (id >= 0) {{
-      uint8_t* p = (uint8_t*)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, (int)size);
+      uint8_t* p = (uint8_t*)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, dma_only ? RPCMEM_DEFAULT_FLAGS : RPCMEM_FLAG_UNCACHED, (int)size);
       int fd = p ? rpcmem_to_fd(p) : -1;
       struct session_buffer* b = &g_buffers[id];
       b->ptr = p; b->fd = fd; b->size = size; b->procs = 0;
-      b->streamed = streamed; b->recycle = recycle;
-      int ok = p && fd >= 0 && procs;
+      b->streamed = streamed; b->recycle = recycle; b->dma_only = dma_only;
+      int ok = p && fd >= 0 && procs && (!dma_only || !((uintptr_t)p % 128));
       for (int q = 0; ok && q < g_processes; ++q) {{
         if (!(procs >> q & 1)) continue;
         if (!recycle && fastrpc_mmap(g_domains[q], fd, p, 0, size,
@@ -1668,6 +1718,7 @@ static int serve(int cli, unsigned char op, int* running) {{
         id = -1;
       }} else {{
         memset(p, 0, size);
+        if (dma_only) dma_sync(p, size);
         ++b->generation;
       }}
     }}
@@ -1694,9 +1745,16 @@ static int serve(int cli, unsigned char op, int* running) {{
     // Only the local client can borrow a resident address. It keeps the
     // session busy until it finishes reading or writing, including against close.
     if (op == {_OP_FILL} || op == {_OP_INSPECT}) {{
-      if (!ok || g_buffers[id].streamed || sync_buffer(id, offset, size, op == {_OP_INSPECT}))
+      if (!ok || g_buffers[id].streamed) return reply(cli, 1, NULL, 0);
+      // A full-line overwrite needs no read of the previous contents.
+      int overwrite = g_buffers[id].dma_only && op == {_OP_FILL} && !(offset % 128) && !(size % 128);
+      if (!overwrite && sync_buffer(id, offset, size, op == {_OP_INSPECT}))
         return reply(cli, 1, NULL, 0);
       void* address = (char*)g_buffers[id].ptr + offset;
+      if (op == {_OP_FILL} && g_buffers[id].dma_only) {{
+        dma_fill = address;
+        dma_fill_bytes = size;
+      }}
       return reply(cli, 0, &address, sizeof(address));
     }}
 #endif
@@ -1712,6 +1770,7 @@ static int serve(int cli, unsigned char op, int* running) {{
       if (f) {{
         if (fseeko(f, (off_t)start, SEEK_SET) == 0 && sync_buffer(id, offset, size, 0) == AEE_SUCCESS) {{
           got = (int64_t)fread(g_buffers[id].ptr + offset, 1, size, f);
+          if (g_buffers[id].dma_only) dma_sync(g_buffers[id].ptr + offset, size);
         }}
         fclose(f);
       }}
@@ -1727,6 +1786,7 @@ static int serve(int cli, unsigned char op, int* running) {{
         if (read_full(cli, dst ? dst + done : chunk, n)) return 1;
         done += n;
       }}
+      if (ok && g_buffers[id].dma_only) dma_sync(dst, size);
       unsigned char status = ok ? 0 : 1;
       return write_full(cli, &status, 1);
     }}
@@ -1754,7 +1814,14 @@ static void serve_connection(int cli) {{
   int running = 1;
   for (;;) {{
     unsigned char op;
-    if (read_full(cli, &op, 1) || serve(cli, op, &running)) break;
+    int closed = read_full(cli, &op, 1);
+#ifdef TL_AGENT_EMBEDDED
+    if (dma_fill) {{
+      dma_sync(dma_fill, dma_fill_bytes);
+      dma_fill = NULL;
+    }}
+#endif
+    if (closed || serve(cli, op, &running)) break;
   }}
   if (stop_callers()) abandon_calls(cli);
   close(cli);
@@ -1983,6 +2050,7 @@ class _BufferAllocation:
     processes: tuple = (0,)
     streamed: bool = False
     writable: bool = False
+    dma_only: bool = False
 
 
 @dataclass
@@ -2001,6 +2069,11 @@ class DeviceBuffer:
         """Whether this allocation uses temporary DSP addresses."""
         return self._live_allocation().streamed
 
+    @property
+    def dma_only(self) -> bool:
+        """Whether all DSP accesses to this allocation must use DMA."""
+        return self._live_allocation().dma_only
+
     def _live_allocation(self) -> _BufferAllocation:
         allocation = self._allocation
         if (
@@ -2014,6 +2087,8 @@ class DeviceBuffer:
             raise ValueError("the resident buffer allocation is no longer live")
         if self.offset < 0 or self.nbytes < 0 or self.offset > allocation.nbytes or self.nbytes > allocation.nbytes - self.offset:
             raise ValueError("the resident buffer view is outside its allocation")
+        if allocation.dma_only and (self.offset % _ALIGN or self.nbytes % _ALIGN):
+            raise ValueError("dma_only requires whole 128-byte lines")
         return allocation
 
     def at(self, offset: int, nbytes: int | None = None) -> DeviceBuffer:
@@ -2024,6 +2099,8 @@ class DeviceBuffer:
         n = self.nbytes - offset if nbytes is None else nbytes
         if offset < 0 or n < 0 or offset + n > self.nbytes:
             raise ValueError(f"bytes [{offset}, {offset + n}) are not in a buffer of {self.nbytes}")
+        if allocation.dma_only and n % _ALIGN:
+            raise ValueError("dma_only requires whole 128-byte lines")
         return DeviceBuffer(self.session, self.id, n, self.offset + offset, self.processes, allocation)
 
     def write(self, data, offset: int = 0) -> None:
@@ -2326,8 +2403,8 @@ class Session:
     gives them back when it ends, using upstream cached contexts. This does not
     preempt a running kernel. Each process caches its own lines of a
     buffer, so data one process's kernel writes reaches another's only by DMA
-    (``T.annotate_dma_only``); the host's reads and writes sync every process
-    that maps the buffer. A pipeline (:meth:`pipeline`) runs steps of kernels
+    (``T.annotate_dma_only``); by default host access synchronizes every
+    process that maps the buffer. A pipeline (:meth:`pipeline`) runs steps of kernels
     on several processes with one FastRPC call each, the processes taking
     their turns on the DSP. Calls on one Session must be serialized, including
     buffer operations, pipeline and run_sequence.
@@ -2783,6 +2860,8 @@ class Session:
         if buf.session is not self:
             raise ValueError(f"argument {i} of {kernel.name} is a buffer of another session")
         allocation = buf._live_allocation()
+        if allocation.dma_only and i not in kernel._dma_only:
+            raise ValueError(f"argument {i} of {kernel.name} requires T.annotate_dma_only")
         if allocation.streamed:
             if not pipeline:
                 raise ValueError("streamed buffers require Session.pipeline")
@@ -2815,7 +2894,7 @@ class Session:
         buf = word.buffer
         if buf.session is not self:
             raise ValueError("Session.Word buffer belongs to another session")
-        if buf.streamed:
+        if buf.streamed or buf.dma_only:
             raise ValueError("Session.Word requires a resident buffer")
         if process not in buf.processes:
             raise ValueError(f"Session.Word buffer is not mapped in process {process}")
@@ -2953,7 +3032,7 @@ class Session:
     def _batch_item(self, item, used=None):
         if isinstance(item, Session.Publish):
             buf = item.buffer
-            if not isinstance(buf, DeviceBuffer) or buf.session is not self or buf.streamed or not buf.nbytes:
+            if not isinstance(buf, DeviceBuffer) or buf.session is not self or buf.streamed or buf.dma_only or not buf.nbytes:
                 raise ValueError("Publish needs a nonempty resident view of this session")
             if used is not None:
                 used.add(buf.id)
@@ -3079,7 +3158,7 @@ class Session:
             # No kernel or host view ever receives this page. Reuse it
             # across serialized calls, including captured batch programs.
             if getattr(self, "_list_page", None) is None:
-                self._list_page = self.buffer(4096)
+                self._list_page = self.buffer(4096, dma_only=True)
             for offset in groups:
                 struct.pack_into("<I", wire, offset, self._list_page.id)
             if used is not None:
@@ -3092,6 +3171,7 @@ class Session:
                 not isinstance(control, DeviceBuffer)
                 or control.session is not self
                 or control.streamed
+                or control.dma_only
                 or control.offset
                 or control.nbytes < required
                 or not processes.issubset(control.processes)
@@ -3296,6 +3376,7 @@ class Session:
                 not isinstance(control, DeviceBuffer)
                 or control.session is not self
                 or control.streamed
+                or control.dma_only
                 or control.offset
                 or control.nbytes < size
                 or not groups.keys() <= set(control.processes)
@@ -3373,7 +3454,9 @@ class Session:
             raise _KernelError(f"Hexagon session: {what} failed: {reason}")
 
     # ---- buffers ----------------------------------------------------------
-    def buffer(self, nbytes: int, processes=None, *, streamed: bool = False, writable: bool = False) -> DeviceBuffer:
+    def buffer(
+        self, nbytes: int, processes=None, *, streamed: bool = False, writable: bool = False, dma_only: bool = False
+    ) -> DeviceBuffer:
         """Allocate zeroed rpcmem under 2 GiB in the listed processes (default all).
 
         By default the buffer stays mapped. Each process has 4 GB of addresses
@@ -3386,6 +3469,10 @@ class Session:
         the registration lasts until free. Host access is unchanged. Set
         ``writable=True`` for any streamed buffer a kernel writes, including
         in-place updates.
+
+        dma_only=True dedicates whole lines to DMA on Linux v73.
+        Every kernel parameter receiving this buffer must declare it with
+        T.annotate_dma_only. The agent maintains the ARM cache locally.
         """
         if not isinstance(streamed, bool) or not isinstance(writable, bool) or (writable and not streamed):
             raise ValueError("streamed and writable must be bools and writable=True requires streamed=True")
@@ -3397,6 +3484,10 @@ class Session:
             raise ValueError(f"a resident buffer holds 1 byte to 2 GiB - 1, not {nbytes}")
         if self._closed:
             raise ValueError("the Hexagon session is closed")
+        if not isinstance(dma_only, bool) or (dma_only and (streamed or nbytes % _ALIGN)):
+            raise ValueError("dma_only requires a resident allocation of whole 128-byte lines")
+        if dma_only and (self._dsp_arch != "v73" or self._hlos != "linux"):
+            raise ValueError("dma_only requires Linux v73")
         procs = range(self.processes) if processes is None else list(processes)
         if not procs or any(not 0 <= p < self.processes for p in procs):
             raise ValueError(f"a buffer is mapped into some of processes 0 to {self.processes - 1}, not {list(procs)}")
@@ -3405,7 +3496,7 @@ class Session:
             op = _OP_IOVA_STREAM if self._recycle_iova else _OP_STREAM
             request = struct.pack("<BQIB", op, nbytes, mask, writable)
         else:
-            request = bytes([_OP_ALLOC]) + struct.pack("<QI", nbytes, mask)
+            request = bytes([_OP_DMA_ALLOC if dma_only else _OP_ALLOC]) + struct.pack("<QI", nbytes, mask)
         with self._exchange():
             bid = self._allocate(request)
             if bid == _ROLLBACK_ERROR:
@@ -3419,7 +3510,7 @@ class Session:
             generation = self._buffer_generations.get(bid, 0) + 1
             self._buffer_generations[bid] = generation
             allocation = _BufferAllocation(
-                bid, nbytes, generation, processes=tuple(sorted(set(procs))), streamed=streamed, writable=writable
+                bid, nbytes, generation, processes=tuple(sorted(set(procs))), streamed=streamed, writable=writable, dma_only=dma_only
             )
             self._allocations[bid] = allocation
             return DeviceBuffer(self, bid, nbytes, processes=allocation.processes, _allocation=allocation)

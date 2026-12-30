@@ -385,6 +385,7 @@ MANIFEST_ERRORS = [
     (["programs", 4, "processes", 0, "stages"], [3], "programs[4]"),
     (["programs", 4, "processes", 0, "process"], 8, "'process'"),
     (["views", 1, "name"], "a", "name of another view"),
+    (["views", 0, "dma_only"], True, "view dma_only differs"),
     (["views", 0, "size"], 257, "outside an allocated buffer"),
     (["views", 0, "buffer"], 77, "outside an allocated buffer"),
 ]
