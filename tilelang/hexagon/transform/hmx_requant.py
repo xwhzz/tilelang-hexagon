@@ -8,6 +8,7 @@ from tvm import arith, ir, tirx, transform
 from tilelang.hexagon.intrinsics.crouton import CroutonLayout
 from tilelang.hexagon.intrinsics.panel import PanelLayout
 from tilelang.hexagon.op.gemm.gemm_hvx import _strides
+from tilelang.hexagon.target import hexagon_arch
 
 
 def _call(stmt, name):
@@ -26,6 +27,7 @@ class _Uses(tirx.PyStmtExprVisitor):
         self.views = set()
         self.layouts = {}
         self.origins = {}
+        self.tile_views = {}
         self.unaligned = set()
 
     def visit_bind_(self, bind):
@@ -37,6 +39,17 @@ class _Uses(tirx.PyStmtExprVisitor):
             size = addr.dtype.bits // 8
             if data in self.unaligned or len(offset) != 1 or not self.analyzer.can_prove_equal(offset[0] * size % 128, 0):
                 self.unaligned.add(bind.var)
+            # Grid allocations start on whole HMX tiles. Keep the extent
+            # of a raw byte allocation for proving both ends of a slice.
+            buf = addr.buffer
+            if (
+                data not in self.origins
+                and buf.scope() == "global.vtcm"
+                and buf.dtype == "uint8"
+                and len(buf.shape) == 1
+                and not buf.strides
+            ):
+                self.tile_views[bind.var] = (offset[0], buf.shape[0])
             self.origins[bind.var] = self.origins.get(data, data)
         super().visit_bind_(bind)
 
@@ -81,9 +94,9 @@ def _op(expr, name):
     return isinstance(expr, tirx.Call) and getattr(expr.op, "name", None) == name
 
 
-def _rectangle(call, loop, analyzer):
+def _rectangle(call, loop, analyzer, *, operand=False):
     """Recover the two logical axes even after LayoutInference has merged them."""
-    m, n = call.args[5:7]
+    m, n = call.args[5], call.args[7 if operand else 6]
 
     def parallel(loop, extent):
         return (
@@ -410,6 +423,74 @@ def _match_byte(call, stmt, preceding, following, analyzer, uses, layouts, vtcm,
     return "hexagon.requant_byte", (dst if packed else q[0, 0], j, bias, shift, gain, int(packed)), packed
 
 
+def _match_window(call, loop, dst, analyzer, uses, layouts):
+    """Match A[i,j] = tiled[i + constant(j // 64), j % 64] for one output row tile."""
+    if not isinstance(loop, tirx.For):
+        return None
+    m, n, k = call.args[5:8]
+    if not all(isinstance(x, tirx.IntImm) for x in (m, n, k)):
+        return None
+    if int(m) != 64 or int(n) % 64 or int(k) % 64 or not 64 <= int(k) <= 1024:
+        return None
+    panel = layouts.get(call.args[1].args[0].buffer)
+    if not isinstance(panel, PanelLayout) or not panel.paired:
+        return None
+    first = call.args[0].args[0]
+    g = first.buffer
+    if g.scope() not in ("shared", "shared.dyn") or g.data not in uses.private or g.data in uses.views or uses.count[g.data] != 2:
+        return None
+    if g.strides or len(g.shape) != 2 or not all(analyzer.can_prove_equal(x, 0) for x in first.indices):
+        return None
+    rect = _rectangle(call, loop, analyzer, operand=True)
+    if rect is None:
+        return None
+    i, j, store = rect
+    if not isinstance(store, tirx.BufferStore) or not store.buffer.same_as(g) or store.predicate is not None:
+        return None
+    if not all(analyzer.can_prove_equal(a, b) for a, b in zip([*g.shape, *store.indices], [m, k, i, j], strict=True)):
+        return None
+    load = store.value
+    if not isinstance(load, tirx.BufferLoad) or load.predicate is not None:
+        return None
+    x = load.buffer
+    layout = layouts.get(x)
+    if not (isinstance(layout, CroutonLayout) and layout.bits == 8 and not layout.column_tiles and not layout.transposed):
+        return None
+    if x.dtype != "uint8" or x.strides or len(x.shape) != 2 or not all(isinstance(z, tirx.IntImm) for z in x.shape):
+        return None
+    rows, channels = map(int, x.shape)
+    if channels != 64 or rows % 64 or x.data in uses.views or not analyzer.can_prove_equal(x.elem_offset, 0):
+        return None
+    if x.data in uses.tile_views:
+        start, capacity = uses.tile_views[x.data]
+        if not analyzer.can_prove_equal(start % 2048, 0) or not analyzer.can_prove(start >= 0):
+            return None
+        if not analyzer.can_prove(start + rows * channels <= capacity):
+            return None
+    elif x.scope() != "global.vtcm" or x.data not in uses.private:
+        return None
+    root = uses.origins.get(x.data, x.data)
+    if root not in uses.private or root in uses.views or root.same_as(uses.origins.get(dst.buffer.data, dst.buffer.data)):
+        return None
+    row, col = load.indices
+    # A complete aligned panel must select a single row offset. Prove
+    # this for every lane rather than sampling the first element.
+    for coord in (row, col):
+        if any(isinstance(node, (tirx.Call, tirx.BufferLoad)) for node in _nodes(coord)):
+            return None
+    lane = tirx.Var("channel", "int32")
+    analyzer.bind(lane, ir.Range(0, channels))
+    starts = []
+    for panel in range(int(k) // channels):
+        select = {j: panel * channels + lane}
+        r, c = (analyzer.simplify(tirx.stmt_functor.substitute(z, select)) for z in (row, col))
+        bounds = analyzer.const_int_bound(analyzer.simplify(r - i))
+        if bounds.min_value != bounds.max_value or not 0 <= bounds.min_value <= rows - 64 or not analyzer.can_prove_equal(c, lane):
+            return None
+        starts.append(tirx.IntImm("int32", bounds.min_value))
+    return x[0, 0], starts
+
+
 def fuse_hmx_requant(mod, *, prepare_local=False):
     """Fuse a contiguous map after layout inference, or normalize its private local before validation."""
     build_gemm = ir.Op.get("tl.tileop.gemm").get_attr("TLOpBuilder")
@@ -500,6 +581,8 @@ def fuse_hmx_requant(mod, *, prepare_local=False):
             annotations["hexagon.requant_output"] = firsts
             return tirx.Evaluate(tirx.Call(call.dtype, call.op, call.args, annotations, call.span)), False
 
+        use_windows = not prepare_local and hexagon_arch(func.attrs.get("target") if func.attrs else None) == "v73"
+
         def rewrite(seq):
             out = []
             skip = False
@@ -512,8 +595,16 @@ def fuse_hmx_requant(mod, *, prepare_local=False):
                     fused = match_pair(out[-1].value, stmt, out[-2] if len(out) > 1 else None, following)
                     if fused is not None:
                         out[-1], skip = fused
-                        if "hexagon.requant_sum" in out[-1].value.annotations:
+                        gemm = out[-1].value
+                        if "hexagon.requant_sum" in gemm.annotations:
                             del out[-2]
+                        elif use_windows and len(out) > 1 and "hexagon.requant_byte" in gemm.annotations:
+                            dst = gemm.annotations["hexagon.requant_byte"][0]
+                            window = _match_window(gemm, out[-2], dst, analyzer, uses, layouts)
+                            if window is not None:
+                                annotations = dict(gemm.annotations)
+                                annotations["hexagon.hmx_window"] = window
+                                out[-2:] = [tirx.Evaluate(tirx.Call(gemm.dtype, gemm.op, gemm.args, annotations, gemm.span))]
                         continue
                 out.append(stmt)
             if len(out) == len(seq.seq):

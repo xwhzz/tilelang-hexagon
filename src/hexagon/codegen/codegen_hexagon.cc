@@ -1363,8 +1363,22 @@ void CodeGenTileLangHexagon::VisitExpr_(const CallNode *op,
             << op->args[i];
         PrintType(type->dtype, os);
       }
-      os << (i + 1 == first ? ">" : "");
     }
+    if (op->op.same_as(tl::hexagon_hmx_gemm_int_requant())) {
+      // Static channels and row starts for the single-tile gather, supplied
+      // only by the paired byte GEMM lowering.
+      if (auto window = op->annotations.Get("hexagon.hmx_window")) {
+        auto parts = Downcast<Array<Any>>(window.value());
+        ICHECK_GE(parts.size(), 2U);
+        for (const auto &part : parts) {
+          const auto *v = part.as<IntImmNode>();
+          ICHECK(v && v->value >= 0);
+          os << ", " << v->value;
+        }
+      }
+    }
+    if (first)
+      os << ">";
     os << "(";
     const char *separator = "";
     if (builtin->on_dma_queue) {

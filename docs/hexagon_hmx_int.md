@@ -272,3 +272,30 @@ When `rows` and `start` are multiples of four and `cols` spans whole
 32-column tiles, HVX can compute the selected maxima directly in
 the packed layout. The source and destination must be disjoint. A
 different window or an extra use of a staging buffer keeps the copies.
+
+## Shifted rows of byte tiles on v73
+
+The saturating byte path can read a sequence of contiguous 64-row slices
+directly from tiled activations. For example, these three slices start at
+rows 1, 64 and 127 in a 192-row input with 64 channels.
+
+```python
+a = T.alloc_shared((64, 192), "uint8")
+for i, j in T.Parallel(64, 192):
+    a[i, j] = x[i + 1 + (j // 64) * 63, j % 64]
+T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
+```
+
+Use the saturating per-column map above immediately after the product.
+The source `x` has the byte activation layout in grid VTCM and starts on
+a 2 KiB tile boundary. The compiler checks a whole-row extent for each
+slice, private storage, a single use of `a`, and paired weights. This
+path supports up to 16 slices, each 64 channels wide, with one output row
+tile. Other patterns keep the explicit gather.
+
+An aligned slice uses a deep read. A shifted slice takes one
+`activation.ub:single` read per 32 channels. Each read joins the suffix
+of one tile to the prefix of the next tile in the same channel panel.
+The weight panels follow the same order as in the materialized product.
+The byte addressing here is based on v73 experiments. The compiler does
+not synthesize padding or extend the available input region.
