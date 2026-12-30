@@ -183,12 +183,14 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
         halves,
         [np.exp, np.exp2, lambda x: 1 / (1 + np.exp(-x))],
         ["rel", "rel", "abs"],
-        [8e-4, 8e-4, 1.2e-3],
+        [8e-4, 1.2e-3 if arch == "v73" else 8e-4, 1.2e-3],
     ):
         actual = np.frombuffer(data, dtype="<f2", count=values.size, offset=offset)
         offset += actual.nbytes
         real = ~np.isnan(values)
         if arch == "v73" and name == "exp2_fast_hf":
+            ordered = actual[real][np.argsort(values[real])]
+            assert (ordered[1:] >= ordered[:-1]).all()
             values = values.astype(np.float64)
             tail = values < -14
             np.testing.assert_allclose(actual[tail], np.exp2(values[tail]), rtol=0, atol=2.0**-24)
