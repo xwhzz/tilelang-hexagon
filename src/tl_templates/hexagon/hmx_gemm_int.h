@@ -342,9 +342,35 @@ TL_HMX_GEMM void tl_hmx_byte_exact(HVX_Vector *out, const HVX_Vector *planes,
   }
 }
 
+// Accumulate one contiguous 64-row slice from a tiled activation. A
+// shifted panel draws the suffix of one tile and prefix of the next
+// in the same channel panel. The high field of Rt is their byte stride.
+template <int Channels, int Start>
+TL_HMX_INLINE void tl_hmx_int_slice(const uint8_t *a, const int8_t *b) {
+  constexpr int row = Start % 64;
+  constexpr int stride = Channels * 64;
+  a += (Start / 64) * stride;
+  if constexpr (row == 0) {
+    asm volatile("{ activation.ub = mxmem(%0, %1):deep\n"
+                 "  weight.b = mxmem(%2, %1):deep }" ::"r"(a),
+                 "r"(stride - 1), "r"(b)
+                 : "memory");
+  } else {
+    constexpr int offset = ((row >> 2) << 7) | (row & 3);
+#pragma clang loop unroll(full)
+    for (int panel = 0; panel < Channels / 32; ++panel) {
+      auto rs = reinterpret_cast<uintptr_t>(a + panel * 2048) | offset;
+      asm volatile("{ activation.ub = mxmem(%0, %1):single\n"
+                   "  weight.b = mxmem(%2, %3):deep }" ::"r"(rs),
+                   "r"(stride + 2047), "r"(b + panel * 2048), "r"(2047)
+                   : "memory");
+    }
+  }
+}
+
 // A zero row pitch denotes whole native byte tiles. Unaligned tile views
 // and ordinary rows go through one aligned tile, never an int32 matrix.
-template <bool Shared, bool Paired>
+template <bool Shared, bool Paired, int Channels = 0, int... Starts>
 TL_HMX_INLINE void tl_hexagon_hmx_gemm_int_requant(
     int M, int N, int K, uint8_t *c, int ldc, const uint8_t *a,
     int a_row_tile_bytes, const int8_t *b, int panel_bytes, const int32_t *bias,
@@ -370,8 +396,17 @@ TL_HMX_INLINE void tl_hexagon_hmx_gemm_int_requant(
       auto *tile = direct ? dst : stage;
       if constexpr (Shared)
         tl_hmx_unit_acquire();
-      tl_hmx_int_mac<Paired>(K, a + mt * a_row_tile_bytes,
-                             b + nt * panel_bytes);
+      if constexpr (sizeof...(Starts)) {
+        static_assert(Paired && Channels == 64);
+        asm volatile("mxclracc" ::: "memory");
+        int tap = 0;
+        (tl_hmx_int_slice<Channels, Starts>(a, b + nt * panel_bytes +
+                                                   tap++ * Channels * 64),
+         ...);
+      } else {
+        tl_hmx_int_mac<Paired>(K, a + mt * a_row_tile_bytes,
+                               b + nt * panel_bytes);
+      }
       for (int g = 0; g < groups; ++g) {
         if (exact) {
           auto *planes = reinterpret_cast<HVX_Vector *>(stage) + g * 64;

@@ -338,6 +338,14 @@ class GemmHMXInt(GemmHMX):
         byte = self.gemm_node.annotations.get("hexagon.requant_byte", None)
         summed = self.gemm_node.annotations.get("hexagon.requant_sum", None)
         if byte is not None or summed is not None:
+            window = self.gemm_node.annotations.get("hexagon.hmx_window", None)
+            options = {}
+            if window is not None:
+                origin, starts = window
+                rows, channels = origin.buffer.shape
+                a = T.access_ptr(origin, "r", rows * channels)
+                a_row_tile = 64 * channels
+                options["hexagon.hmx_window"] = [channels, *starts]
             has_addend = summed is not None
             if has_addend:
                 dst, column, bias, shift, gain, factor, tile = summed
@@ -400,6 +408,7 @@ class GemmHMXInt(GemmHMX):
                         T.access_ptr(scales[0], "r", size),
                         T.access_ptr(stage[0], "rw", scratch_bytes),
                         T.access_ptr(config[0], "rw", 4 * CONFIG_WORDS),
+                        annotations=options,
                     )
                 )
 
