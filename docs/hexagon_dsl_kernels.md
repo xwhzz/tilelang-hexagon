@@ -100,13 +100,14 @@ below -9.703125, where its value is under the smallest normal fp16. A map that r
 result to fp16 anyway, a SwiGLU into an fp16 activation or a softmax into an fp16 P,
 computes in fp16 to take them (`T.Cast("float16", ...)`).
 
-On v73, fast fp16 `T.exp2` evaluates 64 lanes in one register. It interpolates a
-32-interval correction to the linear relation between an exponent and the bit
-pattern of its result, using Q15 halfwords. The relative error is below 8e-4
-on [-14, 16). Smaller arguments give subnormals or zero with at most one
-subnormal step of absolute error. Inputs at or below -25 (including masked
-scores of negative infinity) return zero. Inputs at or above 16 return positive
-infinity. Standard math, fp32, and the v75 and v79 paths are unchanged.
+On v73, with `tl.enable_fast_math`, fp16 `T.exp2` evaluates 64 lanes in one
+register. It truncates the input to ten fractional bits to match the stride of
+the fp16 exponent field. An integer cubic corrects the fractional part.
+The relative error is below 1.2e-3 on [-14, 16). Smaller arguments give
+subnormals or zero with at most one subnormal step (2^-24) of absolute error.
+Inputs at or below -25, including masked scores of negative infinity, return
+zero. Inputs at or above 16 return positive infinity. The relative error
+bound for fast fp16 `T.exp2` on v79 remains 8e-4 on [-13, 15].
 
 Comparisons of vectors give lane masks, integers of the compared lanes' width, and a vector
 `T.Select` prints as `tl_vec_select` (`common.h`), one `vcmp` and one `vmux`; `vec_type` also

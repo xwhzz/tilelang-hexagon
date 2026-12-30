@@ -520,9 +520,9 @@ TL_DEVICE HVX_Vector tl_hvx_erf_fast_vsf(HVX_Vector x) {
 
 // ---------------------------------------------------------------------------
 // Fast variants on 64 fp16 lanes: exp, exp2 and sigmoid, which the
-// fp16 fast functions take (the others compute in fp32). About 1.5 fp16 ulps
-// relative for exp and exp2 and 2 ulps absolute for sigmoid, at a third to a
-// half of the cycles of two fp32 registers.
+// fp16 fast functions take (the others compute in fp32). The relative error for
+// exp and exp2 is below 0.08% on normal results in their supported ranges,
+// except for v73 exp2 (0.12%). Sigmoid has an absolute error below 0.0012.
 // ---------------------------------------------------------------------------
 TL_DEVICE HVX_Vector tl_hvx_splat_hf(float c) {
   __fp16 h = static_cast<__fp16>(c);
@@ -532,48 +532,29 @@ TL_DEVICE HVX_Vector tl_hvx_splat_hf(float c) {
 }
 
 #if __HVX_ARCH__ == 73
-// 64 independent exp2s. In an fp16 encoding, adding 1024 multiplies a
-// normal value by two. Thus for x = k + r and t = r mod 1 the code is
-//   1024 * (15 + k + r + d(t)),  d(t) = 2^t - 1 - t.
-// Truncation gives an exact half residual of either sign. For r < 0 the
-// negative Q15 residual supplies the borrow into the exponent, and its low
-// 15 bits index the same periodic correction as for r >= 0.
+// Truncate x to Q10 so the integer representation has the same stride as
+// the fp16 exponent field. For t = frac(x), the correction in units of
+// one mantissa bit is
+//   1024 * (2^t - 1 - t) ~= t * (t - 1) * (311 + 81 * t).
+// The two coefficients fit the least squares cubic with exact endpoints.
+// The periodic correction works for either sign of x. Keep the normal
+// relative error below 0.12% and the subnormal error within one ulp
+// of the rounded reference (one step of 2^-24).
 TL_HEXAGON_IEEE_ARITHMETIC static inline HVX_Vector
 tl_hvx_exp2_fast_vhf(HVX_Vector x) {
   x = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(x, tl_hvx_splat_hf(-25.0f)),
                          tl_hvx_splat_hf(16.0f));
-  HVX_Vector k = Q6_Vh_equals_Vhf(x);
-  HVX_Vector r = Q6_Vhf_vsub_VhfVhf(x, Q6_Vhf_equals_Vh(k));
   HVX_Vector q =
-      Q6_Vh_equals_Vhf(Q6_Vhf_vmpy_VhfVhf(r, tl_hvx_splat_hf(32768.0f)));
-
-  // Q15 samples at t = j/32 in the even slots of vlut16. Include rounding
-  // to Q10 (15.5) and subtract the mean interpolation error from curvature:
-  // round(32768 * (d(t) - 2^t * ln(2)^2 / (12 * 32^2)) + 15.5).
-  alignas(128) static constexpr int16_t table[64] = {
-      14,    0, -292,  0, -583,  0, -858,  0, -1116, 0, -1358, 0, -1582, 0,
-      -1789, 0, -1978, 0, -2149, 0, -2301, 0, -2434, 0, -2547, 0, -2641, 0,
-      -2714, 0, -2766, 0, -2797, 0, -2807, 0, -2794, 0, -2758, 0, -2699, 0,
-      -2617, 0, -2510, 0, -2378, 0, -2222, 0, -2039, 0, -1830, 0, -1594, 0,
-      -1330, 0, -1038, 0, -717,  0, -367,  0};
-  HVX_Vector bin = Q6_Vuh_vlsr_VuhR(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(32767)), 10);
-  HVX_Vector indices =
-      Q6_Vh_vadd_VhVh(Q6_Vb_vshuffe_VbVb(bin, bin), Q6_Vh_vsplat_R(256));
-  // Look up j and j+1 together. The last endpoint wraps to the first.
-  indices = Q6_V_vand_VV(indices, Q6_Vh_vsplat_R(0x1f1f));
-  HVX_Vector lut = *reinterpret_cast<const HVX_Vector *>(table);
-  HVX_VectorPair pair = Q6_Wh_vlut16_VbVhR(indices, lut, 0);
-  pair = Q6_Wh_vlut16or_WhVbVhR(pair, indices, lut, 1);
-  HVX_Vector f =
-      Q6_Vh_vmpyi_VhRb(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(1023)), 0x20202020);
-  HVX_Vector diff = Q6_Vh_vsub_VhVh(Q6_V_hi_W(pair), Q6_V_lo_W(pair));
-  HVX_Vector corr =
-      Q6_Vh_vadd_VhVh(Q6_V_lo_W(pair), Q6_Vh_vmpy_VhVh_s1_rnd_sat(f, diff));
-  HVX_Vector m = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh(q, corr), 5);
-  HVX_Vector code = Q6_Vh_vadd_VhVh(
-      m, Q6_Vh_vasl_VhR(Q6_Vh_vadd_VhVh(k, Q6_Vh_vsplat_R(15)), 10));
-  // Form tiny results ten exponents higher, then round to subnormals.
-  // The clamped endpoints -25 and 16 encode +0 and +infinity.
+      Q6_Vh_equals_Vhf(Q6_Vhf_vmpy_VhfVhf(x, tl_hvx_splat_hf(1024.0f)));
+  HVX_Vector t = Q6_Vh_vasl_VhR(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(1023)), 5);
+  HVX_Vector scale = Q6_Vh_vadd_VhVh(
+      Q6_Vh_vsplat_R(311), Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, Q6_Vh_vsplat_R(81)));
+  HVX_Vector quad =
+      Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, Q6_Vh_vadd_VhVh(t, Q6_Vh_vsplat_R(-32768)));
+  HVX_Vector code =
+      Q6_Vh_vadd_VhVh(Q6_Vh_vadd_VhVh(q, Q6_Vh_vsplat_R(15 << 10)),
+                      Q6_Vh_vmpy_VhVh_s1_rnd_sat(quad, scale));
+  // Form tiny results ten exponents higher and round to subnormals.
   HVX_Vector tail =
       Q6_Vhf_vmpy_VhfVhf(Q6_Vh_vadd_VhVh(code, Q6_Vh_vsplat_R(10 << 10)),
                          tl_hvx_splat_hf(1.0f / 1024));
