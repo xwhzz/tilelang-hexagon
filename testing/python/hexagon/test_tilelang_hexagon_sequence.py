@@ -1197,6 +1197,20 @@ def test_batch_independent_continuation(agent):
     assert result.board_wall_ns >= sum(result.item_ns)
 
 
+@pytest.mark.parametrize("agent", [([3, 4], "BATCH")], indirect=True)
+@pytest.mark.parametrize("limit", [40, 41])
+def test_bounded_independent_dispatch(agent, limit):
+    x, y = agent.buffer(128), agent.buffer(128)
+    add = agent.kernels[0]
+    left, right = [(add, 0, (x, 1))], [(add, 1, (y, 1))]
+    items = [left, agent.Independent(left, right, join=False), agent.Independent(left, right)]
+    agent.pipeline_batch(items, call_limit_ms=limit)
+    agent.close()
+    trace = agent._proc.stderr.read().decode()
+    for process in (0, 1):
+        assert trace.count(f"resident list {process}\n") == (2 if limit == 40 else 0)
+
+
 @pytest.mark.parametrize("agent", [([4, 3], "BATCH")], indirect=True)
 def test_batch_continuation_renews_each_deadline(agent):
     x, y = agent.buffer(128), agent.buffer(128)

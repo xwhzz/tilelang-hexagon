@@ -103,6 +103,7 @@ static void test_free(void *p) {
 #define TL_HEXAGON_USES_VTCM 1
 #define TL_OK 0
 #define TL_ERR_VTCM 1
+static int tl_vtcm_poisoned;
 static bool context_live;
 static int tl_vtcm_open(int) {
   assert(votes == 1 && unvotes == 0 && !context_live);
@@ -123,7 +124,11 @@ static int tl_vtcm_give() {
   assert(resources_live && owner == std::this_thread::get_id());
   resources_live = false;
   ++closed;
-  return 0;
+  if (failure == "release") {
+    __atomic_store_n(&tl_vtcm_poisoned, TL_ERR_VTCM, __ATOMIC_RELEASE);
+    return -1;
+  }
+  return failure == "give" ? -1 : 0;
 }
 static int tl_vtcm_close() {
   assert(context_live && !resources_live);

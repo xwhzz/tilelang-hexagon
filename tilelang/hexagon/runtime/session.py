@@ -103,7 +103,7 @@ _OP_FILL, _OP_INSPECT = 21, 22  # in-process client only
 _OP_DMA_ALLOC = 23
 _MAX_BATCH_ITEMS, _MAX_BATCH_BYTES = 256, 4 << 20
 _BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH, _BATCH_CONTINUE = range(5)
-_BATCH_GROUP, _GROUP_LISTS = 5, 128
+_BATCH_GROUP, _GROUP_LISTS, _RESIDENT_LIST = 5, 128, 256
 _MAX_LISTS, _MAX_WORK_MS, _MAX_WAIT_MS, _MAX_GROUP_MS = 15, 24, 12, 40
 _BATCH_STAGE_HEADER = struct.Struct("<6I")
 _ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
@@ -174,7 +174,7 @@ def _dispatch_source(calls: str) -> str:
     retain arguments until completion and publish the kernel's status."""
     return f"""
 // Prevent kernel frames from being inlined into the FastRPC dispatcher.
-static __attribute__((noinline)) AEEResult tl_session_invoke(int kernel, void** a) {{
+static __attribute__((noinline)) AEEResult tl_session_invoke(int kernel, void** a, tl_kernel_resources* list = nullptr) {{
   switch (kernel) {{
 {calls}  default: return AEE_EBADPARM;
   }}
@@ -188,7 +188,7 @@ static AEEResult tl_session_execution_close() {{
   return status == TL_OK ? AEE_SUCCESS : (AEEResult)({fastrpc.KERNEL_STATUS_BASE:#x} + status);
 }}
 
-// tl_hexagon_run_kernel owns take/give, including kernel-error cleanup.
+// Single kernels own their take/give, including kernel-error cleanup.
 static AEEResult tl_session_execute(int kernel, void** args) {{
   return tl_session_invoke(kernel, args);
 }}
@@ -199,8 +199,9 @@ static struct {{
   qurt_thread_t thread;
   qurt_sem_t go, done;
   void* stack;
-  int started, stopping, kernel;
-  void** args;
+  int started, stopping;
+  AEEResult (*run)(void*);
+  void* job;
   AEEResult status;
 }} tl_session_dispatch;
 
@@ -211,7 +212,7 @@ static void tl_session_worker(void*) {{
   for (;;) {{
     qurt_sem_down(&tl_session_dispatch.go);
     if (tl_session_dispatch.stopping) break;
-    tl_session_dispatch.status = tl_session_execute(tl_session_dispatch.kernel, tl_session_dispatch.args);
+    tl_session_dispatch.status = tl_session_dispatch.run(tl_session_dispatch.job);
     qurt_sem_up(&tl_session_dispatch.done);
   }}
   tl_session_dispatch.status = tl_session_execution_close();
@@ -263,13 +264,20 @@ static AEEResult tl_session_dispatch_open() {{
   return status;
 }}
 
-static AEEResult tl_session_dispatch_run(int kernel, void** args) {{
-  if (!tl_session_dispatch.started) return tl_session_execute(kernel, args);
-  tl_session_dispatch.kernel = kernel;
-  tl_session_dispatch.args = args;
+// The job and its captures live until done. As for a single kernel, the
+// QuRT go/done semaphore pair publishes the job and joins before reuse.
+template<typename Fn>
+static AEEResult tl_session_dispatch_job(Fn job) {{
+  if (!tl_session_dispatch.started) return job();
+  tl_session_dispatch.run = [](void* p) {{ return (*static_cast<Fn*>(p))(); }};
+  tl_session_dispatch.job = &job;
   qurt_sem_up(&tl_session_dispatch.go);
   qurt_sem_down(&tl_session_dispatch.done);
   return tl_session_dispatch.status;
+}}
+
+static AEEResult tl_session_dispatch_run(int kernel, void** args) {{
+  return tl_session_dispatch_job([=]() {{ return tl_session_execute(kernel, args); }});
 }}
 
 static AEEResult tl_session_dispatch_close() {{
@@ -327,8 +335,8 @@ def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict
         else:
             call = f"tl_session_kernel_{i}({_kernel_args(plans)})"
         parts.append(
-            f"static AEEResult tl_session_call_{i}(void** a) {{\n"
-            f"  (void)a;\n  return {fastrpc.run_kernel_entry(source, managed_session=managed)}([&]() {{ return {call}; }});\n}}\n"
+            f"static AEEResult tl_session_call_{i}(void** a, tl_kernel_resources* list) {{\n"
+            f"  (void)a;\n  return {fastrpc.run_kernel_entry(source, managed_session=managed)}([&]() {{ return {call}; }}, list);\n}}\n"
         )
         # Negative indices are private to the grouped dispatcher. Start the
         # next map after the current run has acquired its resources and
@@ -338,7 +346,7 @@ def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict
             f"    return {fastrpc.run_kernel_entry(source, managed_session=managed)}([&]() {{\n"
             f"      qurt_sem_up(tl_stage_wake); tl_stage_wake = nullptr; return {call}; }});\n"
         )
-    calls = "".join(f"  case {i}: return tl_session_call_{i}(a);\n" for i in range(len(kernels))) + "".join(ahead)
+    calls = "".join(f"  case {i}: return tl_session_call_{i}(a, list);\n" for i in range(len(kernels))) + "".join(ahead)
     max_params = max([len(plans) for _, _, plans in kernels] + [1])
     parts.append(_dispatch_source(calls))
     parts.append(f"""
@@ -420,6 +428,8 @@ static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* 
 #define TL_WORD {_WORD}
 #define TL_WHEN {_WHEN}
 #define TL_UNLESS {_UNLESS}
+#define TL_KERNEL_STATUS_BASE {fastrpc.KERNEL_STATUS_BASE:#x}
+#define TL_RESIDENT_LIST {_RESIDENT_LIST}
 #define TL_MAX_LISTS {_MAX_LISTS}
 #define TL_MAX_LIST_WAIT_MS {_MAX_WAIT_MS}
 #include <tl_templates/hexagon/session_pipeline.h>
@@ -1497,6 +1507,13 @@ static int run_batch_item(int cli, struct batch_item* item, int limit_ms) {{
     dma_sync(p, 4096);
   }}
   if (plan->control >= 0 && reset_control(plan->control, plan->st->stages)) return {_STREAM_ERROR};
+  // Only independent lists have no turns, streamed arguments or gang
+  // dependencies. Mark every RPC in a bounded chain, including join=False.
+  if (!item->lists && limit_ms <= {_MAX_GROUP_MS} &&
+      (item->kind == {_BATCH_INDEPENDENT} || item->kind == {_BATCH_CONTINUE}))
+    for (int i = 0; i < plan->count; ++i)
+      for (struct stage* part = &plan->st[i]; part; part = part->next)
+        part->flags = {_RESIDENT_LIST};
   int count = plan->count;
   plan->count = 0; // execute_pipeline takes ownership, even on failure
   return execute_pipeline(cli, plan->st, count, 1, limit_ms);

@@ -247,10 +247,30 @@ static inline int tl_hexagon_open(void) {{
   return -1;
 }}
 
+// A bounded resident list may reuse its execution thread's grant. Never
+// carry the grant through a kernel that can run without resources.
+struct tl_kernel_resources {{
+  bool held = false;
+
+  int release() {{
+    if (!held) return TL_OK;
+    held = false;
+    return tl_hexagon_give();
+  }}
+
+  int prepare(bool needs) {{
+    if (!needs) return release();
+    if (held) return TL_OK;
+    int status = tl_hexagon_take();
+    held = status == TL_OK;
+    return status;
+  }}
+}};
+
 // A kernel's run, between take and give; a nonzero status comes back from
 // run() as KERNEL_STATUS_BASE + status, an error FastRPC passes through.
 template <bool Cooperative = false, bool NeedsResources = true, typename Fn>
-static AEEResult tl_hexagon_run_kernel(Fn&& fn) {{
+static AEEResult tl_hexagon_run_kernel(Fn&& fn, tl_kernel_resources* list = nullptr) {{
 #if defined(TL_HEXAGON_USES_COOPERATIVE)
   int tl_rc = tl_resource_prepare(Cooperative);
   if (tl_rc != TL_OK) return (AEEResult)({KERNEL_STATUS_BASE:#x} + tl_rc);
@@ -258,7 +278,10 @@ static AEEResult tl_hexagon_run_kernel(Fn&& fn) {{
   static_assert(!Cooperative, "Cooperative kernel needs its runtime header");
   int tl_rc = TL_OK;
 #endif
-  if constexpr (!Cooperative && NeedsResources) tl_rc = tl_hexagon_take();
+  if constexpr (!Cooperative) {{
+    if (list) tl_rc = list->prepare(NeedsResources);
+    else if constexpr (NeedsResources) tl_rc = tl_hexagon_take();
+  }}
   if (tl_rc == TL_OK) {{
     if constexpr (std::is_void_v<decltype(fn())>)
       fn();
@@ -269,7 +292,7 @@ static AEEResult tl_hexagon_run_kernel(Fn&& fn) {{
       // Publish the body status before cleanup can record a secondary error.
       if (tl_rc != TL_OK) tl_resource_fail(&tl_resource_state, tl_rc);
 #endif
-      int tl_cleanup = tl_hexagon_give();
+      int tl_cleanup = list ? TL_OK : tl_hexagon_give();
       if (tl_rc == TL_OK) tl_rc = tl_cleanup;
     }}
   }}

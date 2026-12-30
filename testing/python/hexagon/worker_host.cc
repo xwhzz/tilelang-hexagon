@@ -299,6 +299,24 @@ int main(int argc, char **argv) {
     fail_create_after = -1;
     batch(6, 6, 4);
     assert(create_attempts == 2); // A failed spawn is never retried.
+  } else if (name == "reuse") {
+    for (int round = 0; round < 512; ++round) {
+      for (int n = 1; n <= 4; ++n) {
+        batch(n, n, n);
+        // Fail a different worker before a barrier, then reuse the same
+        // threads on a successful grid. The lowest failing id wins.
+        int bad = round % (n + 1);
+        auto body = [&](int i, uint8_t *) {
+          assert(resource_live);
+          ++pending;
+          ++callbacks;
+          return i == bad ? 37 : tl_grid_sync(i);
+        };
+        int status = tl_parallel_for<TrackedScope, true>(n, n, arenas(n), body);
+        assert(status == (bad == n ? TL_OK : bad ? TL_ERR_GRID : 37));
+        assert(opened == closed && drained == callbacks);
+      }
+    }
   } else if (name == "scope-failure" || name == "body-failure" ||
              name == "barrier-failure") {
     if (name == "scope-failure")
