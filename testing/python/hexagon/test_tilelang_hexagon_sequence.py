@@ -1182,6 +1182,54 @@ def test_batch_unequal_lists_join_and_publish(agent):
     assert _ints(x)[::32] == [127, 128]
 
 
+@pytest.mark.parametrize("agent", [([3, 4], "BATCH")], indirect=True)
+def test_batch_independent_continuation(agent):
+    x = agent.buffer(256)
+    left, right = x.at(0, 128), x.at(128, 128)
+    add, _, meet, _ = agent.kernels
+    # The mock rendezvous only completes if the right caller can enter
+    # the second RPC while the left caller is still in the first.
+    first = agent.Independent([(meet, 0, (left, 0))], [(add, 1, (right, 7))], join=False)
+    last = agent.Independent([(add, 0, (left, 5))], [(meet, 1, (right, 0)), (add, 1, (right, 2))])
+    result = agent.pipeline_batch([first, last, agent.Publish(x)], call_limit_ms=500)
+    assert _ints(x)[::32] == [5, 9]
+    assert len(result.item_ns) == 3 and min(result.item_ns) > 0
+    assert result.board_wall_ns >= sum(result.item_ns)
+
+
+@pytest.mark.parametrize("agent", [([4, 3], "BATCH")], indirect=True)
+def test_batch_continuation_renews_each_deadline(agent):
+    x, y = agent.buffer(128), agent.buffer(128)
+    add = agent.kernels[0]
+    # A negative add delays the mock by 50 ms per RPC.
+    slow = [(add, 0, (x, -1))]
+    fast = [(add, 1, (y, 3))]
+    items = [agent.Independent(slow, fast, join=i == 3) for i in range(4)]
+    result = agent.pipeline_batch(items, call_limit_ms=160)
+    assert result.board_wall_ns > 160_000_000 and max(result.item_ns) < 160_000_000
+    assert _ints(x)[0] == 4 and _ints(y)[0] == 12
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "BATCH")], indirect=True)
+@pytest.mark.parametrize("failure", ["late", "kernel", "transport"])
+def test_batch_continuation_drains_on_error(agent, failure):
+    x, y = agent.buffer(128), agent.buffer(128)
+    add, fail = agent.kernels[:2]
+    first = agent.Independent([(add, 0, (x, 1))], [(add, 1, (y, 2))], join=False)
+    bad = (add, 0, (x, -3)) if failure == "late" else (fail, 0, (x, 14 if failure == "transport" else 0x1003))
+    mid = agent.Independent([bad], [(add, 1, (y, 5))], join=False)
+    last = agent.Independent([(add, 0, (x, 99))], [(add, 1, (y, 6))])
+    with pytest.raises(TimeoutError if failure == "late" else RuntimeError, match="batch item 1"):
+        agent.pipeline_batch([first, mid, last, [(add, 0, (x, 101))]], call_limit_ms=20 if failure == "late" else 500)
+    if failure == "kernel":
+        agent.pipeline_batch([[(add, 0, (x, 7))]], call_limit_ms=500)
+        assert _ints(x)[0] == 8
+    else:
+        assert agent._closed
+        trace = agent._proc.stderr.read().decode()
+        assert "batch 0 -1 0 99\n" not in trace and "batch 0 -1 0 101\n" not in trace
+
+
 @pytest.mark.parametrize("agent", [([4, 3], "BATCH")], indirect=True)
 @pytest.mark.parametrize("failing", [0, 1])
 def test_batch_kernel_error_drains_peer_before_reuse(agent, failing):
@@ -1248,6 +1296,10 @@ def test_batch_validates_all_items_before_launch(agent):
     ):
         with pytest.raises(ValueError):
             agent.pipeline_batch([[a], bad], call_limit_ms=20)
+    pending = agent.Independent([a], [b], join=False)
+    for tail in ([], [agent.Publish(x)], [[a]], [agent.Independent([c], [b])], [agent.Independent([b], [a])]):
+        with pytest.raises(ValueError, match="join"):
+            agent.pipeline_batch([pending, *tail], call_limit_ms=20)
     for limit in (0, -1, True, 3.5, 2**31):
         with pytest.raises(ValueError, match="call_limit_ms"):
             agent.pipeline_batch([[a]], call_limit_ms=limit)
@@ -1262,7 +1314,7 @@ def test_batch_validates_all_items_before_launch(agent):
 
 
 @pytest.mark.parametrize("agent", [([3, 4, 3], "BATCH")], indirect=True)
-@pytest.mark.parametrize("damage", ["domain", "extra", "short", "offset", "depth", "dynamic"])
+@pytest.mark.parametrize("damage", ["domain", "extra", "short", "offset", "depth", "dynamic", "missing", "swapped"])
 def test_batch_native_validation_precedes_first_call(agent, damage):
     x = agent.buffer(128)
     a, b = [(agent.kernels[0], p, [x, 1]) for p in range(2)]
@@ -1271,6 +1323,10 @@ def test_batch_native_validation_precedes_first_call(agent, damage):
         data += bytes(1)
     elif damage == "short":
         data.pop()
+    elif damage == "missing":
+        struct.pack_into("<I", data, len(data) - 28 * 4, session._BATCH_CONTINUE)
+    elif damage == "swapped":
+        data = agent._batch_item(agent.Independent([b], [a], join=False))[0] + agent._batch_item(agent.Independent([a], [b]))[0]
     else:
         # Last item has a 6-word header and two 11-word schedules.
         pos, value = {"domain": (-11, 2), "offset": (-4, 128), "depth": (-26, 2), "dynamic": (-23, 32)}[damage]
