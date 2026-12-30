@@ -170,7 +170,10 @@ hexagon-clang++ (-mhmx -mhvx)  ─►  skel .so   ──adb/ssh push──►  c
 ```
 
 The late `InterleaveMaps` pass supplies loop scheduling hints. Heavy HVX math
-maps unroll by two to expose independent instruction chains. On v73 and v79, complete
+maps unroll by two to expose independent instruction chains. A hinted loop
+can use a trip count such as `T.min(tile, rows - start)` for a short final
+tile. The code generator evaluates a top-level min or max before the hints
+so each pragma still applies to the loop. On v73 and v79, complete
 contiguous FP16 maps that multiply one VTCM input by a constant or itself use
 `#pragma clang loop pipeline(disable)`. This rule requires disjoint input/output
 storage and changes no arithmetic or casts. It retains v73's IEEE arithmetic

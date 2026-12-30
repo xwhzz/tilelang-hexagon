@@ -331,6 +331,36 @@ def test_heavy_maps_unroll_by_two():
     assert "tl_hvx_sigmoid(" in lines[pragma + 2]
 
 
+def _partial_map():
+    @T.prim_func
+    def kernel(A: T.Tensor((70, 32), "float32"), B: T.Tensor((70, 32), "float32")):
+        with T.Kernel(3, num_workers=3) as bx:
+            for i in T.serial(T.min(32, 70 - bx * 32)):
+                for j in T.Parallel(32):
+                    B[bx * 32 + i, j] = T.sigmoid(A[bx * 32 + i, j])
+
+    return kernel
+
+
+def test_heavy_map_with_partial_last_tile():
+    lines = _source(_partial_map()).splitlines()
+    (pragma,) = [i for i, line in enumerate(lines) if "#pragma clang loop unroll_count(2)" in line]
+    assert lines[pragma + 1].strip().startswith("for (")
+    assert "tl_hvx_sigmoid(" in lines[pragma + 2]
+
+
+@pytest.mark.skipif(__import__("os").environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
+def test_partial_map_matches_torch():
+    import torch
+
+    kernel = tilelang.compile(_partial_map(), out_idx=[1], target="hexagon")
+    try:
+        x = torch.linspace(-4, 4, 70 * 32).reshape(70, 32)
+        torch.testing.assert_close(kernel(x), x.sigmoid(), rtol=2e-4, atol=2e-5)
+    finally:
+        kernel.adapter.close()
+
+
 def test_fast_division_by_a_constant_multiplies():
     @T.prim_func
     def kernel(A: T.Tensor((4, 256), "float32"), B: T.Tensor((4, 256), "float32")):

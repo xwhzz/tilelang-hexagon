@@ -1985,8 +1985,19 @@ void CodeGenTileLangHexagon::VisitStmt_(const ForNode *op) {
   auto outer_bases = loop_bases_;
   size_t outer_handles = loop_base_handles_.size();
   // Declarations must precede the pragmas, which still apply to this loop.
-  BindVectorRows(GetRef<tirx::For>(op));
-  BindLoopBases(GetRef<tirx::For>(op));
+  auto loop = GetRef<tirx::For>(op);
+  BindVectorRows(loop);
+  BindLoopBases(loop);
+  // Printing min/max can declare operand temporaries. Materialize such
+  // bounds before the hint so that clang sees a loop immediately after it.
+  Var limit;
+  if ((op->annotations.count(tl::attr::kHexagonUnrollCount) ||
+       op->annotations.count(tl::attr::kHexagonDisableSoftwarePipelining)) &&
+      (op->extent.as<MinNode>() || op->extent.as<MaxNode>())) {
+    limit = Var("limit", op->extent.dtype());
+    PrintStmt(tirx::Bind(limit, op->extent));
+    loop.CopyOnWrite()->extent = limit;
+  }
   if (auto count = op->annotations.Get(tl::attr::kHexagonUnrollCount)) {
     PrintIndent();
     stream << "#pragma clang loop unroll_count("
@@ -1996,7 +2007,9 @@ void CodeGenTileLangHexagon::VisitStmt_(const ForNode *op) {
     PrintIndent();
     stream << "#pragma clang loop pipeline(disable)\n";
   }
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::VisitStmt_(loop.get());
+  if (limit.defined())
+    var_idmap_.erase(limit.get());
   // The inherited printer keys these registrations by raw node address.
   // Remove them before the temporary row-buffer handles leave this scope.
   for (const auto &[buffer, row] : vector_rows_) {
