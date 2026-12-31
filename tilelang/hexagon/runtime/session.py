@@ -307,6 +307,9 @@ def _skel_headers(iface: str) -> str:
     )
 
 
+_OUTLINED_LOOP = re.compile(r"^static __attribute__\(\(noinline\)\) (?:TL_HEXAGON_IEEE_ARITHMETIC )?void (\w+)\(", re.MULTILINE)
+
+
 def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict[int, str] | None = None) -> str:
     """The session dispatcher, with indexed kernel entries. For separate kernel
     units, `external` supplies the generated resource preamble by index."""
@@ -320,7 +323,13 @@ def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict
         if external and i in external:
             parts += [external[i], f'extern "C" int tl_session_external_{i}(void**);\n']
         else:
-            parts.append(f"\n// ---- kernel {i}: {name} ----\n#define {name} tl_session_kernel_{i}\n{source}\n#undef {name}\n")
+            # Variants share a translation unit, and the entry macro cannot rename a longer token.
+            helpers = [h for h in _OUTLINED_LOOP.findall(source) if h.startswith(name + "_")]
+            parts.append(f"\n// ---- kernel {i}: {name} ----\n#define {name} tl_session_kernel_{i}\n")
+            parts.extend(f"#define {h} tl_session_{i}_{h}\n" for h in helpers)
+            parts.append(f"{source}\n")
+            parts.extend(f"#undef {h}\n" for h in helpers)
+            parts.append(f"#undef {name}\n")
     parts.append("\n" + fastrpc.RUN_KERNEL)
     parts.append("static qurt_sem_t* tl_stage_wake;\n")
     ahead = []
