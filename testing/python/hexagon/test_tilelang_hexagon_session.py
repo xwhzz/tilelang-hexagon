@@ -17,7 +17,7 @@ import torch
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime import fastrpc, session
 from tilelang.hexagon.runtime.config import domain_id, hlos
-from session_test_utils import HEAVY, N, dma_step, stamp
+from session_test_utils import HEAVY, N, build_offline, dma_step, stamp
 
 DEVICE = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
 MULTI_PROCESS = pytest.mark.skipif(
@@ -586,19 +586,45 @@ def test_concurrent_lowering_publishes_one_cache_entry(tmp_path, monkeypatch):
 
 def test_session_skel_dispatches_by_kernel():
     plans = fastrpc._plan([], [])
+    fill_source = "int32_t fill_kernel(float* a) { return 0; }"
     source = session.gen_dsp(
         "tl_session_x",
         [
-            ("fill_kernel", "int32_t fill_kernel(float* a) { return 0; }", plans),
+            ("fill_kernel", fill_source, plans),
             ("add_kernel", "int32_t add_kernel(float* a) { return 0; }", plans),
         ],
     )
     # Each kernel's entry takes its index, so equal names cannot collide.
-    assert "#define fill_kernel tl_session_kernel_0" in source
+    assert f"// ---- kernel 0: fill_kernel ----\n#define fill_kernel tl_session_kernel_0\n{fill_source}\n#undef fill_kernel\n" in source
     assert "#define add_kernel tl_session_kernel_1" in source
     assert "case 1: return tl_session_call_1(a, list);" in source
     # Resident buffers resolve by fd, once.
     assert "HAP_mmap_get(fd, &vaddr, &paddr)" in source
+
+
+def _outlined_scale(factor):
+    @T.prim_func
+    def scale(x: T.Tensor((256,), "float32"), y: T.Tensor((256,), "float32")):
+        with T.Kernel(1):
+            for group in T.serial(8, annotations={"hexagon.outline": 1}):
+                for j in T.Parallel(32):
+                    y[group * 32 + j] = x[group * 32 + j] * T.float32(factor)
+
+    return scale
+
+
+def test_session_builds_outlined_variants(tmp_path):
+    lowered = session.lower_kernels([(_outlined_scale(k), [1]) for k in (2, 3)])
+    assert all("void scale_kernel_group(" in src for _, src, _, _ in lowered)
+    build_offline(tmp_path, lowered)
+
+
+@DEVICE
+def test_session_runs_outlined_variants():
+    x = torch.arange(256, dtype=torch.float32)
+    with session.Session([(_outlined_scale(k), [1]) for k in (2, 3)]) as active:
+        for i in (1, 0, 1):
+            torch.testing.assert_close(active.kernels[i](x), x * (i + 2), rtol=0, atol=0)
 
 
 def _imported_bias(factor, offset):
