@@ -282,6 +282,27 @@ barrier and does not release resources or drain DMA. See the
   `SpecializeScalarBounds` checks up to two invariant bounds once
   before a small pair of nested loops. If either fails, the original
   loop still guards every read and write.
+
+- **Packing image patches.** On v73, v75 and v79, `PatchGather` uses HVX
+  shuffles to pack a CHW image into a matrix with one row per `P × P`
+  patch. Use a single `T.Parallel` map in output order, with patch rows
+  and columns first, then channels and pixels within each patch.
+
+  ```python
+  rows, cols = height // P, width // P
+  for gy, gx, c, y, x in T.Parallel(rows, cols, C, P, P):
+      patches[gy * cols + gx, c * P * P + y * P + x] = image[c, gy * P + y, gx * P + x]
+  ```
+
+  Reordering the axes or making an outer axis serial prevents the match.
+  Use distinct dense `T.alloc_shared` buffers of the same type. Both image
+  dimensions must be multiples of `P` and each image row must span at least
+  128 bytes. Supported sides are 8 and 16 for FP32, 8, 16 and 32 for FP16,
+  and 16 and 32 for signed or unsigned bytes. If the last group falls
+  short of 128 bytes, it ends at the right edge and rewrites overlapping
+  patches with identical values. Partial maps, offsets and fused arithmetic
+  keep their usual lowering. FP32 rows of 32 elements already vectorize.
+
 - **Interleaved fields.** For FP16 and FP32, a fixed zero-based serial or
   unrolled loop can read fields with a stride of 2, 3 or 4 and write
   contiguous arrays, or write all fields of an interleaved destination
