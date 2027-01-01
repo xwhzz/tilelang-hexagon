@@ -27,6 +27,7 @@ from engine.model.config import Config  # noqa: E402
 from engine.weights.evaluate import BundleModel  # noqa: E402
 from llm_test_utils import ARCH_COOPERATIVE, DEVICE, FP16_ARCH_COOPERATIVE, MULTI_PROCESS, STAGES  # noqa: E402
 from llm_test_utils import fp16_bundle as fp16_bundle  # noqa: E402
+from llm_test_utils import gptq_bundle as gptq_bundle  # noqa: E402
 from llm_test_utils import tiny_bundle as tiny_bundle  # noqa: E402
 
 
@@ -71,12 +72,19 @@ def _reference(model, tokens, n, n_forced):
 
 @DEVICE
 def test_decode_matches_the_reference(tiny_bundle):
-    _, _, _, path = tiny_bundle
-    prompt = [1, 523, 77, 1999, 3001, 12, 8, 4000]
-    n_forced, n = len(prompt), len(prompt) + 8 - 1
+    _check_decode(tiny_bundle[-1], [1, 523, 77, 1999, 3001, 12, 8, 4000], 8)
+
+
+@DEVICE
+def test_gptq_decode_matches_the_reference(gptq_bundle):
+    _check_decode(gptq_bundle[-1], [1, 523], 1, prefill_rows=None)
+
+
+def _check_decode(path, prompt, new_tokens, *, prefill_rows="auto"):
+    n_forced, n = len(prompt), len(prompt) + new_tokens - 1
     with torch.no_grad():
         ref_tokens, ref_logits, ref_scores = _reference(BundleModel(path), prompt, n, n_forced)
-    decoder = Decoder(path, max_pos=256, max_tokens=64, w8a8=False)
+    decoder = Decoder(path, max_pos=256, max_tokens=64, prefill_rows=prefill_rows, w8a8=False)
     try:
         for _ in range(2):  # the second call starts over from reset state
             decoder.reset()

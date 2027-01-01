@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "examples/hexagon/llm"))
 from engine.kernels.lfm.decode_q4 import make_decode, rope_tables  # noqa: E402
 from engine.runtime.lfm_q4 import DECODE  # noqa: E402
 from engine.weights import bundle  # noqa: E402
+from llm_test_utils import gptq_bundle as gptq_bundle  # noqa: E402
 from llm_test_utils import tiny_bundle as tiny_bundle  # noqa: E402
 from test_tilelang_hexagon_llm_lfm_decode_sim import _tool  # noqa: E402
 
@@ -156,13 +157,13 @@ int main(int argc, char **argv) {
 """
 
 
-def _lower(tmp_path, kernel, func):
-    ((name, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagonv79"})
+def _lower(tmp_path, kernel, func, arch="v79"):
+    ((name, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagon" + arch})
     (tmp_path / f"{kernel}.cc").write_text(src)
     return name, [func.buffer_map[p].name for p in func.params[:-3]]
 
 
-def _build(tmp_path, source, func, inputs):
+def _build(tmp_path, source, func, inputs, arch="v79"):
     headers = tmp_path / "tl_templates/hexagon"
     headers.mkdir(parents=True)
     for name, text in (("worker", ""), ("vtcm", ""), ("dma", DMA), ("cooperative", WORKERS)):
@@ -184,7 +185,7 @@ def _build(tmp_path, source, func, inputs):
     source = source.replace("WRITES", "\n".join(f"fwrite({a}, sizeof {a}, 1, out);" for a in OUTPUTS))
     driver.write_text(source)
     flags = [
-        "-mv79",
+        f"-m{arch}",
         "-mhvx",
         "-mhvx-length=128B",
         "-std=c++17",
@@ -199,31 +200,32 @@ def _build(tmp_path, source, func, inputs):
     return sizes
 
 
-def _simulate(tmp_path):
+def _simulate(tmp_path, arch="v79"):
     exe, inputs, output = (tmp_path / f for f in ("sim", "in.bin", "out.bin"))
     subprocess.run(
-        [_tool("hexagon-sim"), "-mv79", "--simulated_returnval", exe, "--", inputs, output], cwd=tmp_path, check=True, timeout=300
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", inputs, output], cwd=tmp_path, check=True, timeout=300
     )
     return output
 
 
-def test_q4_loop_matches_exact_prefix(tiny_bundle, tmp_path):
-    c, _, _, path = tiny_bundle
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_q4_loop_matches_exact_prefix(gptq_bundle, tmp_path, arch):
+    c, path = gptq_bundle
     h = bundle.read_header(path)
     shapes = {k: tuple(v["shape"]) for k, v in h["tensors"].items()}
     plain = make_decode(c, shapes, 64, 8)
     stream = make_decode(c, shapes, 64, 8, stream=True).with_attr("global_symbol", "stream_decode")
     source = DRIVER
     for kernel, func in (("plain", plain), ("stream", stream)):
-        name, args = _lower(tmp_path, kernel, func)
+        name, args = _lower(tmp_path, kernel, func, arch)
         source = source.replace(kernel.upper() + "_CALL", f"{name}({', '.join(args)}, 0, n, 2)")
-    sizes = _build(tmp_path, source, stream, args[: len(DECODE) + 2])
+    sizes = _build(tmp_path, source, stream, args[: len(DECODE) + 2], arch)
     with (tmp_path / "in.bin").open("wb") as f:
         for key in DECODE:
             f.write(bundle.map_tensor(path, h, key).numpy().tobytes())
         for t in rope_tables(c, 64):
             f.write(t.numpy().tobytes())
-    with _simulate(tmp_path).open("rb") as f:
+    with _simulate(tmp_path, arch).open("rb") as f:
 
         def read(steps, streamed):
             data = {a: np.fromfile(f, np.int32, sizes[a]) for a in OUTPUTS}

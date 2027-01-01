@@ -94,16 +94,24 @@ device results.
 |---|---|---:|---:|
 | Qwen3-8B | bf16 (#544) | 9.8812 | — |
 | Qwen3-8B | RTN Q4 (#544) | 10.4336 | — |
-| Qwen3-8B | GPTQ Q4 | **10.0273** | **10.0273** |
+| Qwen3-8B | GPTQ Q4 before the scale search | **10.0273** | **10.0273** |
 | Qwen3-0.6B | bf16 | 21.306 | — |
 | Qwen3-0.6B | RTN Q4 | 26.464 | — |
-| Qwen3-0.6B | GPTQ Q4 (#577) | 23.244 | — |
+| Qwen3-0.6B | GPTQ Q4 with signed scales | **22.5728** | — |
 
 On 8B, GPTQ raised perplexity by 1.48% over bf16 and RTN by 5.59%.
 The phone and host GPTQ scores agree to all four reported decimal places.
-The 0.6B GPTQ check also used 32 calibration windows. Its tied embedding
-and output head are supported only on the host. The device kernels
-require untied weights.
+
+For Qwen3-0.6B, both conversions below used the same 32 training
+windows and 16 test windows. The earlier GPTQ bundle scored 23.2438
+on those test windows.
+
+| Model | Float | GPTQ before | GPTQ with signed scales |
+|---|---:|---:|---:|
+| Qwen3-0.6B | 21.3064 | 23.2694 | **22.5728** |
+
+Qwen3-0.6B's tied embedding and output head are supported only on the
+host. The device kernels require untied weights.
 
 GPTQ changes only the 4-bit codes and scales. The bundle format and kernels
 are those of RTN, so throughput is the same. Alternating RTN and GPTQ

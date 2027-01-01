@@ -113,6 +113,7 @@ def test_panel_requantization(arch, tmp_path):
     scales = torch.rand(2, 128, 32).half() / 32
     scales[:, ::64] = 0
     scales[:, 1::64] *= 0.001
+    scales[:, :, ::2].neg_()  # A positive extreme can map to the -8 code.
     raw[:, 2::64] = -8
     raw[:, 3::64] = 7
     args = [pack_panel(raw, 4), scales.transpose(1, 2), torch.empty(4, 64, 2048, dtype=torch.uint8), torch.empty(4, 64)]

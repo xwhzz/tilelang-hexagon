@@ -5,6 +5,9 @@ packs a checkpoint and tokenizes text, and TileLang kernels on the DSP run
 prefill, decode and sampling. An [exported package](docs/native.md) does without
 the host.
 
+4-bit GPTQ fits a signed scale per group with a short search. Bundles packed
+before that still load, and packing them again improves their quality.
+
 ## Guides
 
 | Guide | Contents |
