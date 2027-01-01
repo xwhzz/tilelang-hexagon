@@ -64,6 +64,9 @@ vectorized, and fp16 computes in fp32 and rounds once. Vector `T.min`/`T.max` pr
 `tl_vec_min`/`tl_vec_max` (`common.h`), one HVX `vmin`/`vmax` for every lane type. HVX fp16
 qfloat arithmetic flushes subnormal results (below 2^-14) to zero.
 
+`T.abs(x)` clears the sign bit of computed fp16 and fp32 vectors in one HVX instruction per
+full register, while clang still takes partial registers apart lane by lane.
+
 The functions aim at fp32 accuracy. Under the `tl.enable_fast_math` pass config, `LowerMath`
 picks fast variants instead (`tl_hvx_<fn>_fast`), and a float division becomes
 `tl_hvx_div_fast`, or a multiply by the reciprocal of a constant divisor: fp16-grade accuracy

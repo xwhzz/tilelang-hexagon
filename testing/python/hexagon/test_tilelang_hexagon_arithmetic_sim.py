@@ -94,6 +94,102 @@ def _source(func, arch="v73", scalar=False):
         return str(tilelang.lower(func, target=target, enable_host_codegen=False, enable_device_compile=False).kernel_source)
 
 
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+@pytest.mark.parametrize(
+    ("dtype", "kind"),
+    [(dtype, kind) for dtype in ("float16", "float32") for kind in ("computed", "same_loop", "two_maps", "absmax", "load")]
+    + [("float32", "beside_int16")],
+)
+def test_vector_magnitude(arch, dtype, kind, tmp_path):
+    # A single register per row lets clang forward the stores into the reduction.
+    lanes = 128 // np.dtype(dtype).itemsize
+    width = {"two_maps": 128, "absmax": 8 * lanes}.get(kind, 4096)
+    y_dtype = "int16" if kind == "beside_int16" else dtype
+    blocks = 4096 // width
+    columns = lanes if kind == "absmax" else width
+
+    def affine(x):
+        return x * T.cast(2, dtype) + T.cast(1, dtype)
+
+    @T.prim_func
+    def kernel(x: T.Tensor((blocks, width), dtype), y: T.Tensor((blocks, width), y_dtype), z: T.Tensor((blocks, columns), dtype)):
+        with T.Kernel(blocks) as t:
+            if kind == "absmax":
+                a = T.alloc_shared((8, lanes), dtype)
+                r = T.alloc_shared((lanes,), dtype)
+                for i, j in T.Parallel(8, lanes):
+                    a[i, j] = affine(x[t, i * lanes + j])
+                T.reduce_absmax(a, r, dim=0)
+                T.copy(r, z[t, :])
+            elif kind == "two_maps":
+                b = T.alloc_shared((width,), dtype)
+                for i in T.Parallel(width):
+                    b[i] = affine(x[t, i])
+                for i in T.Parallel(width):
+                    z[t, i] = T.abs(b[i])
+            else:
+                for i in T.Parallel(width):
+                    if kind == "same_loop":
+                        y[t, i] = affine(x[t, i])
+                        z[t, i] = T.abs(y[t, i])
+                    elif kind == "computed":
+                        z[t, i] = T.abs(affine(x[t, i]))
+                    else:
+                        z[t, i] = T.abs(x[t, i])
+                        if kind == "beside_int16":
+                            y[t, i] = y[t, i] + T.int16(1)
+
+    source = _source(kernel, arch).replace("#include <tl_templates/hexagon/vtcm.h>", "")
+    if kind == "beside_int16":
+        assert "tl_hvx_fabs(*(float64*)" in source  # 64 fp32 lanes span two HVX registers.
+    prelude = """
+#include <cstdio>
+#include <hexagon_standalone.h>
+alignas(128) static unsigned char arena[4096];
+static unsigned char *tl_vtcm_arena() { return arena; }
+static unsigned tl_vtcm_shared_high_water;
+"""
+    ctype = "half" if dtype == "float16" else "float"
+    main = f"""
+alignas(128) static {ctype} x[4096], z[{blocks * columns}];
+alignas(128) static {"int16_t" if kind == "beside_int16" else ctype} y[4096];
+int main(int argc, char **argv) {{
+  SIM_ACQUIRE_HVX; SIM_SET_HVX_DOUBLE_MODE;
+  FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+  if (!in || !out || fread(x, sizeof(x), 1, in) != 1) return 1;
+  if (kernel_kernel(x, y, z) || fwrite(z, sizeof(z), 1, out) != 1) return 2;
+  return fclose(out);
+}}
+"""
+    driver, exe, inputs, output = (tmp_path / n for n in ("abs.cc", "abs", "inputs", "output"))
+    driver.write_text(prelude + source + main)
+    flags = [f"-m{arch}", "-mhvx", "-O2", "-std=c++17", "-I", str(Path(__file__).resolve().parents[3] / "src")]
+    flags += ["-mllvm", "--disable-handle-qfp", "-mllvm", "-hexagon-insert=false"]
+    subprocess.run([_tool("hexagon-clang++"), *flags, driver, "-o", exe], check=True, timeout=180)
+    # The C++ is vectorized even when the optimized loop extracts every lane.
+    asm = subprocess.check_output([_tool("hexagon-llvm-objdump"), "-d", "--disassemble-symbols=kernel_kernel", exe], text=True)
+    assert "vand(" in asm
+    assert not re.search(r"\b(?:vinsert|vextract)\b|__(?:extendhf|truncsf)", asm)
+
+    if kind in ("load", "beside_int16"):
+        assert "vmemu(" not in asm  # An aligned load can issue with the mask and store.
+        # Check the sign and payload directly, before any arithmetic can quiet NaNs.
+        x, _ = _inputs(dtype, 4096)
+        x[2048:] = -x[:2048]
+        expected = np.abs(x)
+    else:
+        x = np.random.default_rng(73).integers(-128, 129, 4096).astype(dtype) / 16
+        expected = np.abs(x * 2 + 1)
+        if kind == "absmax":
+            expected = expected.reshape(blocks, 8, lanes).max(axis=1)
+    inputs.write_bytes(x.tobytes())
+    subprocess.run(
+        [_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", inputs, output], cwd=tmp_path, check=True, timeout=180
+    )
+    assert output.read_bytes() == expected.tobytes()
+
+
 def _integer_cast_kernel(dtype, lanes, workers=None):
     blocks = 4 if workers else 1
 

@@ -849,17 +849,42 @@ TL_HVX_MATH(erf_fast, tl_hvx_erf_fast_vsf)
 #undef TL_HVX_MATH
 #undef TL_HVX_MATH_HF
 
-// |x| is one vector and that clears the sign bit; clang scalarizes a float
-// vector fabs on HVX.
-template <int N>
-TL_DEVICE vec_type<float, N> tl_hvx_fabs(const vec_type<float, N> &x) {
-  typedef int32_t bits_t __attribute__((ext_vector_type(N)));
-  return (typename vec_type<float, N>::nat_t)((bits_t)x.v & 0x7fffffff);
+// A shuffle keeps the wide load intact so clang can pipeline the loop.
+template <int I, typename V, int... L>
+TL_DEVICE HVX_Vector tl_hvx_register(const V &v,
+                                     std::integer_sequence<int, L...>) {
+  return (HVX_Vector)__builtin_shufflevector(v, v, (I * 32 + L)...);
 }
-template <int N>
-TL_DEVICE vec_type<half, N> tl_hvx_fabs(const vec_type<half, N> &x) {
-  typedef int16_t bits_t __attribute__((ext_vector_type(N)));
-  return (typename vec_type<half, N>::nat_t)((bits_t)x.v & (int16_t)0x7fff);
+
+template <int N, typename T, int... I>
+TL_DEVICE vec_type<T, N>
+tl_hvx_fabs_registers(const vec_type<T, N> &x,
+                      std::integer_sequence<int, I...>) {
+  using V = typename vec_type<T, N>::nat_t;
+  typedef int32_t Words __attribute__((ext_vector_type(N * sizeof(T) / 4)));
+  using Lanes = std::make_integer_sequence<int, 32>;
+  // Share the halfword splat with the fast fp16 sigmoid.
+  HVX_Vector mask =
+      sizeof(T) == 4 ? tl_hvx_bits(0x7fffffff) : Q6_Vh_vsplat_R(0x7fff);
+  // Match the native vector's padding, but only shuffle the live registers.
+  HVX_Vector regs[sizeof(V) / 128] = {
+      Q6_V_vand_VV(tl_hvx_register<I>((Words)x.v, Lanes{}), mask)...};
+  return __builtin_bit_cast(V, regs);
+}
+
+// Hexagon clang 19 folds a generic sign mask on computed lanes back to
+// llvm.fabs and scalarizes it, even across a store followed by a load.
+template <int N, typename T>
+TL_DEVICE vec_type<T, N> tl_hvx_fabs(const vec_type<T, N> &x) {
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, half>);
+  using V = typename vec_type<T, N>::nat_t;
+  if constexpr (N * sizeof(T) % 128 != 0) {
+    using Bits = typename vec_type<T, N>::mask_t::nat_t;
+    return (V)((Bits)x.v & (Bits)(sizeof(T) == 4 ? 0x7fffffff : 0x7fff));
+  } else {
+    return tl_hvx_fabs_registers(
+        x, std::make_integer_sequence<int, N * sizeof(T) / 128>{});
+  }
 }
 TL_DEVICE float tl_hvx_fabs(float x) { return __builtin_fabsf(x); }
 TL_DEVICE float tl_hvx_fabs(const half &x) { return __builtin_fabsf((float)x); }
