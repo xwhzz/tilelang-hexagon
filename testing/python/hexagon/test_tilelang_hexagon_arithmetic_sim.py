@@ -1015,6 +1015,103 @@ int main(int argc, char **argv) {
     )
 
 
+def _integer_cast_source(arch):
+    @T.prim_func
+    def cast(
+        A: T.Tensor((256,), "int8"),
+        B: T.Tensor((256,), "uint8"),
+        C: T.Tensor((256,), "uint16"),
+        D: T.Tensor((256,), "int32"),
+        E: T.Tensor((256,), "uint32"),
+        H: T.Tensor((5, 256), "float16"),
+        F: T.Tensor((256,), "float32"),
+    ):
+        with T.Kernel(1):
+            for i in T.Parallel(256):
+                H[0, i] = T.cast(A[i], "float16")
+                H[1, i] = T.cast(B[i], "float16")
+            for i in T.Parallel(256):
+                H[2, i] = T.cast(C[i], "float16")
+                H[3, i] = T.cast(D[i], "float16")
+                H[4, i] = T.cast(E[i], "float16")
+                F[i] = T.cast(E[i], "float32")
+
+    return _source(cast, arch)
+
+
+def _cast_compiler(arch):
+    src = Path(__file__).resolve().parents[3] / "src"
+    return [_tool("hexagon-clang++"), f"-m{arch}", "-mhvx", "-mhvx-length=128B", "-O2", "-std=c++17", "-I", str(src)]
+
+
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_integer_cast_ir(arch):
+    if not os.environ.get("HEXAGON_TOOLS_ROOT") and not shutil.which("hexagon-clang++"):
+        pytest.skip("needs the Hexagon compiler")
+    # Stop before instruction selection. On clang 19 even compiling the old
+    # word-to-half conversion to assembly can hang.
+    cmd = [*_cast_compiler(arch), "-x", "c++", "-", "-S", "-emit-llvm", "-o", "-"]
+    ir = subprocess.run(cmd, input=_integer_cast_source(arch), check=True, text=True, capture_output=True, timeout=30).stdout
+    assert not re.findall(r"[su]itofp <\d+ x i(?:8|32)> .* to <\d+ x half>", ir)
+    assert not re.findall(r"uitofp <\d+ x i32> .* to <\d+ x float>", ir)
+    assert "vconv.sf.w" in ir
+
+
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v79"])
+def test_integer_cast_lanes(arch, tmp_path):
+    driver = tmp_path / "cast.cc"
+    driver.write_text(
+        _integer_cast_source(arch)
+        + """
+#include <cstdio>
+alignas(512) static int8_t a[256];
+alignas(512) static uint8_t b[256];
+alignas(512) static uint16_t c[256];
+alignas(512) static int32_t d[256];
+alignas(512) static uint32_t e[256];
+alignas(512) static half h[5 * 256];
+alignas(512) static float f[256];
+__attribute__((noinline)) TL_HEXAGON_IEEE_ARITHMETIC
+static int check_widths(const int32_t32 *x, const uint16_t128 *y, const uint32_t16 *z, FILE *out) {
+  half32 partial(*x);
+  half128 wide(*y);
+  float16 words(*z);
+  return !fwrite(&partial, sizeof partial, 1, out) || !fwrite(&wide, sizeof wide, 1, out) ||
+         !fwrite(&words, sizeof words, 1, out);
+}
+int main() {
+  FILE *in = fopen("in", "rb"), *out = fopen("out", "wb");
+  if (!in || !out || !fread(a, sizeof a, 1, in) || !fread(b, sizeof b, 1, in) ||
+      !fread(c, sizeof c, 1, in) || !fread(d, sizeof d, 1, in) || !fread(e, sizeof e, 1, in) ||
+      cast_kernel(a, b, c, d, e, h, f) || !fwrite(h, sizeof h, 1, out) || !fwrite(f, sizeof f, 1, out) ||
+      check_widths((int32_t32*)d, (uint16_t128*)c, (uint32_t16*)e, out)) return 1;
+  return fclose(out);
+}
+"""
+    )
+    obj, exe = tmp_path / "cast.o", tmp_path / "cast"
+    # Compile apart from linking. Otherwise the driver starts the compiler as
+    # a process of its own, which outlives the timeout if it hangs.
+    subprocess.run([*_cast_compiler(arch), "-c", driver, "-o", obj], check=True, timeout=30)
+    subprocess.run([*_cast_compiler(arch), obj, "-o", exe], check=True)
+    values = np.arange(256)
+    inputs = [values.astype(dtype) for dtype in ("int8", "uint8", "uint16", "int32", "uint32")]
+    # Adjacent lanes differ. Include ties in both directions, overflow, and
+    # unsigned words whose two rounded halves would sum to the wrong float.
+    for x in inputs[2:]:
+        x[:8] = [2049, 2051, 32769, 65504, 65519, 65520, 65521, np.iinfo(x.dtype).max]
+    inputs[3][8:12] = [-(2**31), -65520, -65519, -2051]
+    inputs[4][8:12] = [91750603, 2441879935, 2**31, 2**31 + 129]
+    (tmp_path / "in").write_bytes(b"".join(x.tobytes() for x in inputs))
+    subprocess.run([_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe], cwd=tmp_path, check=True, timeout=30)
+    with np.errstate(over="ignore"):
+        expected = b"".join(x.astype(np.float16).tobytes() for x in inputs) + inputs[-1].astype(np.float32).tobytes()
+        expected += inputs[3][:32].astype(np.float16).tobytes() + inputs[2][:128].astype(np.float16).tobytes()
+        expected += inputs[4][:16].astype(np.float32).tobytes()
+    assert (tmp_path / "out").read_bytes() == expected
+
+
 @SIMULATOR
 @pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
 def test_int16_to_half_rounds_to_nearest_even(arch, tmp_path):

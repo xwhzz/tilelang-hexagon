@@ -185,6 +185,31 @@ template <typename T, int N> struct __attribute__((may_alias)) vec_type {
       wide_t w = __builtin_convertvector(o.v, wide_t);
       tl_vec_vconv_sf_w<N>(&v, &w);
 #if defined(__HVX__) && __HVX_ARCH__ >= 73 && __HVX_LENGTH__ == 128
+    } else if constexpr (std::is_same_v<T, float> &&
+                         std::is_same_v<U, uint32_t> &&
+                         (N == 16 || N % 32 == 0)) {
+      // Clang 19 rounds twice or hangs. Halve high-bit words with a
+      // sticky bit to preserve ties, then double exactly via the exponent.
+      auto high = o.v >> 31;
+      auto scaled = (o.v >> high) | (o.v & high);
+      constexpr int lanes = N == 16 ? 32 : N;
+      typedef int32_t words __attribute__((ext_vector_type(lanes)));
+      words w{};
+      __builtin_memcpy(&w, &scaled, sizeof(scaled));
+      tl_vec_vconv_sf_w<lanes>(&w, &w);
+      __builtin_memcpy(&scaled, &w, sizeof(scaled));
+      v = __builtin_bit_cast(nat_t, scaled + (high << 23));
+    } else if constexpr (std::is_same_v<T, half> && std::is_integral_v<U> &&
+                         sizeof(U) == 1 && N % 128 == 0) {
+      // Clang 19 interleaves byte lanes. All byte values fit in int16.
+      v = vec_type<half, N>(vec_type<int16_t, N>(o)).v;
+    } else if constexpr (std::is_same_v<T, half> &&
+                         ((std::is_integral_v<U> && sizeof(U) == 4 &&
+                           N % 32 == 0) ||
+                          (std::is_same_v<U, uint16_t> && N % 128 == 0))) {
+      // Clang 19 swaps registers or hangs. Float represents every
+      // integer up to the half overflow threshold exactly.
+      v = vec_type<half, N>(vec_type<float, N>(o)).v;
     } else if constexpr (((std::is_same_v<U, float> &&
                            std::is_same_v<T, int32_t>) ||
                           (std::is_same_v<U, half> &&
