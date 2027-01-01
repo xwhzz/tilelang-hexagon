@@ -955,6 +955,50 @@ int main(int argc, char **argv) {
     assert out.read_bytes() == np.arange(-32768, 32768, dtype=np.int16).astype(np.float16).tobytes()
 
 
+@SIMULATOR
+@pytest.mark.parametrize("arch", ["v73", "v75", "v79"])
+def test_rounded_byte_products(arch, tmp_path):
+    # Built with the runtime's own options. One of clang's passes, which they
+    # turn off, aborted on either loop.
+    from tilelang.hexagon.runtime.fastrpc import gen_cmake
+
+    n = 65536
+
+    @T.prim_func
+    def maps(A: T.Tensor((n,), "uint8"), B: T.Tensor((n,), "uint8"), P: T.Tensor((n,), "uint8"), S: T.Tensor((n,), "uint8")):
+        with T.Kernel(1):
+            for i in T.Parallel(n):
+                P[i] = T.cast((T.cast(A[i], "int32") * T.cast(B[i], "int32") + 128) >> 8, "uint8")
+            for i in T.Parallel(n):
+                a = (T.cast(A[i], "int32") * 21000 + 128) >> 8
+                b = (T.cast(B[i], "int32") * 9000 + 128) >> 8
+                S[i] = T.cast(T.clamp((a + b + 64) >> 7, 0, 255), "uint8")
+
+    driver = tmp_path / "maps.cc"
+    driver.write_text(
+        _source(maps, arch)
+        + """
+#include <cstdio>
+alignas(128) static uint8_t a[65536], b[65536], y[2][65536];
+int main(int argc, char **argv) {
+  for (int i = 0; i < 65536; ++i) a[i] = i >> 8, b[i] = i;
+  FILE *out = fopen(argv[1], "wb");
+  if (!out || maps_kernel(a, b, y[0], y[1]) || fwrite(y, sizeof y, 1, out) != 1) return 1;
+  return fclose(out);
+}
+"""
+    )
+    options = re.search(r'CMAKE_CXX_FLAGS "\$\{CMAKE_CXX_FLAGS\} (.*)"\)', gen_cmake("maps", "/templates", agent=True))[1].split()
+    src = Path(__file__).resolve().parents[3] / "src"
+    exe, out = tmp_path / "maps", tmp_path / "out"
+    build = [_tool("hexagon-clang++"), f"-m{arch}", "-mhvx-length=128B", "-O2", "-std=c++17", *options, "-I", str(src), driver, "-o", exe]
+    subprocess.run(build, check=True, timeout=180)
+    subprocess.run([_tool("hexagon-sim"), f"-m{arch}", "--simulated_returnval", exe, "--", out], cwd=tmp_path, check=True, timeout=180)
+    a, b = np.divmod(np.arange(n), 256)
+    total = (((a * 21000 + 128) >> 8) + ((b * 9000 + 128) >> 8) + 64) >> 7
+    assert out.read_bytes() == np.stack([(a * b + 128) >> 8, total.clip(0, 255)]).astype(np.uint8).tobytes()
+
+
 def test_generated_arithmetic_on_device(tmp_path):
     target = _device_target()
     from tilelang.hexagon.runtime.session import Session
