@@ -14,6 +14,29 @@ from .q4_layout import GROUP
 from .rtn import rtn
 
 
+def q4_scale(w: torch.Tensor, energy: torch.Tensor) -> torch.Tensor:
+    """Fit one signed step per row of a group, weighting columns by the Hessian diagonal."""
+    lo, hi = w.amin(1, keepdim=True), w.amax(1, keepdim=True)
+    peak = torch.maximum(-lo, hi)
+    # Map the larger extreme to -8, the extra level of a signed nibble.
+    step = peak.clamp_min(1e-10) / 8
+    base = torch.where(-lo >= hi, step, -step)
+    # Include the original symmetric step to bound the weighted rounding error.
+    symmetric = (2 * peak / 15).clamp_min_(1e-12)
+
+    def cost(step):
+        error = (w / step).round_().clamp_(-8, 7).mul_(step).sub_(w).square_()
+        return error.mul_(energy).sum(1, keepdim=True)
+
+    scale, best = base, cost(base)
+    for ratio in (0.96, 0.92, 0.88, 0.84, 0.80, 1.04, 1.08, None):
+        step = symmetric if ratio is None else base * ratio
+        loss = cost(step)
+        scale = torch.where(loss < best, step, scale)
+        best = torch.minimum(best, loss)
+    return scale
+
+
 def _scale_zero(w: torch.Tensor, bits: int):
     """Symmetric: scale per row of w [N, g], zero 2^(bits-1)."""
     maxq = 2**bits - 1
@@ -30,18 +53,19 @@ def gptq(W: torch.Tensor, H: torch.Tensor, bits: int, group: int | None, blocksi
 
 def _gptq_factor(H, percdamp=0.01):
     """Consume one input Hessian. Share the inverse factor across its projections."""
-    dead = H.diagonal() == 0
+    energy = H.diagonal().clone()
+    dead = energy == 0
     H[dead, dead] = 1
     # Reduce a contiguous diagonal as in LFM2, without allocating a K x K identity.
     H.diagonal().add_(percdamp * torch.diag(H).mean())
     H = torch.linalg.cholesky(H)
     H = torch.cholesky_inverse(H)
-    return torch.linalg.cholesky(H, upper=True), dead
+    return torch.linalg.cholesky(H, upper=True), dead, energy
 
 
 def _gptq_codes(W, factor, bits, group, blocksize=128):
     """Use W as the workspace for the block updates."""
-    Hinv, dead = factor
+    Hinv, dead, energy = factor
     N, K = W.shape
     W[:, dead] = 0
     g = K if group is None else group
@@ -59,7 +83,10 @@ def _gptq_codes(W, factor, bits, group, blocksize=128):
             if col % g == 0:
                 # The group's weights as GPTQ has updated them so far.
                 span = W1[:, i : i + g] if g <= blocksize else torch.cat([W1[:, i:], W[:, i2 : col + g]], 1)
-                scale, zero = _scale_zero(span, bits)
+                if bits == 4:
+                    scale, zero = q4_scale(span, energy[col : col + span.shape[1]]), 8.0
+                else:
+                    scale, zero = _scale_zero(span, bits)
                 scales[:, col // g] = scale[:, 0]
             w = W1[:, i : i + 1]
             q = (w / scale).round().add(zero).clamp(0, maxq)

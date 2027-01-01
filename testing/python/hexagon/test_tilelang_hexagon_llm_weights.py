@@ -16,6 +16,7 @@ from engine.weights import fp16 as convert, panels  # noqa: E402
 from engine.model.config import CONV, FULL, Config  # noqa: E402
 from engine.model.reference import LazyWeights  # noqa: E402
 from engine.weights.evaluate import BundleModel, StreamedBundleModel  # noqa: E402
+from engine.weights.gptq import gptq  # noqa: E402
 from engine.weights.q4 import build_tensors  # noqa: E402
 from engine.weights.q4_layout import row_scales  # noqa: E402
 from engine.model.tiny import random_weights, tiny_lfm3  # noqa: E402
@@ -162,6 +163,8 @@ def test_q4_layout_round_trip(tmp_path, bits, slices, group, block):
     torch.manual_seed(bits)
     levels = torch.randint(-half, half, (2, rows, slices * width), dtype=torch.int8)
     scales = torch.rand(2, rows, slices * width // group).half()
+    if bits == 4:
+        scales[..., ::2].neg_()
     tensors = {
         "w": (lambda: map(layout.pack, levels), f"int{bits}", layout.shape, "panel"),
         "w.scale": (lambda: map(layout.pack_scales, scales), "float16", layout.scale_shape, "row_major"),
@@ -213,6 +216,58 @@ def test_qwen3_8b_bundle_shapes():
     assert tensors["embed.scale"][1:] == ("float32", (151936,), "row_major")
 
 
+def test_q4_rtn_codes_and_scales():
+    groups = torch.randn(16, 3, 64, generator=torch.Generator().manual_seed(42))
+    groups[0, 0] = 0
+    groups[0, 1] *= 1e-9
+    codes, scales, _, _ = rtn(groups.flatten(1), 4, 64)
+    step = (2 * groups.abs().amax(-1) / 15).clamp_min(1e-8)
+    expected = (groups / step[..., None]).round().add(8).clamp(0, 15)
+    assert codes.dtype == torch.uint8 and scales.dtype == torch.float32
+    assert torch.equal(scales.view(torch.int32), step.view(torch.int32))
+    assert torch.equal(codes, expected.byte().flatten(1))
+
+
+def test_gptq_signed_groups():
+    # Both extrema can use code -8, with opposite signs in adjacent groups.
+    row = torch.arange(-8, 8).float().repeat(4) / 16
+    w = torch.cat((row, -row, torch.zeros_like(row)))[None]
+    codes, scales = gptq(w, torch.eye(w.shape[1]), 4, 64)
+    assert codes[0, 0] == codes[0, 64] == 0
+    assert scales[0, 0] > 0 and scales[0, 1] < 0
+    assert (codes[:, 128:] == 8).all() and scales[0, 2] > 0
+    assert torch.equal((codes.float() - 8) * scales.repeat_interleave(64, 1), w)
+
+
+def test_gptq_group_error():
+    # A diagonal Hessian isolates the scale choice from GPTQ error feedback.
+    rng = torch.Generator().manual_seed(42)
+    w = torch.randn(256, 192, generator=rng)
+    energy = torch.rand(192, generator=rng)
+    codes, scales = gptq(w, energy.diag(), 4, 64)
+    groups = w.view(256, 3, 64)
+    step = 2 * groups.abs().amax(-1, keepdim=True) / 15
+    levels = (groups / step).round().clamp(-8, 7)
+
+    def error(reconstructed):
+        return ((groups - reconstructed).square() * energy.view(3, 64)).sum(-1)
+
+    fitted = error((codes.view_as(groups).float() - 8) * scales[..., None])
+    reference = error(levels * step)
+    assert (fitted <= reference).all() and (fitted < reference).any()
+
+
+def test_gptq_scale_uses_input_energy():
+    # Each row has a step that fits all 63 small weights exactly.
+    w = torch.tensor([[0.3], [0.4]]).repeat(1, 64)
+    w[:, 0] = -1
+    h = torch.eye(64)
+    for importance, target in [(0.01, [0.1, 2 / 15]), (100.0, [0.125, 0.125])]:
+        h[0, 0] = importance
+        _, scale = gptq(w, h, 4, 64)
+        assert scale[:, 0].tolist() == pytest.approx(target)
+
+
 @pytest.mark.parametrize("tied", [True, False])
 def test_qwen3_gptq(tmp_path, monkeypatch, tied):
     from engine.weights import gptq as quantize, q4
@@ -253,6 +308,8 @@ def test_qwen3_gptq(tmp_path, monkeypatch, tied):
         assert torch.equal(bundle.read_tensor(path, header, name), bundle.read_tensor(base, ref, name))
     for name in ("attn.qkv", "out_proj", "ffn.w13", "ffn.w2"):
         assert not torch.equal(bundle.read_tensor(path, header, name), bundle.read_tensor(base, ref, name))
+        scales = bundle.read_tensor(path, header, name + ".scale")
+        assert scales.min() < 0 < scales.max()
 
     model = StreamedBundleModel(path)
     layer = quantize._CalibrationLayer(c, model._for_layer(0).w)

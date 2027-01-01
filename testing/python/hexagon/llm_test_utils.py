@@ -56,6 +56,30 @@ def tiny_bundle(tmp_path_factory):
     return c, w, q, path
 
 
+@pytest.fixture
+def gptq_bundle(tmp_path, monkeypatch):
+    """Calibrate the tiny LFM2 on one window and check the signs after packing."""
+    from safetensors.torch import save_file
+
+    from engine.weights import gptq
+
+    c, w, _ = tiny()
+    del w["lm_head.weight"]  # tied to the embedding
+    save_file(w, tmp_path / "model.safetensors")
+    ids = torch.randint(c.vocab, (1024,))
+    with monkeypatch.context() as patch:
+        patch.setattr(Config, "from_hf", lambda _: c)
+        patch.setattr(gptq, "_tokenize", lambda *_: ids)
+        q = gptq.calibrate(tmp_path, "train", 1, 4, 64, 8, "cpu")
+    path = str(tmp_path / "gptq.bundle")
+    header = bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
+    for name, info in header["quant"].items():
+        if info["bits"] == 4:
+            scales = bundle.read_tensor(path, header, name + ".scale")
+            assert scales.min() < 0 < scales.max()
+    return c, path
+
+
 def word_tokenizer(directory, words: int) -> None:
     """tokenizer.json in `directory` for the words w0, w1, ... with ids 0, 1,
     .... Its special BOS <s> comes only with the special tokens."""

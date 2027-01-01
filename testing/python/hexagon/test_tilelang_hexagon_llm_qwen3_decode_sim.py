@@ -160,6 +160,7 @@ def test_sliced_q4_blocks(arch, tmp_path):
     def projection(slices, rows):
         w = torch.randint(-8, 8, (slices, rows, 2048), dtype=torch.int8)
         s = torch.randint(1, 5, (slices, rows, 32)).half() * 2.0**-9
+        s[..., ::2].neg_()
         dots = (x[:slices, None, :].int() * w.int()).view(slices, rows, 32, 64).sum(-1)
         expected = (dots.float() * s.float()).sum((0, 2)) * sa
         return pack_panel(w, 4), s.reshape(slices, -1, 128, 32).transpose(2, 3), expected

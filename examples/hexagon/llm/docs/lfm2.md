@@ -20,7 +20,16 @@ supply local files.
 Projections are 4-bit, with an fp16 scale per 64 columns (GPTQ, layer by
 layer). The tied embedding and LM head are 8-bit, one scale per row. Each
 projection's input is rounded to int16 with one scale per row, as on the
-device. These WikiText-2 scores use 40 windows of 1024 tokens.
+device. On the first 16 WikiText-2 test windows of 1024 tokens, the host
+reference gave the following perplexities with 64 training windows for
+GPTQ calibration.
+
+| Model | Float | GPTQ before | GPTQ with signed scales |
+|---|---:|---:|---:|
+| LFM2-1.2B | 15.2902 | 15.7410 | **15.4388** |
+
+The following host and device results used 40 windows of 1024 tokens
+and a bundle packed before the scale search.
 
 | | ppl |
 |---|---:|
