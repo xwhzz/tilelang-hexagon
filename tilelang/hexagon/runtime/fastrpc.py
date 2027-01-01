@@ -473,8 +473,10 @@ else()
     # -hexagon-insert=false: HexagonGenInsert, which forms scalar bit-field
     # inserts, ran for over 30 minutes on one LFM3 decode megakernel that
     # compiles in a minute without it (#221).
-    set(CMAKE_C_FLAGS "${{CMAKE_C_FLAGS}} -mhmx -mhvx -Wno-error -mllvm --disable-handle-qfp -mllvm -hexagon-insert=false")
-    set(CMAKE_CXX_FLAGS "${{CMAKE_CXX_FLAGS}} -mhmx -mhvx -Wno-error -fno-exceptions -mllvm --disable-handle-qfp -mllvm -hexagon-insert=false")
+    # -hexagon-opt-shuffvec=false: HexagonOptShuffleVector aborts on rounded
+    # products of uint8 vectors.
+    set(CMAKE_C_FLAGS "${{CMAKE_C_FLAGS}} -mhmx -mhvx -Wno-error -mllvm --disable-handle-qfp -mllvm -hexagon-insert=false -mllvm -hexagon-opt-shuffvec=false")
+    set(CMAKE_CXX_FLAGS "${{CMAKE_CXX_FLAGS}} -mhmx -mhvx -Wno-error -fno-exceptions -mllvm --disable-handle-qfp -mllvm -hexagon-insert=false -mllvm -hexagon-opt-shuffvec=false")
     # The SDK puts -Wall -Werror in CMAKE_<LANG>_FLAGS_<CONFIG>, which follows
     # CMAKE_<LANG>_FLAGS on the command line; target options come last.
     # Generated code keeps redundant parentheses, e.g. `if ((i == 0))` from a
